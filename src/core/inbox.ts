@@ -4,6 +4,7 @@ export const INBOX_KINDS = ['message', 'report', 'attention-answer', 'system'] a
 export interface InboxMessage { id: string; kind: (typeof INBOX_KINDS)[number]; from: string; payload: unknown }
 
 export class Inbox {
+  has(node: string): boolean { return !!this.messages.get(node)?.length; }
   private messages = new Map<string, InboxMessage[]>();
   private waiters = new Map<string, Set<() => void>>();
 

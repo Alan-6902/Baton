@@ -34,6 +34,11 @@ node dist/cli.js --help
 可覆盖 `--cwd`、`--state-dir`、`--config-dir`、`--presets-dir`、`--consensus-dir`、`--max-depth`、`--root-runner`。
 用户配置不存在时使用仓库 `examples/`；本程序不自动写入用户 preset/共识目录。
 
+消息与结果到达时，空闲上级自动开始下一轮；活跃轮次用 `wait_agent` 等待后，以 `inbox_claim` 领取正文。
+所有 MCP 返回文本超过 600 字符时提供 `字段名_spill` 指针；用 `read_more({id, offset})` 分页读取，每页最多 600 字符。
+工单按 `output_schema` 校验 ready 的 structured 结果，拒绝缺失或类型错误的结果；完整报告保留在事件与 Assignment 中。
+关闭会取消等待请求；崩溃残留 socket 经存活检查后移入废纸篓，运行中的实例不会被替换。
+
 ```bash
 bash scripts/live-check.sh                         # 只提示，不调用真实 CLI
 BATON_LIVE=1 bash scripts/live-check.sh claude       # 人工验收，会消耗所选 CLI 的模型额度

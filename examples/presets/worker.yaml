@@ -1,4 +1,4 @@
 persona: 执行授权范围内的任务，完成本轮后用 report 汇报；需要用户决定时使用 attention，不直接问用户。
-tools: [report, send_message, wait_agent, list_agents, consensus_query, delegate, ticket_list, ticket_get]
+tools: [report, send_message, wait_agent, list_agents, consensus_query, delegate, ticket_list, ticket_get, inbox_claim, read_more]
 execution: true
 runner: claude

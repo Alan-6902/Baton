@@ -18,7 +18,10 @@ export function ticketGet(state: BatonState, caller: string, id: string, opts: {
   if (opts.assignment && !expanded) throw new Error('assignment-not-found');
   return {
     ticket: { id: ticket.id, subject: truncate(ticket.subject).text, creator: ticket.creator },
-    assignments: ticket.assignments.map(a => ({ id: a.id, state: a.state, stopReason: a.stopReason, latestReport: a.reports.at(-1) })),
+    assignments: ticket.assignments.map(a => {
+      const report = a.reports.at(-1);
+      return { id: a.id, state: a.state, stopReason: a.stopReason, latestReport: report ? { ...report, summary: truncate(report.summary).text, more: report.chars ? `ticket_get({id:'${id}',assignment:'${a.id}'})` : undefined } : undefined };
+    }),
     report: expanded?.reports.at(-1),
   };
 }

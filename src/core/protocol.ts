@@ -3,7 +3,8 @@ import { EVENT_KINDS, LIMITS, NODE_STATES } from './enums.js';
 import { Inbox, INBOX_KINDS } from './inbox.js';
 import type { Assignment, Node, ReportInput, Ticket } from './model.js';
 import { BatonState } from './state.js';
-import { parseReport } from './report-schema.js';
+import { parseReport, validateStructured } from './report-schema.js';
+import { resolve } from 'node:path';
 import type { StopReason } from './enums.js';
 import type { Preset } from './preset.js';
 import { ticketList, ticketGet } from './ticket-tools.js';
@@ -19,9 +20,12 @@ export interface TurnDriver {
   start(node: Node, ticket: Ticket, assignment: Assignment, prompt: string): void;
   stop(name: string): Promise<void>;
   continuable?(name: string): boolean;
+  isActive?(name: string): boolean;
+  wake?(name: string): void;
 }
 
 export class Protocol {
+  private reserved = new Set<string>();
   private reportQueue: Promise<unknown> = Promise.resolve();
   private retries = new Set<string>();
   private reported = new Set<string>();
@@ -34,15 +38,18 @@ export class Protocol {
     if (local === 'lead') throw new ProtocolError('name-reserved');
     if (!/^[a-zA-Z0-9_-]+$/.test(local)) throw new ProtocolError('invalid-name');
     const name = `${caller}/${local}`;
-    if (this.state.nodes.has(name)) throw new ProtocolError('name-taken');
-    const presetName = req.preset ?? 'worker';
-    const preset = this.opts.presets?.get(presetName);
-    if (this.opts.presets && !preset) throw new Error('preset-not-found');
-    const node = await this.state.createNode({ name, parent: caller, preset: presetName, runner: req.runner ?? preset?.runner ?? parent.runner, depth: parent.depth + 1 });
-    const ticket = await this.state.createTicket(caller, { prompt: req.prompt, outputSchema: req.output_schema });
-    const assignment = await this.state.startAssignment(ticket.id, name);
-    this.runners.start(node, ticket, assignment, req.prompt);
-    return { ticket: ticket.id, assignment: assignment.id, name };
+    if (this.state.nodes.has(name) || this.reserved.has(name)) throw new ProtocolError('name-taken');
+    this.reserved.add(name);
+    try {
+      const presetName = req.preset ?? 'worker';
+      const preset = this.opts.presets?.get(presetName);
+      if (this.opts.presets && !preset) throw new Error('preset-not-found');
+      const node = await this.state.createNode({ name, parent: caller, preset: presetName, runner: req.runner ?? preset?.runner ?? parent.runner, depth: parent.depth + 1, cwd: req.cwd ? resolve(parent.cwd ?? process.cwd(), req.cwd) : parent.cwd });
+      const ticket = await this.state.createTicket(caller, { prompt: req.prompt, outputSchema: req.output_schema });
+      const assignment = await this.state.startAssignment(ticket.id, name);
+      this.runners.start(node, ticket, assignment, req.prompt);
+      return { ticket: ticket.id, assignment: assignment.id, name };
+    } finally { this.reserved.delete(name); }
   }
   async report(caller: string, raw: ReportInput): Promise<{ accepted: true; attentionId?: string }> {
     const commit = this.reportQueue.then(async () => {
@@ -53,12 +60,16 @@ export class Protocol {
         const attention = this.state.attentions.get(input.attention.id);
         if (!attention || attention.answered || !attention.holders.has(caller)) throw new ProtocolError('attention-not-found');
       }
+      const bound = this.state.activeAssignment(caller);
+      const schema = this.state.tickets.get(bound.ticketId)?.mandate.outputSchema;
+      if (schema && input.status === 'ready') validateStructured(schema, input.structured);
       let result: { attentionId?: string };
       try { result = await this.state.recordReport(caller, input); }
       catch (error) { if (error instanceof Error && error.message === 'attention-pending') throw new ProtocolError('attention-pending'); throw error; }
       const assignment = this.state.activeAssignment(caller);
       this.reported.add(assignment.id);
       this.inbox.push(node.parent, { kind: INBOX_KINDS[1], from: caller, payload: assignment.reports.at(-1)! });
+      this.runners.wake?.(node.parent);
       return { accepted: true as const, ...result };
     });
     this.reportQueue = commit.catch(() => undefined);
@@ -69,28 +80,21 @@ export class Protocol {
     if (target.parent !== caller && from.parent !== agent) throw new ProtocolError('cross-branch');
     await this.state.log.append(caller, EVENT_KINDS[7], { to: agent, message });
     const messageId = this.inbox.push(agent, { kind: INBOX_KINDS[0], from: caller, payload: message });
-    if (target.state === NODE_STATES[0] && target.parent === caller) {
+    if (this.runners.wake) this.runners.wake(agent);
+    else if (target.state === NODE_STATES[0] && target.parent === caller) {
       const ticket = [...this.state.tickets.values()].reverse().find(t => t.assignments.some(a => a.node === agent));
-      if (ticket) {
-        if (this.runners.continuable?.(target.runner) === false) await this.ticketRetry(caller, ticket.id, { prompt: message });
-        else {
-          const assignment = await this.state.startAssignment(ticket.id, agent);
-          this.runners.start(target, ticket, assignment, message);
-        }
-      }
+      if (ticket) await this.ticketRetry(caller, ticket.id, { prompt: message });
     }
     return { messageId };
   }
-  async onTurnEnded(name: string, result: { stopReason: StopReason; lastText?: string; sessionId?: string; diagnostic?: string }): Promise<void> {
+  async onTurnEnded(name: string, result: { stopReason: StopReason; lastText?: string; sessionId?: string; diagnostic?: string }, assignmentId?: string): Promise<void> {
     await this.reportQueue;
     const node = this.state.node(name);
     if (result.sessionId) node.sessionId = result.sessionId;
-    if (!node.parent) {
-      await this.state.setNodeState(name, result.stopReason === 'error' ? NODE_STATES[5] : NODE_STATES[0]);
-      return;
-    }
-    const assignment = this.state.activeAssignment(name);
-    if (!this.reported.has(assignment.id)) {
+    if (!node.parent) { await this.state.setNodeState(name, result.stopReason === 'completed' ? NODE_STATES[0] : NODE_STATES[5]); return; }
+    const assignment = assignmentId ? this.state.assignments.get(assignmentId) : this.state.activeAssignment(name);
+    if (!assignment || assignment.state === 'ended') return;
+    if (result.stopReason !== 'completed' || !this.reported.has(assignment.id)) {
       if (result.stopReason === 'completed' && !this.retries.has(assignment.id)) {
         this.retries.add(assignment.id);
         const reminder = '你的轮次已结束但未提交 report，请用 report({...}) 汇报当前状态';
@@ -98,7 +102,7 @@ export class Protocol {
         this.runners.start(node, this.state.tickets.get(assignment.ticketId)!, assignment, reminder);
         return;
       }
-      await this.report(name, { status: 'failed', summary: result.lastText ?? '', diagnostic: result.diagnostic ?? 'no-report' });
+      await this.report(name, { status: 'failed', summary: result.lastText ?? assignment.reports.at(-1)?.summary ?? '', artifacts: assignment.reports.at(-1)?.artifacts, diagnostic: result.diagnostic ?? 'no-report' });
     }
     await this.state.endAssignment(assignment.id, result.stopReason, result.diagnostic);
     if (result.stopReason !== 'completed') await this.state.setNodeState(name, NODE_STATES[5]);
@@ -132,10 +136,10 @@ export class Protocol {
     this.runners.start(node, ticket, assignment, [ticket.mandate.prompt, history, opts.prompt].filter(Boolean).join('\n'));
     return { assignment: assignment.id };
   }
-  waitAgent(caller: string, timeoutMs: number): Promise<{ timedOut: boolean }> {
+  waitAgent(caller: string, timeoutMs: number, signal?: AbortSignal): Promise<{ timedOut: boolean }> {
     this.state.node(caller);
     if (!Number.isInteger(timeoutMs) || timeoutMs < LIMITS.waitMinMs || timeoutMs > LIMITS.waitMaxMs) throw new ProtocolError('invalid-timeout');
-    return this.inbox.waitFor(caller, timeoutMs);
+    return this.inbox.waitFor(caller, timeoutMs, signal);
   }
   listAgents(caller: string): Array<{ name: string; status: 'running' | 'inactive'; description?: string }> {
     this.state.node(caller);
@@ -162,6 +166,7 @@ export class Protocol {
     if (!attention.origin.startsWith(`${caller}/`)) throw new ProtocolError('not-ancestor');
     await this.state.answerAttention(attentionId, answer);
     this.inbox.push(attention.origin, { kind: INBOX_KINDS[2], from: caller, payload: { attentionId, answer } });
+    if (this.runners.wake) { this.runners.wake(attention.origin); return { delivered: true }; }
     const previous = [...this.state.assignments.values()].reverse().find(a => a.node === attention.origin);
     if (previous?.state === 'ended') {
       const ticket = this.state.tickets.get(previous.ticketId)!;

@@ -33,7 +33,7 @@ export async function createRuntime(opts: { cwd: string; stateDir?: string; conf
   for (const runner of opts.runners ?? [new ClaudeRunner(), new CodexRunner(), new PiRunner()]) registry.register(runner);
   const leadPreset = presets.get('lead')!, rootRunner = opts.rootRunner ?? leadPreset.runner;
   if (!registry.get(rootRunner).capabilities.rootSafe) throw new Error('root-execution-unsupported');
-  const lead = await state.createNode({ name: 'lead', runner: rootRunner, preset: 'lead', depth: 0 });
+  const lead = await state.createNode({ name: 'lead', runner: rootRunner, preset: 'lead', depth: 0, cwd: opts.cwd });
   const protocol = new Protocol(state, inbox, registry, { maxDepth: opts.maxDepth ?? LIMITS.maxDepthDefault, presets, ask });
   const server = new CoreServer(protocol, consensus, paths.socketPath);
   const originalStart = registry.start.bind(registry);
@@ -49,7 +49,7 @@ export async function createRuntime(opts: { cwd: string; stateDir?: string; conf
   return { state, log, protocol, registry, ask, server,
     async submit(text: string) {
       if (!text.trim()) return;
-      if (lead.state === NODE_STATES[1]) throw new Error('root-busy');
+      if (registry.isActive('lead') || ask.pending || lead.state === NODE_STATES[1]) throw new Error('root-busy');
       await state.setNodeState('lead', NODE_STATES[1]);
       registry.start(lead, { id: 'root', creator: 'lead', subject: text, mandate: { prompt: text }, channels: [], assignments: [] }, { id: 'root', ticketId: 'root', node: 'lead', state: 'running', reports: [] }, text);
     },

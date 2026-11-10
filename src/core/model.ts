@@ -19,7 +19,7 @@ export interface Report {
 export type ReportInput = Omit<Report, 'ticket' | 'assignment' | 'attention'> & { attention?: Omit<Attention, 'id'> & { id?: string } };
 export interface Node {
   name: string; preset: string; runner: string; parent?: string; children: string[];
-  state: NodeState; depth: number; sessionId?: string;
+  state: NodeState; depth: number; sessionId?: string; cwd?: string;
 }
 export interface Assignment {
   id: string; ticketId: string; node: string; state: (typeof ASSIGNMENT_STATES)[number];

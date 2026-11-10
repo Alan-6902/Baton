@@ -2,6 +2,11 @@ import { z } from 'zod';
 import { REPORT_STATUSES } from './enums.js';
 import { truncate } from './events.js';
 import { DECISION_KINDS, type ReportInput } from './model.js';
+import { Ajv } from 'ajv';
+const validator = new Ajv({ allErrors: true });
+export function validateStructured(schema: object, value: unknown): void {
+  if (!validator.compile(schema)(value)) throw new Error('structured-output-invalid');
+}
 
 export const ReportSchema = z.object({
   status: z.enum(REPORT_STATUSES),
@@ -16,5 +21,5 @@ export const ReportSchema = z.object({
 export function parseReport(raw: unknown): ReportInput {
   const report = ReportSchema.parse(raw);
   const clipped = truncate(report.summary);
-  return { ...report, summary: clipped.text, chars: clipped.chars, more: clipped.more };
+  return { ...report, summary: report.summary, chars: clipped.chars, more: clipped.more };
 }
