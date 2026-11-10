@@ -38,17 +38,18 @@ export class EventLog {
     }
   }
 
-  append(node: string, kind: EventKind, payload: Record<string, unknown>): Promise<BatonEvent> {
+  append(node: string, kind: EventKind, payload: Record<string, unknown> | ((seq: number) => Record<string, unknown>)): Promise<BatonEvent> {
     const write = this.queue.then(async () => {
       await mkdir(dirname(this.file), { recursive: true });
       const text = await this.contents();
       const rows = parseLines(text);
+      const seq = (rows.at(-1)?.seq ?? 0) + 1;
       const event: BatonEvent = {
         ts: new Date().toISOString(),
-        seq: (rows.at(-1)?.seq ?? 0) + 1,
+        seq,
         node,
         kind,
-        payload,
+        payload: typeof payload === 'function' ? payload(seq) : payload,
       };
       const separator = text && !text.endsWith('\n') ? '\n' : '';
       await appendFile(this.file, `${separator}${JSON.stringify(event)}\n`, 'utf8');
