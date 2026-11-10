@@ -18,10 +18,10 @@ async function setup() {
   const delegated = await protocol.delegate('lead', { name: 'worker', prompt: '任务' });
   return { protocol, log, state, inbox, starts, delegated };
 }
-test('parseReport rejects unknown status and truncates summary', () => {
+test('parseReport rejects unknown status and retains original summary for spill', () => {
   expect(() => parseReport({ status: 'unknown', summary: '' })).toThrow();
   expect(() => parseReport({ status: 'blocked', summary: 'x' })).toThrow();
-  expect(parseReport({ status: 'progress', summary: 'x'.repeat(601) })).toMatchObject({ summary: 'x'.repeat(600), chars: 601, more: expect.stringContaining('read more') });
+  expect(parseReport({ status: 'progress', summary: 'x'.repeat(601) })).toMatchObject({ summary: 'x'.repeat(601), chars: 601, more: expect.stringContaining('read more') });
 });
 test('second report with attention while one pending is rejected', async () => {
   const { protocol, state, delegated } = await setup();

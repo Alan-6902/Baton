@@ -28,7 +28,7 @@ test('ticketGet truncates summary and expands one assignment on request', async 
   await protocol.report('lead/a', { status: 'ready', summary: 'x'.repeat(601) });
   const brief = protocol.ticketGet('lead', task.ticket);
   expect(brief.assignments[0]?.latestReport).toMatchObject({ summary: 'x'.repeat(600), chars: 601 });
-  expect(protocol.ticketGet('lead', task.ticket, { assignment: task.assignment }).report?.summary).toBe('x'.repeat(600));
+  expect(protocol.ticketGet('lead', task.ticket, { assignment: task.assignment }).report?.summary).toBe('x'.repeat(601));
   await protocol.delegate('lead', { name: 'b', prompt: 'x' });
   expect(() => protocol.ticketGet('lead/b', task.ticket)).toThrow('not-authorized');
 });

@@ -33,18 +33,31 @@ test('non-root ask_user throws root-only', async () => {
   await expect(runtime.protocol.askUser('lead/unknown', '不能直接问')).rejects.toThrow('root-only');
 });
 test('three-level attention bubbles to root ask_user and answer reaches grandchild', async () => {
-  const runtime = await setup(new FakeRunner(req => [{ call: 'report', args: { status: 'blocked', summary: '需要确认', attention: { question: '继续吗？' } } }]));
-  const parent = await runtime.protocol.delegate('lead', { name: 'manager', runner: 'fake', prompt: '管理' });
-  await expect.poll(() => runtime.registry.runningCount).toBe(0);
-  const child = await runtime.protocol.delegate(parent.name, { name: 'checker', runner: 'fake', prompt: '检查' });
-  await expect.poll(() => runtime.state.attentions.size).toBe(2);
-  const attention = [...runtime.state.attentions.values()].find(a => a.origin === child.name)!;
-  const waiting = runtime.protocol.askUser('lead', attention.question, ['是', '否'], attention.id);
+  let rootTurns = 0, managerTurns = 0, checkerTurns = 0;
+  let receivedAnswer = '';
+  const runtime = await setup(new FakeRunner(req => {
+    const message = req.prompt.split('\n').flatMap(line => { try { const value = JSON.parse(line); return value.kind === 'report' ? [value] : []; } catch { return []; } }).at(-1);
+    if (req.node === 'lead') {
+      rootTurns++;
+      if (rootTurns === 1) return [{ call: 'delegate', args: { name: 'manager', runner: 'fake', prompt: '管理' } }];
+      if (message?.payload.attention) return [{ call: 'ask_user', args: { question: message.payload.attention.question, options: ['是', '否'], attentionId: message.payload.attention.id } }];
+      return [{ kind: 'text', data: '完成' }];
+    }
+    if (req.node === 'lead/manager') {
+      managerTurns++;
+      if (managerTurns === 1) return [{ call: 'delegate', args: { name: 'checker', runner: 'fake', prompt: '检查' } }, { call: 'report', args: { status: 'waiting', summary: '等待下级' } }];
+      if (message?.payload.attention) return [{ call: 'report', args: { status: 'blocked', summary: '转问', attention: message.payload.attention } }];
+      return [{ call: 'report', args: { status: 'ready', summary: '已完成' } }];
+    }
+    checkerTurns++;
+    if (checkerTurns === 1) return [{ sleep: 50 }, { call: 'report', args: { status: 'blocked', summary: '需要确认', attention: { question: '继续吗？' } } }];
+    receivedAnswer = req.prompt;
+    return [{ call: 'report', args: { status: 'ready', summary: '已继续' } }];
+  }));
+  await runtime.submit('检查');
   await expect.poll(() => runtime.ask.pending?.question).toBe('继续吗？');
   runtime.ask.resolve('是');
-  expect(await waiting).toEqual({ answer: '是' });
-  expect(runtime.state.attentions.get(attention.id)?.answered).toBe(true);
-  // 答案在启动下一轮之前写入日志，目标是原始孙节点而非中间节点。
-  const events = await Array.fromAsync(runtime.log.readAll());
-  expect(events.some(row => row.node === child.name && row.kind === 'attention/answered')).toBe(true);
+  await expect.poll(() => checkerTurns).toBe(2);
+  expect(receivedAnswer).toContain('attention-answer');
+  expect(receivedAnswer).toContain('是');
 });
