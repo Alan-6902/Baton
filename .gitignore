@@ -24,11 +24,8 @@ tmp/
 .env.*
 !.env.example
 
-# 依赖与构建产物（语言栈定稿后按需收窄）
+# 依赖与构建产物（TypeScript）
 node_modules/
 dist/
 build/
-__pycache__/
-*.pyc
-.venv/
-bin/
+coverage/
