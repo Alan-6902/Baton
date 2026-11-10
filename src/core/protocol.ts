@@ -6,6 +6,7 @@ import { BatonState } from './state.js';
 import { parseReport } from './report-schema.js';
 import type { StopReason } from './enums.js';
 import type { Preset } from './preset.js';
+import { ticketList, ticketGet } from './ticket-tools.js';
 
 export const PROTOCOL_ERRORS = ['name-taken', 'name-reserved', 'depth-exceeded', 'not-ancestor', 'cross-branch', 'attention-pending', 'root-only', 'not-root', 'invalid-name', 'invalid-timeout', 'attention-not-found'] as const;
 export type ProtocolErrorCode = (typeof PROTOCOL_ERRORS)[number];
@@ -16,6 +17,7 @@ export interface DelegateRequest { prompt: string; name?: string; preset?: strin
 export interface TurnDriver {
   start(node: Node, ticket: Ticket, assignment: Assignment, prompt: string): void;
   stop(name: string): Promise<void>;
+  continuable?(name: string): boolean;
 }
 
 export class Protocol {
@@ -66,6 +68,16 @@ export class Protocol {
     if (target.parent !== caller && from.parent !== agent) throw new ProtocolError('cross-branch');
     await this.state.log.append(caller, EVENT_KINDS[7], { to: agent, message });
     const messageId = this.inbox.push(agent, { kind: INBOX_KINDS[0], from: caller, payload: message });
+    if (target.state === NODE_STATES[0] && target.parent === caller) {
+      const ticket = [...this.state.tickets.values()].reverse().find(t => t.assignments.some(a => a.node === agent));
+      if (ticket) {
+        if (this.runners.continuable?.(target.runner) === false) await this.ticketRetry(caller, ticket.id, { prompt: message });
+        else {
+          const assignment = await this.state.startAssignment(ticket.id, agent);
+          this.runners.start(target, ticket, assignment, message);
+        }
+      }
+    }
     return { messageId };
   }
   async onTurnEnded(name: string, result: { stopReason: StopReason; lastText?: string; sessionId?: string; diagnostic?: string }): Promise<void> {
@@ -90,6 +102,25 @@ export class Protocol {
     await this.state.endAssignment(assignment.id, result.stopReason, result.diagnostic);
     if (result.stopReason !== 'completed') await this.state.setNodeState(name, NODE_STATES[5]);
     this.reported.delete(assignment.id);
+  }
+  ticketList(caller: string) { return ticketList(this.state, caller); }
+  ticketGet(caller: string, id: string, opts?: { assignment?: string }) { return ticketGet(this.state, caller, id, opts); }
+  async ticketRetry(caller: string, id: string, opts: { runner?: string; preset?: string; prompt?: string } = {}): Promise<{ assignment: string }> {
+    const ticket = this.state.tickets.get(id);
+    if (!ticket) throw new Error('ticket-not-found');
+    if (ticket.creator !== caller) throw new Error('not-creator');
+    const previous = ticket.assignments.at(-1);
+    if (!previous) throw new Error('assignment-not-found');
+    await this.runners.stop(previous.node);
+    if (previous.state !== 'ended') await this.state.endAssignment(previous.id, 'aborted');
+    const node = this.state.node(previous.node);
+    if (opts.runner) node.runner = opts.runner;
+    if (opts.preset) node.preset = opts.preset;
+    node.sessionId = undefined;
+    const assignment = await this.state.startAssignment(id, node.name);
+    const history = previous.reports.map(report => report.summary).join('\n');
+    this.runners.start(node, ticket, assignment, [ticket.mandate.prompt, history, opts.prompt].filter(Boolean).join('\n'));
+    return { assignment: assignment.id };
   }
   waitAgent(caller: string, timeoutMs: number): Promise<{ timedOut: boolean }> {
     this.state.node(caller);
