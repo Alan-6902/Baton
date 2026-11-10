@@ -1,0 +1,27 @@
+import { mkdtemp, rename } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, expect, test } from 'vitest';
+import { FakeRunner } from '../../src/runners/fake.js';
+import { CoreServer } from '../../src/core/socket-server.js';
+import { EventLog } from '../../src/core/events.js';
+import { BatonState } from '../../src/core/state.js';
+import { Protocol } from '../../src/core/protocol.js';
+import { Inbox } from '../../src/core/inbox.js';
+import { ConsensusStore } from '../../src/consensus/store.js';
+const dirs: string[] = [], servers: CoreServer[] = [];
+afterEach(async () => { for (const server of servers.splice(0)) await server.close(); for (const dir of dirs.splice(0)) await rename(dir, join(homedir(), '.Trash', `baton-fake-${Date.now()}-${dir.split('/').pop()}`)); });
+test('FakeRunner replays script and calls core via socket', async () => {
+  const dir = await mkdtemp('/tmp/bt-fake-'); dirs.push(dir);
+  const state = new BatonState(new EventLog(join(dir, 'events.jsonl')));
+  await state.createNode({ name: 'lead', runner: 'fake', preset: 'lead', depth: 0 });
+  const server = new CoreServer(new Protocol(state, new Inbox(), { start() {}, async stop() {} }, { maxDepth: 1 }), await ConsensusStore.load(dir), join(dir, 'core.sock'));
+  await server.listen(); servers.push(server);
+  const runner = new FakeRunner([{ kind: 'text', data: '你好' }, { call: 'list_agents', args: {} }]);
+  const handle = runner.spawn({ cwd: dir, prompt: '', systemAppend: '', mcpConfigPath: '', disallowExecution: false, node: 'lead', socketPath: server.socketPath });
+  const events = await Array.fromAsync(handle.events);
+  expect(events[0]).toEqual({ kind: 'text', data: '你好' });
+  expect(events[1]?.kind).toBe('tool-result');
+  expect(events[1]?.data).toMatchObject([{ name: 'lead' }]);
+  expect((await handle.result).stopReason).toBe('completed');
+});
