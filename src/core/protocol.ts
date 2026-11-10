@@ -5,6 +5,7 @@ import type { Assignment, Node, ReportInput, Ticket } from './model.js';
 import { BatonState } from './state.js';
 import { parseReport } from './report-schema.js';
 import type { StopReason } from './enums.js';
+import type { Preset } from './preset.js';
 
 export const PROTOCOL_ERRORS = ['name-taken', 'name-reserved', 'depth-exceeded', 'not-ancestor', 'cross-branch', 'attention-pending', 'root-only', 'not-root', 'invalid-name', 'invalid-timeout', 'attention-not-found'] as const;
 export type ProtocolErrorCode = (typeof PROTOCOL_ERRORS)[number];
@@ -21,7 +22,7 @@ export class Protocol {
   private reportQueue: Promise<unknown> = Promise.resolve();
   private retries = new Set<string>();
   private reported = new Set<string>();
-  constructor(readonly state: BatonState, readonly inbox: Inbox, readonly runners: TurnDriver, readonly opts: { maxDepth: number }) {}
+  constructor(readonly state: BatonState, readonly inbox: Inbox, readonly runners: TurnDriver, readonly opts: { maxDepth: number; presets?: Map<string, Preset> }) {}
 
   async delegate(caller: string, req: DelegateRequest): Promise<{ ticket: string; assignment: string; name: string }> {
     const parent = this.state.node(caller);
@@ -31,7 +32,10 @@ export class Protocol {
     if (!/^[a-zA-Z0-9_-]+$/.test(local)) throw new ProtocolError('invalid-name');
     const name = `${caller}/${local}`;
     if (this.state.nodes.has(name)) throw new ProtocolError('name-taken');
-    const node = await this.state.createNode({ name, parent: caller, preset: req.preset ?? 'worker', runner: req.runner ?? parent.runner, depth: parent.depth + 1 });
+    const presetName = req.preset ?? 'worker';
+    const preset = this.opts.presets?.get(presetName);
+    if (this.opts.presets && !preset) throw new Error('preset-not-found');
+    const node = await this.state.createNode({ name, parent: caller, preset: presetName, runner: req.runner ?? preset?.runner ?? parent.runner, depth: parent.depth + 1 });
     const ticket = await this.state.createTicket(caller, { prompt: req.prompt, outputSchema: req.output_schema });
     const assignment = await this.state.startAssignment(ticket.id, name);
     this.runners.start(node, ticket, assignment, req.prompt);
