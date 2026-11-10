@@ -1,29 +1,58 @@
 # Baton
 
-终端里的 agent 调度管理层：一个面向用户的管控 agent 负责对话与决策，把任务分派给职能 agent 执行；所有 agent 通过共识库 tool 按需查询组织级事实，不往上下文里硬塞知识。
+终端里的 agent 调度管理层：根节点只负责路由与用户对话，职能节点执行任务，组织共识通过 MCP tool 按需查询。
 
-Baton 不实现 agent 本体，复用现成的 CLI agent（pi、claude、codex 等）与 Orca worker 作为执行体，只负责「谁来做、何时做、做完向谁汇报、共识从哪查」。
+Baton 不实现 agent 本体，不依赖 Orca；复用本地 Claude、Codex、Pi CLI，适配器只负责参数与事件流。
 
 ## 核心约束
 
-1. 用户只面对一个 agent，下级节点的提问沿汇报链上抛到根节点。
-2. 共识不进 context，只通过 tool 查询。
-3. 调度层与执行体解耦，换 agent 只加适配器。
-4. 保持小，不为未来场景预留抽象。
-5. 本地优先，不依赖远程服务。
+1. 用户只面对根节点，下级待决问题用 Report attention 沿链上抛。
+2. 共识不进入身份 prompt，只通过 `consensus_query` 查询。
+3. 根节点移除执行工具，职能节点按 preset 获得执行权限。
+4. 本地优先：core Unix socket + stdio MCP shim，事件日志仅追加。
 
 ## 当前状态
 
-立项阶段（M0），尚无可运行代码。实现语言、TUI 栈、共识库形态在技术方案阶段决定。
+v0.1 骨架：TypeScript + Ink，协作协议、工单、共识库、三种 Runner 与 FakeRunner 回归已实现。
+真实 CLI 续话与模型兼容性仍需人工验收，不以参数快照冒充实际运行通过。
 
-## 文档
+## 启动与测试
+
+需要 Node >= 26、pnpm 10：
+
+```bash
+pnpm install
+pnpm test
+pnpm build
+pnpm dev --max-depth 2 --root-runner claude
+node dist/cli.js --help
+```
+
+根 Runner 支持 Claude/Pi；Codex 因普通 CLI 无法严格移除全部执行工具，首版仅作职能节点。
+根只在收到用户输入时开始一轮，TUI 输入数字选择待答问题；空回答不提交。
+
+可覆盖 `--cwd`、`--state-dir`、`--config-dir`、`--presets-dir`、`--consensus-dir`、`--max-depth`、`--root-runner`。
+用户配置不存在时使用仓库 `examples/`；本程序不自动写入用户 preset/共识目录。
+
+```bash
+bash scripts/live-check.sh                         # 只提示，不调用真实 CLI
+BATON_LIVE=1 bash scripts/live-check.sh claude       # 人工验收，会消耗所选 CLI 的模型额度
+```
+
+本机 Unix socket 不构成多用户隔离；执行体是用户授权的本地 CLI，业务任务权限仍由各 CLI 控制。
+
+## 文档与目录
 
 - [立项书](docs/01-立项书.md)
+- [技术方案](docs/02-技术方案.md)
 
-## 目录约定
-
+```text
+src/core/       状态、事件、协议、工单、socket
+src/shim/       stdio MCP 转发与工具 schema
+src/runners/    CLI 参数、事件流、FakeRunner
+src/consensus/  只读共识查询
+src/tui/        树、状态、日志、输入
+examples/       preset 与共识样例
+tests/          正式回归测试
+scripts/        人工真实 CLI 验收
 ```
-docs/   立项、技术方案、协议说明
-```
-
-代码目录待技术方案定稿后建立。

@@ -7,6 +7,7 @@ import { parseReport } from './report-schema.js';
 import type { StopReason } from './enums.js';
 import type { Preset } from './preset.js';
 import { ticketList, ticketGet } from './ticket-tools.js';
+import type { AskUser } from './ask-user.js';
 
 export const PROTOCOL_ERRORS = ['name-taken', 'name-reserved', 'depth-exceeded', 'not-ancestor', 'cross-branch', 'attention-pending', 'root-only', 'not-root', 'invalid-name', 'invalid-timeout', 'attention-not-found'] as const;
 export type ProtocolErrorCode = (typeof PROTOCOL_ERRORS)[number];
@@ -24,7 +25,7 @@ export class Protocol {
   private reportQueue: Promise<unknown> = Promise.resolve();
   private retries = new Set<string>();
   private reported = new Set<string>();
-  constructor(readonly state: BatonState, readonly inbox: Inbox, readonly runners: TurnDriver, readonly opts: { maxDepth: number; presets?: Map<string, Preset> }) {}
+  constructor(readonly state: BatonState, readonly inbox: Inbox, readonly runners: TurnDriver, readonly opts: { maxDepth: number; presets?: Map<string, Preset>; ask?: AskUser }) {}
 
   async delegate(caller: string, req: DelegateRequest): Promise<{ ticket: string; assignment: string; name: string }> {
     const parent = this.state.node(caller);
@@ -103,6 +104,15 @@ export class Protocol {
     if (result.stopReason !== 'completed') await this.state.setNodeState(name, NODE_STATES[5]);
     this.reported.delete(assignment.id);
   }
+  async askUser(caller: string, question: string, options?: string[], attentionId?: string): Promise<{ answer: string }> {
+    if (caller !== 'lead') throw new ProtocolError('root-only');
+    if (!this.opts.ask) throw new Error('ask-user-not-bound');
+    await this.state.log.append('lead', EVENT_KINDS[8], { question, options, attentionId });
+    const answer = await this.opts.ask.ask(question, options, attentionId);
+    if (attentionId) await this.answerAttention('lead', attentionId, answer);
+    else await this.state.log.append('lead', EVENT_KINDS[9], { question, answer });
+    return { answer };
+  }
   ticketList(caller: string) { return ticketList(this.state, caller); }
   ticketGet(caller: string, id: string, opts?: { assignment?: string }) { return ticketGet(this.state, caller, id, opts); }
   async ticketRetry(caller: string, id: string, opts: { runner?: string; preset?: string; prompt?: string } = {}): Promise<{ assignment: string }> {
@@ -152,6 +162,12 @@ export class Protocol {
     if (!attention.origin.startsWith(`${caller}/`)) throw new ProtocolError('not-ancestor');
     await this.state.answerAttention(attentionId, answer);
     this.inbox.push(attention.origin, { kind: INBOX_KINDS[2], from: caller, payload: { attentionId, answer } });
+    const previous = [...this.state.assignments.values()].reverse().find(a => a.node === attention.origin);
+    if (previous?.state === 'ended') {
+      const ticket = this.state.tickets.get(previous.ticketId)!;
+      const next = await this.state.startAssignment(ticket.id, attention.origin);
+      this.runners.start(this.state.node(attention.origin), ticket, next, answer);
+    }
     return { delivered: true };
   }
 }
