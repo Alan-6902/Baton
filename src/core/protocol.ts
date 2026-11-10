@@ -3,6 +3,8 @@ import { EVENT_KINDS, LIMITS, NODE_STATES } from './enums.js';
 import { Inbox, INBOX_KINDS } from './inbox.js';
 import type { Assignment, Node, ReportInput, Ticket } from './model.js';
 import { BatonState } from './state.js';
+import { parseReport } from './report-schema.js';
+import type { StopReason } from './enums.js';
 
 export const PROTOCOL_ERRORS = ['name-taken', 'name-reserved', 'depth-exceeded', 'not-ancestor', 'cross-branch', 'attention-pending', 'root-only', 'not-root', 'invalid-name', 'invalid-timeout', 'attention-not-found'] as const;
 export type ProtocolErrorCode = (typeof PROTOCOL_ERRORS)[number];
@@ -16,6 +18,9 @@ export interface TurnDriver {
 }
 
 export class Protocol {
+  private reportQueue: Promise<unknown> = Promise.resolve();
+  private retries = new Set<string>();
+  private reported = new Set<string>();
   constructor(readonly state: BatonState, readonly inbox: Inbox, readonly runners: TurnDriver, readonly opts: { maxDepth: number }) {}
 
   async delegate(caller: string, req: DelegateRequest): Promise<{ ticket: string; assignment: string; name: string }> {
@@ -32,19 +37,25 @@ export class Protocol {
     this.runners.start(node, ticket, assignment, req.prompt);
     return { ticket: ticket.id, assignment: assignment.id, name };
   }
-  async report(caller: string, input: ReportInput): Promise<{ accepted: true; attentionId?: string }> {
-    const node = this.state.node(caller);
-    if (!node.parent) throw new ProtocolError('not-root');
-    if (input.attention?.id) {
-      const attention = this.state.attentions.get(input.attention.id);
-      if (!attention || attention.answered || !attention.holders.has(caller)) throw new ProtocolError('attention-not-found');
-    }
-    let result: { attentionId?: string };
-    try { result = await this.state.recordReport(caller, input); }
-    catch (error) { if (error instanceof Error && error.message === 'attention-pending') throw new ProtocolError('attention-pending'); throw error; }
-    const report = this.state.activeAssignment(caller).reports.at(-1)!;
-    this.inbox.push(node.parent, { kind: INBOX_KINDS[1], from: caller, payload: report });
-    return { accepted: true, ...result };
+  async report(caller: string, raw: ReportInput): Promise<{ accepted: true; attentionId?: string }> {
+    const commit = this.reportQueue.then(async () => {
+      const input = parseReport(raw);
+      const node = this.state.node(caller);
+      if (!node.parent) throw new ProtocolError('not-root');
+      if (input.attention?.id) {
+        const attention = this.state.attentions.get(input.attention.id);
+        if (!attention || attention.answered || !attention.holders.has(caller)) throw new ProtocolError('attention-not-found');
+      }
+      let result: { attentionId?: string };
+      try { result = await this.state.recordReport(caller, input); }
+      catch (error) { if (error instanceof Error && error.message === 'attention-pending') throw new ProtocolError('attention-pending'); throw error; }
+      const assignment = this.state.activeAssignment(caller);
+      this.reported.add(assignment.id);
+      this.inbox.push(node.parent, { kind: INBOX_KINDS[1], from: caller, payload: assignment.reports.at(-1)! });
+      return { accepted: true as const, ...result };
+    });
+    this.reportQueue = commit.catch(() => undefined);
+    return commit;
   }
   async sendMessage(caller: string, agent: string, message: string): Promise<{ messageId: string }> {
     const from = this.state.node(caller), target = this.state.node(agent);
@@ -52,6 +63,29 @@ export class Protocol {
     await this.state.log.append(caller, EVENT_KINDS[7], { to: agent, message });
     const messageId = this.inbox.push(agent, { kind: INBOX_KINDS[0], from: caller, payload: message });
     return { messageId };
+  }
+  async onTurnEnded(name: string, result: { stopReason: StopReason; lastText?: string; sessionId?: string; diagnostic?: string }): Promise<void> {
+    await this.reportQueue;
+    const node = this.state.node(name);
+    if (result.sessionId) node.sessionId = result.sessionId;
+    if (!node.parent) {
+      await this.state.setNodeState(name, result.stopReason === 'error' ? NODE_STATES[5] : NODE_STATES[0]);
+      return;
+    }
+    const assignment = this.state.activeAssignment(name);
+    if (!this.reported.has(assignment.id)) {
+      if (result.stopReason === 'completed' && !this.retries.has(assignment.id)) {
+        this.retries.add(assignment.id);
+        const reminder = '你的轮次已结束但未提交 report，请用 report({...}) 汇报当前状态';
+        this.inbox.push(name, { kind: INBOX_KINDS[3], from: 'lead', payload: reminder });
+        this.runners.start(node, this.state.tickets.get(assignment.ticketId)!, assignment, reminder);
+        return;
+      }
+      await this.report(name, { status: 'failed', summary: result.lastText ?? '', diagnostic: result.diagnostic ?? 'no-report' });
+    }
+    await this.state.endAssignment(assignment.id, result.stopReason, result.diagnostic);
+    if (result.stopReason !== 'completed') await this.state.setNodeState(name, NODE_STATES[5]);
+    this.reported.delete(assignment.id);
   }
   waitAgent(caller: string, timeoutMs: number): Promise<{ timedOut: boolean }> {
     this.state.node(caller);
