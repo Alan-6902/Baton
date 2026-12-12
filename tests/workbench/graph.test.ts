@@ -7,6 +7,7 @@ import { compileRun, promoteReadyTasks } from '../../src/workbench/schedule/grap
 import {
   ScheduleCompileError,
   type Backend,
+  type CompileRunOptions,
   type Flow,
   type Team,
 } from '../../src/workbench/schedule/types.js';
@@ -27,6 +28,17 @@ function makeProjectRepo(prefix = 'bt-graph-repo-', worktreeFile = false): strin
     mkdirSync(join(dir, '.git'));
   }
   return dir;
+}
+
+function createCompileOptions(
+  runId?: string,
+  extraRoots?: Readonly<Record<string, string>>,
+): CompileRunOptions {
+  const workspaceRoots: Record<string, string> = {
+    'root-main': makeProjectRepo('bt-root-main-'),
+    ...extraRoots,
+  };
+  return runId !== undefined ? { runId, workspaceRoots } : { workspaceRoots };
 }
 
 afterEach(() => {
@@ -151,12 +163,13 @@ function expectCompileError(fn: () => unknown, code: string, forbiddenSecret?: s
 
 describe('dualReview', () => {
   it.each<Backend>(['local', 'orca'])('在 %s 后端编译双审并分配两个独立上下文，非冲突双审同时就绪', backend => {
+    const options = createCompileOptions('run-dual-1');
     const plan = compileRun(
       createDualReviewFlow(),
       createDualReviewTeam(),
       createBaseProject(),
       backend,
-      { runId: 'run-dual-1' },
+      options,
     );
 
     expect(plan.runId).toBe('run-dual-1');
@@ -181,6 +194,7 @@ describe('dualReview', () => {
     expect(specReview!.writeScopes).toStrictEqual([]);
     expect(qualityReview!.readScopes).toStrictEqual(['src', 'tests']);
     expect(qualityReview!.writeScopes).toStrictEqual([]);
+    expect(JSON.stringify(plan)).not.toContain(options.workspaceRoots!['root-main']!);
 
     const initial = promoteReadyTasks(plan, {});
     expect(initial.readyUnitIds).toStrictEqual(['dev']);
@@ -213,9 +227,13 @@ describe('dualReview', () => {
       ],
     };
 
-    const plan = compileRun(withIndependentBranch, createDualReviewTeam(), createBaseProject(), 'local', {
-      runId: 'run-join-1',
-    });
+    const plan = compileRun(
+      withIndependentBranch,
+      createDualReviewTeam(),
+      createBaseProject(),
+      'local',
+      createCompileOptions('run-join-1'),
+    );
 
     const oneRunning = promoteReadyTasks(plan, {
       dev: 'succeeded',
@@ -256,9 +274,13 @@ describe('dualReview', () => {
       ...createDualReviewFlow(),
       parallelGroups: [],
     };
-    const serializedByFlow = compileRun(noFlowParallel, createDualReviewTeam(), createBaseProject(), 'local', {
-      runId: 'run-serial-flow',
-    });
+    const serializedByFlow = compileRun(
+      noFlowParallel,
+      createDualReviewTeam(),
+      createBaseProject(),
+      'local',
+      createCompileOptions('run-serial-flow'),
+    );
     const qualityUnit = serializedByFlow.units.find(u => u.unitId === 'quality-review')!;
     expect(qualityUnit.serializedAfter).toContainEqual({
       afterUnitId: 'spec-review',
@@ -273,9 +295,13 @@ describe('dualReview', () => {
       ...createDualReviewTeam(),
       parallelRoles: [],
     };
-    const serializedByTeam = compileRun(createDualReviewFlow(), noTeamParallel, createBaseProject(), 'local', {
-      runId: 'run-serial-team',
-    });
+    const serializedByTeam = compileRun(
+      createDualReviewFlow(),
+      noTeamParallel,
+      createBaseProject(),
+      'local',
+      createCompileOptions('run-serial-team'),
+    );
     expect(serializedByTeam.units.find(u => u.unitId === 'quality-review')!.serializedAfter).toContainEqual({
       afterUnitId: 'spec-review',
       reason: 'team-parallel-not-allowed',
@@ -383,9 +409,13 @@ describe('dualReview', () => {
       manualEntries: ['test'],
     };
 
-    const plan = compileRun(manualFlow, createDualReviewTeam(), createBaseProject(), 'local', {
-      runId: 'run-manual-1',
-    });
+    const plan = compileRun(
+      manualFlow,
+      createDualReviewTeam(),
+      createBaseProject(),
+      'local',
+      createCompileOptions('run-manual-1'),
+    );
 
     const readyCheck = promoteReadyTasks(plan, {
       dev: 'succeeded',
@@ -396,7 +426,7 @@ describe('dualReview', () => {
     expect(readyCheck.blockedManualUnitIds).toStrictEqual(['test']);
     expect(readyCheck.states['test']).toBe('waiting-manual');
 
-    // 仅在提供显式人工确认句柄后放行
+    // 仅在提供显式人工确认句柄后放行（合成测试输入，不代表真实批准凭据）
     const approved = promoteReadyTasks(
       plan,
       { dev: 'succeeded', 'spec-review': 'succeeded', 'quality-review': 'succeeded' },
@@ -446,11 +476,16 @@ describe('dualReview', () => {
       parallelRoles: Array<[string, string]>;
     };
     const project = createBaseProject();
+    const repo = makeProjectRepo('bt-immutable-');
+    const workspaceRoots: Record<string, string> = { 'root-main': repo };
 
-    const plan = compileRun(flow as Flow, team as Team, project, 'local', { runId: 'run-immutable' });
+    const plan = compileRun(flow as Flow, team as Team, project, 'local', {
+      runId: 'run-immutable',
+      workspaceRoots,
+    });
     const snapshotBefore = JSON.stringify(plan);
 
-    // 篡改所有原模板输入
+    // 篡改所有原模板输入与工作区映射
     flow.version = '9.9.9';
     flow.steps[0]!.writeScopes.push('extra');
     flow.steps[1]!.dependsOn.push('test');
@@ -461,8 +496,10 @@ describe('dualReview', () => {
     team.roles[1]!.permissions.push('write');
     team.parallelRoles.length = 0;
     project.rootBindingId = 'root-mutated';
+    workspaceRoots['root-main'] = '/mutated/path';
 
     expect(JSON.stringify(plan)).toBe(snapshotBefore);
+    expect(JSON.stringify(plan)).not.toContain(repo);
     expect(plan.versions.flowVersion).toBe('1.0.0');
     expect(plan.versions.teamVersion).toBe('2.1.0');
     expect(plan.project.rootBindingId).toBe('root-main');
@@ -511,9 +548,13 @@ describe('dualReview', () => {
       parallelRoles: [['reviewer', 'reviewer']],
     };
 
-    const plan = compileRun(multiInstanceFlow, enoughTeam, createBaseProject(), 'local', {
-      runId: 'run-multi-1',
-    });
+    const plan = compileRun(
+      multiInstanceFlow,
+      enoughTeam,
+      createBaseProject(),
+      'local',
+      createCompileOptions('run-multi-1'),
+    );
     expect(plan.units.map(u => u.unitId)).toStrictEqual(['review-1', 'review-2']);
     expect(plan.units[0]!.contextId).not.toBe(plan.units[1]!.contextId);
     expect(plan.units.map(u => u.roleInstanceId)).toStrictEqual(['rev-a', 'rev-b']);
@@ -524,7 +565,7 @@ describe('dualReview', () => {
       roles: [{ ...enoughTeam.roles[0]!, count: 1, instanceIds: ['rev-a'] }],
     };
     expectCompileError(
-      () => compileRun(multiInstanceFlow, oneReviewerTeam, createBaseProject(), 'local'),
+      () => compileRun(multiInstanceFlow, oneReviewerTeam, createBaseProject(), 'local', createCompileOptions()),
       'insufficient-members',
     );
   });
@@ -536,7 +577,7 @@ describe('dualReview', () => {
       parallelRoles: [],
     };
     expectCompileError(
-      () => compileRun(createDualReviewFlow(), missingRoleTeam, createBaseProject(), 'local'),
+      () => compileRun(createDualReviewFlow(), missingRoleTeam, createBaseProject(), 'local', createCompileOptions()),
       'missing-role',
     );
 
@@ -545,7 +586,7 @@ describe('dualReview', () => {
       roles: createDualReviewTeam().roles.map(r => (r.roleId === 'spec-review' ? { ...r, count: 0 } : r)),
     };
     expectCompileError(
-      () => compileRun(createDualReviewFlow(), zeroCountTeam, createBaseProject(), 'local'),
+      () => compileRun(createDualReviewFlow(), zeroCountTeam, createBaseProject(), 'local', createCompileOptions()),
       'insufficient-members',
     );
 
@@ -567,7 +608,7 @@ describe('dualReview', () => {
       parallelRoles: [['reviewer', 'reviewer']],
     };
     expectCompileError(
-      () => compileRun(sharedRoleFlow, sharedRoleShortTeam, createBaseProject(), 'local'),
+      () => compileRun(sharedRoleFlow, sharedRoleShortTeam, createBaseProject(), 'local', createCompileOptions()),
       'insufficient-members',
     );
   });
@@ -589,7 +630,7 @@ describe('dualReview', () => {
       ],
     };
     expectCompileError(
-      () => compileRun(selfLoop, createDualReviewTeam(), createBaseProject(), 'local'),
+      () => compileRun(selfLoop, createDualReviewTeam(), createBaseProject(), 'local', createCompileOptions()),
       'dependency-cycle',
     );
 
@@ -618,7 +659,7 @@ describe('dualReview', () => {
       ],
     };
     expectCompileError(
-      () => compileRun(twoCycle, createDualReviewTeam(), createBaseProject(), 'local'),
+      () => compileRun(twoCycle, createDualReviewTeam(), createBaseProject(), 'local', createCompileOptions()),
       'dependency-cycle',
     );
 
@@ -656,7 +697,7 @@ describe('dualReview', () => {
       ],
     };
     expectCompileError(
-      () => compileRun(threeCycle, createDualReviewTeam(), createBaseProject(), 'local'),
+      () => compileRun(threeCycle, createDualReviewTeam(), createBaseProject(), 'local', createCompileOptions()),
       'dependency-cycle',
     );
   });
@@ -667,7 +708,7 @@ describe('dualReview', () => {
       roles: [...createDualReviewTeam().roles, createDualReviewTeam().roles[0]!],
     };
     expectCompileError(
-      () => compileRun(createDualReviewFlow(), dupRoleTeam, createBaseProject(), 'local'),
+      () => compileRun(createDualReviewFlow(), dupRoleTeam, createBaseProject(), 'local', createCompileOptions()),
       'duplicate-role',
     );
 
@@ -678,7 +719,14 @@ describe('dualReview', () => {
       ),
     };
     expectCompileError(
-      () => compileRun(createDualReviewFlow(), dupInstanceInRoleTeam, createBaseProject(), 'local'),
+      () =>
+        compileRun(
+          createDualReviewFlow(),
+          dupInstanceInRoleTeam,
+          createBaseProject(),
+          'local',
+          createCompileOptions(),
+        ),
       'duplicate-role-instance',
     );
 
@@ -691,7 +739,14 @@ describe('dualReview', () => {
       ),
     };
     expectCompileError(
-      () => compileRun(createDualReviewFlow(), dupInstanceAcrossRolesTeam, createBaseProject(), 'local'),
+      () =>
+        compileRun(
+          createDualReviewFlow(),
+          dupInstanceAcrossRolesTeam,
+          createBaseProject(),
+          'local',
+          createCompileOptions(),
+        ),
       'duplicate-role-instance',
     );
 
@@ -723,7 +778,7 @@ describe('dualReview', () => {
       parallelRoles: [['reviewer', 'reviewer']],
     };
     expectCompileError(
-      () => compileRun(sharedInstanceFlow, twoReviewerTeam, createBaseProject(), 'local'),
+      () => compileRun(sharedInstanceFlow, twoReviewerTeam, createBaseProject(), 'local', createCompileOptions()),
       'duplicate-role-instance',
     );
 
@@ -732,7 +787,7 @@ describe('dualReview', () => {
       steps: [...createDualReviewFlow().steps, createDualReviewFlow().steps[0]!],
     };
     expectCompileError(
-      () => compileRun(dupStepFlow, createDualReviewTeam(), createBaseProject(), 'local'),
+      () => compileRun(dupStepFlow, createDualReviewTeam(), createBaseProject(), 'local', createCompileOptions()),
       'duplicate-step',
     );
 
@@ -745,9 +800,13 @@ describe('dualReview', () => {
         return s;
       }),
     };
-    const mixedPlan = compileRun(mixedBindingFlow, twoReviewerTeam, createBaseProject(), 'local', {
-      runId: 'run-mixed-inst',
-    });
+    const mixedPlan = compileRun(
+      mixedBindingFlow,
+      twoReviewerTeam,
+      createBaseProject(),
+      'local',
+      createCompileOptions('run-mixed-inst'),
+    );
     expect(mixedPlan.units.find(u => u.unitId === 'quality-review')!.roleInstanceId).toBe('rev-1');
     expect(mixedPlan.units.find(u => u.unitId === 'spec-review')!.roleInstanceId).toBe('rev-2');
 
@@ -757,7 +816,14 @@ describe('dualReview', () => {
       parallelGroups: [{ id: 'bad-group', stepIds: ['dev', 'spec-review'] }],
     };
     expectCompileError(
-      () => compileRun(conflictingGroupFlow, createDualReviewTeam(), createBaseProject(), 'local'),
+      () =>
+        compileRun(
+          conflictingGroupFlow,
+          createDualReviewTeam(),
+          createBaseProject(),
+          'local',
+          createCompileOptions(),
+        ),
       'invalid-parallel-group',
     );
 
@@ -769,7 +835,7 @@ describe('dualReview', () => {
       ],
     };
     expectCompileError(
-      () => compileRun(dupGroupFlow, createDualReviewTeam(), createBaseProject(), 'local'),
+      () => compileRun(dupGroupFlow, createDualReviewTeam(), createBaseProject(), 'local', createCompileOptions()),
       'duplicate-parallel-group',
     );
   });
@@ -781,7 +847,14 @@ describe('dualReview', () => {
       roles: createDualReviewTeam().roles.map(r => (r.roleId === 'dev' ? { ...r, permissions: ['read'] } : r)),
     };
     expectCompileError(
-      () => compileRun(createDualReviewFlow(), underPrivilegedTeam, createBaseProject(), 'local'),
+      () =>
+        compileRun(
+          createDualReviewFlow(),
+          underPrivilegedTeam,
+          createBaseProject(),
+          'local',
+          createCompileOptions(),
+        ),
       'permission-below-floor',
     );
 
@@ -793,7 +866,14 @@ describe('dualReview', () => {
       ),
     };
     expectCompileError(
-      () => compileRun(createDualReviewFlow(), overPrivilegedTeam, createBaseProject(), 'local'),
+      () =>
+        compileRun(
+          createDualReviewFlow(),
+          overPrivilegedTeam,
+          createBaseProject(),
+          'local',
+          createCompileOptions(),
+        ),
       'permission-exceeds-ceiling',
     );
 
@@ -805,7 +885,14 @@ describe('dualReview', () => {
       ),
     };
     expectCompileError(
-      () => compileRun(createDualReviewFlow(), selfOverCeilingTeam, createBaseProject(), 'local'),
+      () =>
+        compileRun(
+          createDualReviewFlow(),
+          selfOverCeilingTeam,
+          createBaseProject(),
+          'local',
+          createCompileOptions(),
+        ),
       'permission-exceeds-ceiling',
     );
 
@@ -817,7 +904,14 @@ describe('dualReview', () => {
       ),
     };
     expectCompileError(
-      () => compileRun(writeOnReadOnlyStep, createDualReviewTeam(), createBaseProject(), 'local'),
+      () =>
+        compileRun(
+          writeOnReadOnlyStep,
+          createDualReviewTeam(),
+          createBaseProject(),
+          'local',
+          createCompileOptions(),
+        ),
       'permission-exceeds-ceiling',
     );
 
@@ -855,7 +949,7 @@ describe('dualReview', () => {
       ],
     };
     expectCompileError(
-      () => compileRun(rootStepFlow, unsafeRootTeam, createBaseProject(), 'local'),
+      () => compileRun(rootStepFlow, unsafeRootTeam, createBaseProject(), 'local', createCompileOptions()),
       'role-capability-violation',
     );
 
@@ -863,7 +957,13 @@ describe('dualReview', () => {
       ...unsafeRootTeam,
       roles: [{ ...unsafeRootTeam.roles[0]!, cli: 'claude', rootSafe: true }],
     };
-    const safePlan = compileRun(rootStepFlow, safeRootTeam, createBaseProject(), 'local', { runId: 'run-root-ok' });
+    const safePlan = compileRun(
+      rootStepFlow,
+      safeRootTeam,
+      createBaseProject(),
+      'local',
+      createCompileOptions('run-root-ok'),
+    );
     expect(safePlan.units[0]!.rootSafe).toBe(true);
   });
 
@@ -875,7 +975,14 @@ describe('dualReview', () => {
       ),
     };
     expectCompileError(
-      () => compileRun(crossRunObjectFlow, createDualReviewTeam(), createBaseProject(), 'local', { runId: 'run-now' }),
+      () =>
+        compileRun(
+          crossRunObjectFlow,
+          createDualReviewTeam(),
+          createBaseProject(),
+          'local',
+          createCompileOptions('run-now'),
+        ),
       'cross-run-dependency',
     );
 
@@ -886,7 +993,14 @@ describe('dualReview', () => {
       ),
     };
     expectCompileError(
-      () => compileRun(crossRunStringFlow, createDualReviewTeam(), createBaseProject(), 'local', { runId: 'run-now' }),
+      () =>
+        compileRun(
+          crossRunStringFlow,
+          createDualReviewTeam(),
+          createBaseProject(),
+          'local',
+          createCompileOptions('run-now'),
+        ),
       'cross-run-dependency',
     );
 
@@ -897,7 +1011,7 @@ describe('dualReview', () => {
       ),
     };
     expectCompileError(
-      () => compileRun(missingDepFlow, createDualReviewTeam(), createBaseProject(), 'local'),
+      () => compileRun(missingDepFlow, createDualReviewTeam(), createBaseProject(), 'local', createCompileOptions()),
       'missing-dependency',
     );
   });
@@ -931,7 +1045,7 @@ describe('dualReview', () => {
         ),
       };
       expectCompileError(
-        () => compileRun(badScopeFlow, createDualReviewTeam(), createBaseProject(), 'local'),
+        () => compileRun(badScopeFlow, createDualReviewTeam(), createBaseProject(), 'local', createCompileOptions()),
         'invalid-scope',
       );
     }
@@ -965,6 +1079,7 @@ describe('dualReview', () => {
           createDualReviewTeam(),
           createBaseProject(),
           'local',
+          createCompileOptions(),
         ),
       'invalid-flow',
       secret,
@@ -982,6 +1097,7 @@ describe('dualReview', () => {
           createDualReviewTeam(),
           createBaseProject(),
           'local',
+          createCompileOptions(),
         ),
       'invalid-flow',
       secret,
@@ -994,6 +1110,7 @@ describe('dualReview', () => {
           { ...createDualReviewTeam(), secretNote: secret } as unknown as Team,
           createBaseProject(),
           'local',
+          createCompileOptions(),
         ),
       'invalid-team',
       secret,
@@ -1006,6 +1123,7 @@ describe('dualReview', () => {
           createDualReviewTeam(),
           { projectId: 'project-alpha', rootBindingId: '../bad', subject: secret } as unknown as ProjectRef,
           'local',
+          createCompileOptions(),
         ),
       'invalid-project',
       secret,
@@ -1018,13 +1136,18 @@ describe('dualReview', () => {
           createDualReviewTeam(),
           createBaseProject(),
           'remote-cloud' as unknown as Backend,
+          createCompileOptions(),
         ),
       'invalid-backend',
     );
 
-    const plan = compileRun(createDualReviewFlow(), createDualReviewTeam(), createBaseProject(), 'local', {
-      runId: 'run-state-check',
-    });
+    const plan = compileRun(
+      createDualReviewFlow(),
+      createDualReviewTeam(),
+      createBaseProject(),
+      'local',
+      createCompileOptions('run-state-check'),
+    );
     expectCompileError(
       () => promoteReadyTasks(plan, { 'unknown-unit': 'succeeded' }),
       'invalid-schedule-state',
@@ -1033,5 +1156,234 @@ describe('dualReview', () => {
       () => promoteReadyTasks(plan, { dev: 'succeeded' }, { manualApprovals: new Set(['dev']) }),
       'invalid-manual-entry',
     );
+  });
+
+  it('缺少真实根映射或缺少任一引用绑定时以 invalid-root 拒收，不产出可认领计划', () => {
+    const rawCompileRun = compileRun as (...args: unknown[]) => unknown;
+
+    // 省略 options（无真实根证据）不得产出 RunPlan
+    expectCompileError(
+      () => rawCompileRun(createDualReviewFlow(), createDualReviewTeam(), createBaseProject(), 'local'),
+      'invalid-root',
+    );
+
+    // 传入 options 但省略 workspaceRoots（无真实根证据）不得产出 RunPlan
+    expectCompileError(
+      () =>
+        rawCompileRun(createDualReviewFlow(), createDualReviewTeam(), createBaseProject(), 'local', {
+          runId: 'run-missing-roots',
+        }),
+      'invalid-root',
+    );
+
+    // workspaceRoots 为空（缺少项目主根绑定）
+    expectCompileError(
+      () =>
+        compileRun(createDualReviewFlow(), createDualReviewTeam(), createBaseProject(), 'local', {
+          runId: 'run-empty-roots',
+          workspaceRoots: {},
+        }),
+      'invalid-root',
+    );
+
+    // workspaceRoots 只含项目主根，但步骤引用了未映射的第二工作区绑定
+    const repoMain = makeProjectRepo('bt-partial-main-');
+    const multiRootFlow: Flow = {
+      ...createDualReviewFlow(),
+      steps: createDualReviewFlow().steps.map(s =>
+        s.id === 'quality-review' ? { ...s, workspaceBindingId: 'root-wt-b' } : s,
+      ),
+    };
+    expectCompileError(
+      () =>
+        compileRun(multiRootFlow, createDualReviewTeam(), createBaseProject(), 'local', {
+          runId: 'run-missing-step-root',
+          workspaceRoots: { 'root-main': repoMain },
+        }),
+      'invalid-root',
+    );
+
+    // 补齐隔离临时真根与软链别名后保留根校验、别名归并且不写入物理路径
+    const aliasParent = makeTempDir('bt-rework-alias-');
+    const symlinkToMain = join(aliasParent, 'main-link');
+    symlinkSync(repoMain, symlinkToMain);
+    const verifiedPlan = compileRun(multiRootFlow, createDualReviewTeam(), createBaseProject(), 'local', {
+      runId: 'run-verified-roots',
+      workspaceRoots: { 'root-main': repoMain, 'root-wt-b': symlinkToMain },
+    });
+    const specUnit = verifiedPlan.units.find(u => u.unitId === 'spec-review')!;
+    const qualityUnit = verifiedPlan.units.find(u => u.unitId === 'quality-review')!;
+    expect(specUnit.workspaceKey).toBe(qualityUnit.workspaceKey);
+    expect(JSON.stringify(verifiedPlan)).not.toContain(repoMain);
+    expect(JSON.stringify(verifiedPlan)).not.toContain(symlinkToMain);
+  });
+
+  it('状态表已有 ready 但必经前置未成功时撤回 pending，不得列入 readyUnitIds，且不阻断合法并行分支', () => {
+    const base = createDualReviewFlow();
+    const [devStep, specStep, qualityStep, testStep] = base.steps;
+    const manualJoinFlow: Flow = {
+      ...base,
+      steps: [
+        devStep!,
+        specStep!,
+        qualityStep!,
+        {
+          id: 'spec-followup',
+          phase: 'review',
+          roleId: 'spec-review',
+          dependsOn: ['spec-review'],
+          requiredPermissions: ['read'],
+          maxPermissions: ['read'],
+          readScopes: ['docs'],
+          writeScopes: [],
+        },
+        { ...testStep!, entry: 'manual' as const },
+      ],
+      manualEntries: ['test'],
+    };
+
+    const plan = compileRun(
+      manualJoinFlow,
+      createDualReviewTeam(),
+      createBaseProject(),
+      'local',
+      createCompileOptions('run-stale-ready-deps'),
+    );
+
+    // 状态表中手动下游 test 已被标为 ready，但 quality-review 仍在 running（甚至已传入合成确认句柄也不得放行）
+    const runningPeer = promoteReadyTasks(
+      plan,
+      {
+        dev: 'succeeded',
+        'spec-review': 'succeeded',
+        'spec-followup': 'ready',
+        'quality-review': 'running',
+        test: 'ready',
+      },
+      { manualApprovals: new Set(['test']) },
+    );
+    expect(runningPeer.readyUnitIds).toStrictEqual(['spec-followup']);
+    expect(runningPeer.states['spec-followup']).toBe('ready');
+    expect(runningPeer.states['test']).toBe('pending');
+    expect(runningPeer.blockedManualUnitIds).toStrictEqual([]);
+
+    // 状态表中 test 已被标为 ready，但 quality-review 失败，依然撤回为 pending 且不阻断独立分支
+    const failedPeer = promoteReadyTasks(plan, {
+      dev: 'succeeded',
+      'spec-review': 'succeeded',
+      'spec-followup': 'ready',
+      'quality-review': 'failed',
+      test: 'ready',
+    });
+    expect(failedPeer.readyUnitIds).toStrictEqual(['spec-followup']);
+    expect(failedPeer.states['test']).toBe('pending');
+  });
+
+  it('状态表已有 ready 的手动下游缺人工确认时转为 waiting-manual，合法已有 ready 与活动写冲突继续受控', () => {
+    const base = createDualReviewFlow();
+    const manualFlow: Flow = {
+      ...base,
+      steps: base.steps.map(step => (step.id === 'test' ? { ...step, entry: 'manual' as const } : step)),
+      manualEntries: ['test'],
+    };
+
+    const plan = compileRun(
+      manualFlow,
+      createDualReviewTeam(),
+      createBaseProject(),
+      'local',
+      createCompileOptions('run-stale-ready-manual'),
+    );
+
+    // 前置全成功、状态表中 test 已有 ready，但没有人工确认：必须撤回为 waiting-manual，不得列入 readyUnitIds
+    const unapproved = promoteReadyTasks(plan, {
+      dev: 'succeeded',
+      'spec-review': 'succeeded',
+      'quality-review': 'succeeded',
+      test: 'ready',
+    });
+    expect(unapproved.readyUnitIds).toStrictEqual([]);
+    expect(unapproved.blockedManualUnitIds).toStrictEqual(['test']);
+    expect(unapproved.states['test']).toBe('waiting-manual');
+
+    // 兼容：已有合法 ready 的手动下游在提供显式确认输入后保持 ready
+    const approved = promoteReadyTasks(
+      plan,
+      {
+        dev: 'succeeded',
+        'spec-review': 'succeeded',
+        'quality-review': 'succeeded',
+        test: 'ready',
+      },
+      { manualApprovals: new Set(['test']) },
+    );
+    expect(approved.readyUnitIds).toStrictEqual(['test']);
+    expect(approved.states['test']).toBe('ready');
+
+    // 兼容：已有合法 ready 的审查员与未受影响的并行审查员同时处于 readyUnitIds
+    const parallelReady = promoteReadyTasks(plan, {
+      dev: 'succeeded',
+      'spec-review': 'ready',
+      'quality-review': 'pending',
+    });
+    expect(parallelReady.readyUnitIds).toStrictEqual(['spec-review', 'quality-review']);
+
+    // 活动写冲突继续受控：同工作区写单元运行中，另一个状态表误标 ready 的写单元必须撤回为 pending
+    const writersFlow: Flow = {
+      id: 'rework-writers-flow',
+      version: '1.0.0',
+      steps: [
+        {
+          id: 'dev-a',
+          phase: 'implement',
+          roleId: 'dev-a',
+          dependsOn: [],
+          requiredPermissions: ['read', 'write'],
+          readScopes: ['src'],
+          writeScopes: ['src/a'],
+        },
+        {
+          id: 'dev-b',
+          phase: 'implement',
+          roleId: 'dev-b',
+          dependsOn: [],
+          requiredPermissions: ['read', 'write'],
+          readScopes: ['src'],
+          writeScopes: ['src/b'],
+        },
+      ],
+      parallelGroups: [{ id: 'writers', stepIds: ['dev-a', 'dev-b'] }],
+    };
+    const writersTeam: Team = {
+      id: 'team-rework-writers',
+      version: '1.0.0',
+      roles: [
+        { roleId: 'dev-a', cli: 'claude', modelGroup: 'mg-code', count: 1, permissions: ['read', 'write'] },
+        { roleId: 'dev-b', cli: 'codex', modelGroup: 'mg-code', count: 1, permissions: ['read', 'write'] },
+      ],
+      parallelRoles: [['dev-a', 'dev-b']],
+    };
+    const writersPlan = compileRun(
+      writersFlow,
+      writersTeam,
+      createBaseProject(),
+      'local',
+      createCompileOptions('run-ready-write-conflict'),
+    );
+
+    const runningConflict = promoteReadyTasks(writersPlan, {
+      'dev-a': 'running',
+      'dev-b': 'ready',
+    });
+    expect(runningConflict.readyUnitIds).toStrictEqual([]);
+    expect(runningConflict.states['dev-b']).toBe('pending');
+
+    // 非法 ready 写单元（dev-b）被撤回后，不得误阻同工作区真正合法可就绪的 dev-a
+    const illegalReadyNoPoison = promoteReadyTasks(writersPlan, {
+      'dev-a': 'pending',
+      'dev-b': 'ready',
+    });
+    expect(illegalReadyNoPoison.readyUnitIds).toStrictEqual(['dev-a']);
+    expect(illegalReadyNoPoison.states['dev-b']).toBe('pending');
   });
 });

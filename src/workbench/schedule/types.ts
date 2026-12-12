@@ -137,8 +137,9 @@ export interface Team {
 
 export interface CompileRunOptions {
   readonly runId?: string;
-  // 可选：工作区绑定 ID 到本机物理根目录的映射，仅用于编译期核验真实根与软链归并，不写入 RunPlan。
-  readonly workspaceRoots?: Readonly<Record<string, string>>;
+  // 必填：本次运行引用的全部工作区绑定 ID 到本机物理根目录的映射；
+  // 仅用于编译期核验真实根、软链归并与防逃逸，绝对路径不写入 RunPlan。
+  readonly workspaceRoots: Readonly<Record<string, string>>;
 }
 
 export interface SerializedConstraint {

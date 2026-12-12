@@ -109,7 +109,7 @@ const projectRefSchema = z.strictObject({
 const compileOptionsSchema = z
   .strictObject({
     runId: idSchema.optional(),
-    workspaceRoots: z.record(idSchema, z.string().min(1)).optional(),
+    workspaceRoots: z.record(idSchema, z.string()).optional(),
   })
   .optional();
 
@@ -493,7 +493,7 @@ export function compileRun(
   team: Team,
   project: ProjectRef,
   backend: Backend,
-  options?: CompileRunOptions,
+  options: CompileRunOptions,
 ): RunPlan {
   const parsedBackend = backendSchema.safeParse(backend);
   if (!parsedBackend.success) throw new ScheduleCompileError('invalid-backend');
@@ -544,8 +544,12 @@ export function compileRun(
     manualEntries.add(manualStepId);
   }
 
-  // 解析并校验工作区真实根（如果提供了物理根映射）。
+  // 必须提供全部引用绑定的真实根映射；缺真实根证据时拒收，不产出可认领计划。
   const workspaceRoots = parsedOptions.data?.workspaceRoots;
+  if (workspaceRoots === undefined) {
+    throw new ScheduleCompileError('invalid-root');
+  }
+
   const realRootByBinding = new Map<string, string>();
   const workspaceKeyByBinding = new Map<string, string>();
 
@@ -554,20 +558,17 @@ export function compileRun(
     referencedBindings.add(step.workspaceBindingId ?? validProject.rootBindingId);
   }
 
-  if (workspaceRoots !== undefined) {
-    for (const bindingId of referencedBindings) {
-      const rawRoot = workspaceRoots[bindingId];
-      if (!rawRoot) {
-        throw new ScheduleCompileError('invalid-root');
-      }
-      const realRoot = resolveVerifiedRealRoot(rawRoot);
-      realRootByBinding.set(bindingId, realRoot);
-      workspaceKeyByBinding.set(bindingId, workspaceKeyForRealRoot(realRoot));
+  for (const bindingId of referencedBindings) {
+    if (!Object.prototype.hasOwnProperty.call(workspaceRoots, bindingId)) {
+      throw new ScheduleCompileError('invalid-root');
     }
-  } else {
-    for (const bindingId of referencedBindings) {
-      workspaceKeyByBinding.set(bindingId, bindingId);
+    const rawRoot = workspaceRoots[bindingId];
+    if (!rawRoot) {
+      throw new ScheduleCompileError('invalid-root');
     }
+    const realRoot = resolveVerifiedRealRoot(rawRoot);
+    realRootByBinding.set(bindingId, realRoot);
+    workspaceKeyByBinding.set(bindingId, workspaceKeyForRealRoot(realRoot));
   }
 
   // 校验每步的读写范围与权限边界。
@@ -587,11 +588,9 @@ export function compileRun(
     const readScopes = normalizeScopes(step.readScopes);
     const writeScopes = normalizeScopes(step.writeScopes);
     const workspaceBindingId = step.workspaceBindingId ?? validProject.rootBindingId;
-    const realRoot = realRootByBinding.get(workspaceBindingId);
-    if (realRoot !== undefined) {
-      for (const scope of readScopes) verifyScopeWithinRealRoot(scope, realRoot);
-      for (const scope of writeScopes) verifyScopeWithinRealRoot(scope, realRoot);
-    }
+    const realRoot = realRootByBinding.get(workspaceBindingId)!;
+    for (const scope of readScopes) verifyScopeWithinRealRoot(scope, realRoot);
+    for (const scope of writeScopes) verifyScopeWithinRealRoot(scope, realRoot);
 
     const normalizedRole = rolesById.get(step.roleId)!;
     const grantedPermissions = validateStepPermissions(step, normalizedRole, writeScopes);
@@ -937,14 +936,11 @@ export function promoteReadyTasks(
     }
   }
 
-  const activeExternalWrites = options?.activeWriteWorkspaces ?? new Set<string>();
-  const busyWriteWorkspaces = new Set<string>(activeExternalWrites);
+  // 仅收集跨运行活跃写租约与本运行运行中的写单元；未经复核的 ready 不预占写锁。
+  const busyWriteWorkspaces = new Set<string>(options?.activeWriteWorkspaces ?? []);
   for (const unit of plan.units) {
     const current = states[unit.unitId] ?? 'pending';
-    if (
-      unit.writeScopes.length > 0 &&
-      (current === 'running' || (current === 'ready' && !activeExternalWrites.has(unit.workspaceKey)))
-    ) {
+    if (unit.writeScopes.length > 0 && current === 'running') {
       busyWriteWorkspaces.add(unit.workspaceKey);
     }
   }
@@ -966,16 +962,7 @@ export function promoteReadyTasks(
       continue;
     }
 
-    if (current === 'ready') {
-      if (unit.writeScopes.length > 0 && activeExternalWrites.has(unit.workspaceKey)) {
-        nextStates[unit.unitId] = 'pending';
-      } else {
-        nextStates[unit.unitId] = 'ready';
-        readyUnitIds.push(unit.unitId);
-      }
-      continue;
-    }
-
+    // 包括状态表中已标记 ready 的单元在内，统一重新核验必经前置、人工入口与活动写冲突。
     const allDepsSucceeded = unit.dependsOn.every(
       depId => (states[depId] ?? 'pending') === 'succeeded',
     );
