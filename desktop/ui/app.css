@@ -1,0 +1,21 @@
+:root {
+  color-scheme: light dark;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+}
+
+body {
+  margin: 0;
+}
+
+main {
+  padding: 32px;
+}
+
+[data-state="unavailable"] {
+  color: #b42318;
+}
+
+.note {
+  opacity: 0.7;
+  font-size: 13px;
+}

@@ -1,0 +1,644 @@
+package main
+
+import (
+	"bufio"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// 子进程角色与运行时位置都经环境变量传入；测试二进制的副本模拟一次 App 启动。
+const (
+	helperModeEnv     = "BATON_SHELL_HELPER"
+	helperHomeEnv     = "BATON_SHELL_HOME"
+	helperNodeEnv     = "BATON_SHELL_NODE"
+	helperEntryEnv    = "BATON_SHELL_ENTRY"
+	testExecutableEnv = "BATON_TEST_EXECUTABLE" // Vitest 指定的被测 App 主程序路径
+	noNodePath        = "/usr/bin:/bin"
+	holdMode          = "hold"
+	onceMode          = "once"
+	reportTimeout     = 15 * time.Second
+	solLocal          = 0   // <sys/un.h> SOL_LOCAL
+	localPeerPID      = 0x2 // <sys/un.h> LOCAL_PEERPID
+)
+
+func TestMain(m *testing.M) {
+	if mode := os.Getenv(helperModeEnv); mode != "" {
+		os.Exit(runLaunch(mode))
+	}
+	os.Exit(m.Run())
+}
+
+type launchReport struct {
+	Manager    bool   `json:"manager"`
+	NodeOnPath bool   `json:"nodeOnPath"`
+	RequestID  string `json:"requestId"`
+	Reply      string `json:"reply"`
+	Error      string `json:"error"`
+	ServicePID int    `json:"servicePid"`
+}
+
+// runLaunch 模拟一次 App 启动：先争窗口管理者，成功后经 Bridge 健康检查，再报告连到的服务进程。
+func runLaunch(mode string) int {
+	var report launchReport
+	_, lookErr := exec.LookPath("node")
+	report.NodeOnPath = lookErr == nil
+	rt := serviceRuntime{home: os.Getenv(helperHomeEnv), node: os.Getenv(helperNodeEnv), entry: os.Getenv(helperEntryEnv)}
+	shell, err := openShell(rt)
+	if err == nil {
+		report.Manager = true
+		report.RequestID = newRequestID()
+		reply, callErr := shell.bridge.Call(healthRequest(report.RequestID))
+		report.Reply = string(reply)
+		if callErr != nil {
+			report.Error = callErr.Error()
+		}
+		if shell.bridge.session != nil {
+			report.ServicePID = peerPID(shell.bridge.session.conn)
+		}
+	} else {
+		report.Error = err.Error()
+	}
+	line, _ := json.Marshal(report)
+	fmt.Println(string(line))
+	if report.Manager && mode == holdMode {
+		_, _ = io.Copy(io.Discard, os.Stdin) // 父进程关闭 stdin 即模拟关闭窗口、退出 App
+	}
+	runtime.KeepAlive(shell) // 与 main 一样让窗口管理锁存活到“App”退出
+	return 0
+}
+
+type launch struct {
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	reports chan launchReport
+	done    chan error
+	exited  bool
+}
+
+func startLaunch(t *testing.T, rt serviceRuntime, mode string) *launch {
+	t.Helper()
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = []string{
+		helperModeEnv + "=" + mode,
+		helperHomeEnv + "=" + rt.home,
+		helperNodeEnv + "=" + rt.node,
+		helperEntryEnv + "=" + rt.entry,
+		"PATH=" + noNodePath,
+	}
+	cmd.Stderr = os.Stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	l := &launch{cmd: cmd, stdin: stdin, reports: make(chan launchReport, 1), done: make(chan error, 1)}
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		if scanner.Scan() {
+			var report launchReport
+			if json.Unmarshal(scanner.Bytes(), &report) == nil {
+				l.reports <- report
+			}
+		}
+		close(l.reports)
+		_, _ = io.Copy(io.Discard, stdout)
+		l.done <- cmd.Wait()
+	}()
+	t.Cleanup(func() { l.exit(t) })
+	return l
+}
+
+func (l *launch) report(t *testing.T) launchReport {
+	t.Helper()
+	select {
+	case report, ok := <-l.reports:
+		if !ok {
+			t.Fatal("模拟启动没有输出报告")
+		}
+		return report
+	case <-time.After(reportTimeout):
+		t.Fatal("等待模拟启动报告超时")
+	}
+	return launchReport{}
+}
+
+// exit 关闭 stdin 让模拟的 App 退出，并等待进程结束。
+func (l *launch) exit(t *testing.T) {
+	t.Helper()
+	if l.exited {
+		return
+	}
+	l.exited = true
+	_ = l.stdin.Close()
+	select {
+	case err := <-l.done:
+		if err != nil {
+			t.Errorf("模拟启动的进程异常退出：%v", err)
+		}
+	case <-time.After(reportTimeout):
+		_ = l.cmd.Process.Kill()
+		t.Errorf("模拟启动的进程没有按时退出")
+	}
+}
+
+func newRequestID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err)
+	}
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	h := hex.EncodeToString(b[:])
+	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
+}
+
+func healthRequest(id string) []byte {
+	return []byte(`{"version":1,"requestId":"` + id + `","action":"health","params":{}}`)
+}
+
+func assertHealthReply(t *testing.T, id string, reply []byte) {
+	t.Helper()
+	var fields map[string]any
+	if err := json.Unmarshal(reply, &fields); err != nil {
+		t.Fatalf("服务应答不是 JSON：%q", reply)
+	}
+	want := map[string]any{"version": float64(1), "requestId": id, "ok": true}
+	if !reflect.DeepEqual(fields, want) {
+		t.Fatalf("服务应答不符合协议：%s", reply)
+	}
+}
+
+func assertHealthy(t *testing.T, report launchReport) {
+	t.Helper()
+	if report.Error != "" {
+		t.Fatalf("握手或健康检查失败：%s", report.Error)
+	}
+	assertHealthReply(t, report.RequestID, []byte(report.Reply))
+	if report.ServicePID <= 0 {
+		t.Fatalf("没有取到服务进程号：%+v", report)
+	}
+}
+
+// peerPID 读取 Unix socket 对端进程号，证明窗口连到的是哪个服务进程。
+func peerPID(conn net.Conn) int {
+	unixConn, ok := conn.(*net.UnixConn)
+	if !ok {
+		return 0
+	}
+	raw, err := unixConn.SyscallConn()
+	if err != nil {
+		return 0
+	}
+	pid := 0
+	_ = raw.Control(func(fd uintptr) {
+		pid, _ = syscall.GetsockoptInt(int(fd), solLocal, localPeerPID)
+	})
+	return pid
+}
+
+// servicesFor 只列出命令行属于本测试私有目录的服务进程（进程号 → 父进程号），核对与清理都不碰其他进程。
+func servicesFor(t *testing.T, rt serviceRuntime) map[int]int {
+	t.Helper()
+	out, err := exec.Command("/bin/ps", "-axww", "-o", "pid=,ppid=,command=").Output()
+	if err != nil {
+		t.Fatalf("读取进程列表失败：%v", err)
+	}
+	marker := " " + rt.entry + " " + rt.home + " "
+	found := map[int]int{}
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 || !strings.Contains(line, marker) {
+			continue
+		}
+		pid, pidErr := strconv.Atoi(fields[0])
+		ppid, ppidErr := strconv.Atoi(fields[1])
+		if pidErr == nil && ppidErr == nil {
+			found[pid] = ppid
+		}
+	}
+	return found
+}
+
+func stopServices(t *testing.T, rt serviceRuntime) {
+	t.Helper()
+	for pid := range servicesFor(t, rt) {
+		_ = syscall.Kill(pid, syscall.SIGTERM)
+	}
+	deadline := time.Now().Add(reportTimeout)
+	for len(servicesFor(t, rt)) > 0 && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	for pid := range servicesFor(t, rt) {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		t.Errorf("服务 %d 没有响应 SIGTERM", pid)
+	}
+}
+
+// privateTestHome 建 0700 的短路径私有目录（macOS socket 地址上限 103 字节）；结束时按仓库惯例移入废纸篓。
+func privateTestHome(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "bt-desk-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			t.Errorf("找不到废纸篓：%v", err)
+			return
+		}
+		trash := filepath.Join(home, ".Trash", "baton-desktop-"+strconv.FormatInt(time.Now().UnixNano(), 36)+"-"+filepath.Base(dir))
+		if err := os.Rename(dir, trash); err != nil {
+			t.Errorf("临时目录移入废纸篓失败：%v", err)
+		}
+	})
+	return dir
+}
+
+type runtimeLock struct {
+	BundleID string `json:"bundleId"`
+	Protocol struct {
+		IPCVersion   int      `json:"ipcVersion"`
+		Socket       string   `json:"socket"`
+		Credential   string   `json:"credential"`
+		BootstrapFD  int      `json:"bootstrapFd"`
+		Actions      []string `json:"actions"`
+		BridgeMethod string   `json:"bridgeMethod"`
+	} `json:"protocol"`
+	Node struct {
+		Source     string `json:"source"`
+		SHA256     string `json:"sha256"`
+		BundlePath string `json:"bundlePath"`
+	} `json:"node"`
+	Service struct {
+		BundlePath string `json:"bundlePath"`
+	} `json:"service"`
+}
+
+func readRuntimeLock(t *testing.T) runtimeLock {
+	t.Helper()
+	data, err := os.ReadFile("runtime.lock.json")
+	if err != nil {
+		t.Fatalf("读取版本锁失败：%v", err)
+	}
+	var lock runtimeLock
+	if err := json.Unmarshal(data, &lock); err != nil {
+		t.Fatalf("版本锁格式错误：%v", err)
+	}
+	return lock
+}
+
+func fileSHA256(t *testing.T, path string) string {
+	t.Helper()
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		t.Fatal(err)
+	}
+	return hex.EncodeToString(hash.Sum(nil))
+}
+
+// detachedRuntime 取被测运行时：Vitest 给出 App 主程序时按包内固定布局推导，否则用版本锁中的 Node 与 pnpm build 产出的服务入口。
+func detachedRuntime(t *testing.T) serviceRuntime {
+	t.Helper()
+	lock := readRuntimeLock(t)
+	var rt serviceRuntime
+	if executable := os.Getenv(testExecutableEnv); executable != "" {
+		rt = bundleRuntime(executable, "")
+	} else {
+		entry, err := filepath.Abs(filepath.Join("..", "dist", "workbench", "service.js"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rt = serviceRuntime{node: lock.Node.Source, entry: entry}
+	}
+	for _, path := range []string{rt.node, rt.entry} {
+		if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
+			t.Fatalf("缺少被测运行时文件 %s（开发布局需先运行 pnpm build）：%v", path, err)
+		}
+	}
+	if got := fileSHA256(t, rt.node); got != lock.Node.SHA256 {
+		t.Fatalf("Node 散列 %s 与版本锁 %s 不一致", got, lock.Node.SHA256)
+	}
+	return rt
+}
+
+func TestDetached(t *testing.T) {
+	rt := detachedRuntime(t)
+	rt.home = privateTestHome(t)
+	t.Cleanup(func() { stopServices(t, rt) }) // 晚注册先执行：先停本测试的服务，再移走目录
+	var reports []launchReport
+	service := 0
+
+	t.Run("两次启动只有一个窗口管理者", func(t *testing.T) {
+		first, second := startLaunch(t, rt, holdMode), startLaunch(t, rt, holdMode)
+		launched := []launchReport{first.report(t), second.report(t)}
+		reports = append(reports, launched...)
+		var winner, loser launchReport
+		managers := 0
+		for _, report := range launched {
+			if report.Manager {
+				managers++
+				winner = report
+			} else {
+				loser = report
+			}
+		}
+		if managers != 1 {
+			t.Fatalf("同一私有目录应只有一个窗口管理者，实际 %d：%+v", managers, launched)
+		}
+		if loser.Error != errManagerRunning.Error() || loser.ServicePID != 0 {
+			t.Fatalf("第二次启动应让出窗口管理且不连服务：%+v", loser)
+		}
+		assertHealthy(t, winner)
+		service = winner.ServicePID
+		if got := servicesFor(t, rt); len(got) != 1 || got[service] == 0 {
+			t.Fatalf("应只有窗口管理者启动的服务 %d，实际 %v", service, got)
+		}
+		first.exit(t)
+		second.exit(t)
+	})
+
+	t.Run("窗口关闭后服务存续且重开复用同一服务", func(t *testing.T) {
+		if service == 0 {
+			t.Fatal("前一步没有建立服务")
+		}
+		if got := servicesFor(t, rt); len(got) != 1 || got[service] != 1 {
+			t.Fatalf("窗口退出后服务 %d 应由系统接管继续运行，实际 %v", service, got)
+		}
+		reopened := startLaunch(t, rt, onceMode)
+		report := reopened.report(t)
+		reopened.exit(t)
+		reports = append(reports, report)
+		if !report.Manager {
+			t.Fatalf("前一个窗口退出后重开应成为窗口管理者：%+v", report)
+		}
+		assertHealthy(t, report)
+		if report.ServicePID != service {
+			t.Fatalf("重开窗口应复用服务 %d，实际连到 %d", service, report.ServicePID)
+		}
+		if got := servicesFor(t, rt); len(got) != 1 || got[service] == 0 {
+			t.Fatalf("重开后不应再启动服务：%v", got)
+		}
+	})
+
+	t.Run("系统PATH中没有Node仍能握手", func(t *testing.T) {
+		if len(reports) != 3 {
+			t.Fatalf("前两步应留下三次启动报告，实际 %d", len(reports))
+		}
+		for _, report := range reports {
+			if report.NodeOnPath {
+				t.Fatalf("模拟启动的 PATH 不应含 node：%+v", report)
+			}
+		}
+		t.Setenv("PATH", noNodePath)
+		if _, err := exec.LookPath("node"); err == nil {
+			t.Fatal("测试进程的 PATH 仍能找到 node")
+		}
+		bridge := &Bridge{runtime: rt}
+		for round := 0; round < 2; round++ {
+			id := newRequestID()
+			reply, err := bridge.Call(healthRequest(id))
+			if err != nil {
+				t.Fatalf("第 %d 次握手失败：%v", round+1, err)
+			}
+			assertHealthReply(t, id, reply)
+			if got := peerPID(bridge.session.conn); got != service {
+				t.Fatalf("第 %d 次应连到服务 %d，实际 %d", round+1, service, got)
+			}
+			if err := bridge.ServiceShutdown(); err != nil || bridge.session != nil {
+				t.Fatalf("关闭窗口只应断开本连接：%v", err)
+			}
+		}
+		if got := servicesFor(t, rt); len(got) != 1 || got[service] == 0 {
+			t.Fatalf("断开窗口连接后服务应继续运行：%v", got)
+		}
+	})
+
+	t.Run("残留地址不删除也不另起服务", func(t *testing.T) {
+		stale := rt
+		stale.home = privateTestHome(t)
+		socket := filepath.Join(stale.home, socketName)
+		listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		listener.SetUnlinkOnClose(false)
+		_ = listener.Close()
+		key := make([]byte, keyBytes)
+		_, _ = rand.Read(key)
+		if err := os.Chmod(socket, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stale.home, keyName), key, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		bridge := &Bridge{runtime: stale}
+		if _, err := bridge.Call(healthRequest(newRequestID())); !errors.Is(err, errServiceUnavailable) {
+			t.Fatalf("残留地址应报告服务不可用，实际 %v", err)
+		}
+		if info, err := os.Lstat(socket); err != nil || info.Mode()&fs.ModeSocket == 0 {
+			t.Fatalf("不应删除或替换无归属证据的残留地址：%v", err)
+		}
+		if got := servicesFor(t, stale); len(got) != 0 {
+			t.Fatalf("残留地址存在时不应另起服务：%v", got)
+		}
+	})
+}
+
+func TestWindowBoundary(t *testing.T) {
+	t.Run("Bridge只接受固定的健康请求", func(t *testing.T) {
+		home := filepath.Join("/tmp", "bt-never-"+newRequestID()[:8])
+		bridge := &Bridge{runtime: serviceRuntime{home: home, node: "/nonexistent/node", entry: "/nonexistent/service.js"}}
+		id := newRequestID()
+		envelope := `"version":1,"requestId":"` + id + `"`
+		rejected := []string{
+			``,
+			`null`,
+			`[]`,
+			`"health"`,
+			`{}`,
+			`{` + envelope + `,"action":"subscribe","params":{}}`,
+			`{` + envelope + `,"action":"exec","params":{"command":"rm -rf ~"}}`,
+			`{"version":2,"requestId":"` + id + `","action":"health","params":{}}`,
+			`{"version":"1","requestId":"` + id + `","action":"health","params":{}}`,
+			`{"version":1,"requestId":"not-a-uuid","action":"health","params":{}}`,
+			`{` + envelope + `,"action":"health","params":{"path":"/etc/passwd"}}`,
+			`{` + envelope + `,"action":"health","params":{},"peer":"admin"}`,
+			`{"Version":1,"requestId":"` + id + `","action":"health","params":{}}`,
+			`{` + envelope + `,"action":"health"}`,
+			`{` + envelope + `,"action":"health","params":null}`,
+			`{` + envelope + `,"action":"health","params":{}} {"action":"exec"}`,
+			`{` + envelope + `,"action":"health","params":{},"pad":"` + strings.Repeat("a", 5000) + `"}`,
+		}
+		for _, raw := range rejected {
+			reply, err := bridge.Call([]byte(raw))
+			if !errors.Is(err, errBridgeRejected) || reply != nil {
+				t.Errorf("应拒绝 %.80q，实际 reply=%q err=%v", raw, reply, err)
+			}
+		}
+		if bridge.session != nil {
+			t.Fatal("被拒请求不应连接服务")
+		}
+		if _, err := os.Stat(home); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("被拒请求不应创建私有目录：%v", err)
+		}
+	})
+
+	t.Run("窗口只取固定清单资源且只能调用BridgeCall", func(t *testing.T) {
+		var reached []string
+		next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			reached = append(reached, r.Method+" "+r.URL.RequestURI()+" "+string(body))
+			w.WriteHeader(http.StatusNoContent)
+		})
+		handler := restrictWindow(next)
+		serve := func(method, target, body string, header map[string]string) int {
+			req := httptest.NewRequest(method, target, strings.NewReader(body))
+			for name, value := range header {
+				req.Header.Set(name, value)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			return rec.Code
+		}
+		call := `{"object":0,"method":0,"args":{"call-id":"c1","methodName":"main.Bridge.Call","args":["e30="]}}`
+		var allowed []string
+		for _, path := range []string{"/", "/index.html", "/app.js", "/app.css", "/wails/runtime.js"} {
+			if code := serve(http.MethodGet, path, "", nil); code != http.StatusNoContent {
+				t.Errorf("固定清单资源 %s 应放行，实际 %d", path, code)
+			}
+			allowed = append(allowed, "GET "+path+" ")
+		}
+		if code := serve(http.MethodHead, "/app.js", "", nil); code != http.StatusNoContent {
+			t.Errorf("固定清单资源的 HEAD 应放行，实际 %d", code)
+		}
+		allowed = append(allowed, "HEAD /app.js ")
+		if code := serve(http.MethodPost, "/wails/runtime", call, nil); code != http.StatusNoContent {
+			t.Errorf("Bridge.Call 应放行，实际 %d", code)
+		}
+		allowed = append(allowed, "POST /wails/runtime "+call)
+		blocked := []struct {
+			method, target, body string
+			header               map[string]string
+		}{
+			{http.MethodGet, "/wails/custom.js", "", nil},
+			{http.MethodGet, "/wails/transport.js", "", nil},
+			{http.MethodGet, "/wails/stream/poll", "", nil},
+			{http.MethodGet, "/wails/event-payload/1", "", nil},
+			{http.MethodGet, "/Info.plist", "", nil},
+			{http.MethodGet, "/../Resources/NOTICE.md", "", nil},
+			{http.MethodPost, "/app.js", "", nil},
+			{http.MethodGet, "/wails/runtime", "", nil},
+			{http.MethodPost, "/wails/runtime", `{"object":9,"method":0,"args":{"url":"https://example.com"}}`, nil},
+			{http.MethodPost, "/wails/runtime", `{"object":1,"method":1,"args":{"text":"x"}}`, nil},
+			{http.MethodPost, "/wails/runtime", `{"object":5,"method":0,"args":{}}`, nil},
+			{http.MethodPost, "/wails/runtime", `{"object":10,"method":0,"args":{"call-id":"c1"}}`, nil},
+			{http.MethodPost, "/wails/runtime", `{"object":0,"method":0,"args":{"call-id":"c2","methodID":123}}`, nil},
+			{http.MethodPost, "/wails/runtime", `{"object":0,"method":0,"args":{"call-id":"c3","methodName":"main.Bridge.ServiceShutdown"}}`, nil},
+			{http.MethodPost, "/wails/runtime?object=9&method=0", "", nil},
+			{http.MethodPost, "/wails/runtime?object=0&method=0", call, nil},
+			{http.MethodPost, "/wails/runtime", call, map[string]string{"x-wails-chunk-id": "c1"}},
+			{http.MethodPost, "/wails/runtime", `{"object":0,"method":0,"args":{"call-id":"c4","methodName":"main.Bridge.Call","args":["` + strings.Repeat("A", 9000) + `"]}}`, nil},
+		}
+		for _, item := range blocked {
+			code := serve(item.method, item.target, item.body, item.header)
+			if code != http.StatusNotFound && code != http.StatusForbidden {
+				t.Errorf("%s %.60s 应拦截，实际 %d", item.method, item.target, code)
+			}
+		}
+		if !reflect.DeepEqual(reached, allowed) {
+			t.Fatalf("放行到 Wails 的请求应只有固定清单与 Bridge.Call：\n实际 %q\n期望 %q", reached, allowed)
+		}
+	})
+
+	t.Run("窗口资源内嵌且与固定清单一致", func(t *testing.T) {
+		var files []string
+		err := fs.WalkDir(windowFiles, "ui", func(path string, entry fs.DirEntry, err error) error {
+			if err == nil && !entry.IsDir() {
+				files = append(files, "/"+strings.TrimPrefix(path, "ui/"))
+			}
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var listed []string
+		for path := range windowAssets {
+			if path != "/" && !strings.HasPrefix(path, "/wails/") {
+				listed = append(listed, path)
+			}
+		}
+		sort.Strings(files)
+		sort.Strings(listed)
+		if !reflect.DeepEqual(files, listed) || len(files) == 0 {
+			t.Fatalf("内嵌资源 %v 应与固定清单 %v 一致", files, listed)
+		}
+	})
+
+	t.Run("启动前关闭Wails更新器辅助模式与开发服务器入口", func(t *testing.T) {
+		names := []string{
+			"WAILS_UPDATER_HELPER", "WAILS_UPDATER_HELPER_TARGET", "WAILS_UPDATER_HELPER_NEW",
+			"WAILS_UPDATER_HELPER_PID", "WAILS_UPDATER_HELPER_LOG", "WAILS_UPDATER_HELPER_READY",
+			"FRONTEND_DEVSERVER_URL",
+		}
+		for _, name := range names {
+			t.Setenv(name, "1")
+		}
+		t.Setenv("BATON_UNRELATED", "kept")
+		scrubLaunchEnvironment()
+		for _, name := range names {
+			if _, ok := os.LookupEnv(name); ok {
+				t.Errorf("启动前应清除 %s", name)
+			}
+		}
+		if os.Getenv("BATON_UNRELATED") != "kept" {
+			t.Fatal("不应清除无关环境变量")
+		}
+	})
+
+	t.Run("协议常量与包内布局符合版本锁", func(t *testing.T) {
+		lock := readRuntimeLock(t)
+		got := []any{lock.BundleID, lock.Protocol.IPCVersion, lock.Protocol.Socket, lock.Protocol.Credential,
+			lock.Protocol.BootstrapFD, lock.Protocol.Actions, lock.Protocol.BridgeMethod}
+		want := []any{bundleID, ipcVersion, socketName, keyName, bootstrapFD, []string{actionHealth}, bridgeMethod}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("版本锁 %v 与代码常量 %v 不一致", got, want)
+		}
+		rt := bundleRuntime("/Applications/Baton.app/Contents/MacOS/Baton", "/h")
+		contents := "/Applications/Baton.app/Contents/"
+		if rt.node != contents+lock.Node.BundlePath || rt.entry != contents+lock.Service.BundlePath || rt.home != "/h" {
+			t.Fatalf("包内运行时位置 %+v 与版本锁不一致", rt)
+		}
+	})
+}

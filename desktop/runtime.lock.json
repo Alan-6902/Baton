@@ -1,0 +1,118 @@
+{
+  "schemaVersion": 1,
+  "bundleId": "local.baton.workbench",
+  "architecture": "arm64",
+  "minimumSystemVersion": "13.5",
+  "distribution": {
+    "kind": "local-test-package",
+    "signed": false,
+    "notarized": false
+  },
+  "protocol": {
+    "ipcVersion": 1,
+    "transport": "unix-socket",
+    "socket": "workbench.sock",
+    "credential": "workbench.key",
+    "bootstrapFd": 3,
+    "maxRequestBytes": 4096,
+    "actions": ["health"],
+    "bridgeMethod": "main.Bridge.Call"
+  },
+  "node": {
+    "version": "26.5.0",
+    "source": "/usr/local/bin/node",
+    "architecture": "arm64",
+    "minimumSystemVersion": "13.5",
+    "sha256": "cbee2298aee5cc476bf8d5441e7348b627254a39d869743a5b04489028c729d4",
+    "signature": {
+      "authority": "Developer ID Application: Node.js Foundation (HX7739G8FX)",
+      "teamIdentifier": "HX7739G8FX"
+    },
+    "license": {
+      "spdx": "MIT",
+      "notice": "node",
+      "url": "https://raw.githubusercontent.com/nodejs/node/v26.5.0/LICENSE",
+      "sha256": "148eacf7863ef4329224a29398623077200a27194aa075569faf4a0a85566ca5"
+    },
+    "bundlePath": "Helpers/node"
+  },
+  "service": {
+    "source": "src/workbench/service.ts",
+    "files": ["contracts.js", "ipc.js", "service.js", "storage.js"],
+    "bundlePath": "Resources/service/service.js"
+  },
+  "go": {
+    "version": "go1.27.1",
+    "license": {
+      "spdx": "BSD-3-Clause",
+      "notice": "go",
+      "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+    }
+  },
+  "goModules": [
+    {
+      "path": "github.com/adrg/xdg",
+      "version": "v0.5.3",
+      "sum": "h1:xRnxJXne7+oWDatRhR1JLnvuccuIeCoBu2rtuLqQB78=",
+      "license": {
+        "spdx": "MIT",
+        "notice": "xdg",
+        "sha256": "fb119fabde05e05b70b07f445b3f41863b22326c0ebb5b7bee9f0309112d3640"
+      }
+    },
+    {
+      "path": "github.com/wailsapp/wails/v3",
+      "version": "v3.0.0-beta.24",
+      "sum": "h1:YmD11T9FYtuKIBgyC7JbkwPzLqNZ2IysQ7rZ3pDG1tI=",
+      "license": {
+        "spdx": "MIT",
+        "notice": "wails",
+        "sha256": "cede95c28e6e9d67d1c1e49e8ba3c20250c7d4080c3faca1579b6732327ae40d"
+      },
+      "bundledNotices": [
+        {
+          "name": "nanoid",
+          "spdx": "MIT",
+          "notice": "nanoid",
+          "source": "internal/runtime/desktop/@wailsio/runtime/src/nanoid.ts",
+          "sha256": "74aa02f1a2ec834c227ca6520540f152d7bde8e07471f6f62b3003c1a4aa8cd5"
+        },
+        {
+          "name": "is-callable",
+          "spdx": "MIT",
+          "notice": "is-callable",
+          "source": "internal/runtime/desktop/@wailsio/runtime/src/callable.ts",
+          "sha256": "c16d06f1808d8d8c6ec0f6b6fb7e951126c46730fbb67320863a81f8aa8ca033"
+        },
+        {
+          "name": "htmx",
+          "spdx": "BSD-2-Clause",
+          "notice": "htmx",
+          "source": "internal/runtime/desktop/@wailsio/runtime/src/utils.ts",
+          "sha256": "46369433188a8ebf9c87369933b87b3a6c4eeb87f642b37fdc6a658d06c3e373"
+        }
+      ]
+    }
+  ],
+  "npmPackages": [
+    {
+      "name": "zod",
+      "version": "3.25.76",
+      "license": {
+        "spdx": "MIT",
+        "notice": "zod",
+        "sha256": "3f1189b28e3866e0d979968d466b78f813f76827cfdca1fbb124cc0a5c8841f8"
+      },
+      "bundlePath": "Resources/service/node_modules/zod"
+    }
+  ],
+  "references": [
+    {
+      "name": "Magpie",
+      "version": "0.1.5560",
+      "license": "MIT",
+      "role": "architecture-reference",
+      "reusedFiles": 0
+    }
+  ]
+}
