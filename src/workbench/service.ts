@@ -13,9 +13,23 @@ const BOOTSTRAP_FD = 3;
 const MAX_REQUEST_BYTES = 4096;
 const MAX_SOCKET_BYTES = 103; // macOS sockaddr_un.sun_path 留出结尾的 NUL。
 
+export interface StatusChannelAdapter {
+  readonly socketPath: string;
+  subscribe(listener: (frame: StatusFrame) => void): () => void;
+  close(): Promise<void>;
+}
+
+export interface ServeWorkbenchOptions {
+  readonly statusChannel?: StatusChannelAdapter;
+  readonly closeStatusChannelOnClose?: boolean;
+}
+
 export interface ServiceHandle {
   socketPath: string;
+  statusSocketPath?: string;
   publish(frame: StatusFrame): void;
+  attachStatusChannel(channel: StatusChannelAdapter): () => void;
+  subscriberCount(): number;
   close(): Promise<void>;
 }
 
@@ -89,7 +103,11 @@ async function publishSocket(bound: string, path: string) {
   }
 }
 
-export async function serveWorkbench(home: string, handlers: ActionMap): Promise<ServiceHandle> {
+export async function serveWorkbench(
+  home: string,
+  handlers: ActionMap,
+  options?: ServeWorkbenchOptions,
+): Promise<ServiceHandle> {
   const socketPath = join(home, SOCKET_NAME);
   // Node 关闭监听器时会自动移除最初绑定的名字，不能让它误删被替换的公共路径。
   const bound = join(home, `.${randomBytes(8).toString('hex')}`);
@@ -112,8 +130,45 @@ export async function serveWorkbench(home: string, handlers: ActionMap): Promise
     throw error;
   });
 
+  function publish(raw: StatusFrame): void {
+    const frame = parseFrame(raw);
+    const event = encode({ event: 'status', frame });
+    for (const [socket, filter] of clients) {
+      if (!filter || (filter.runId && filter.runId !== frame.ref.runId)) continue;
+      if (socket.writableNeedDrain) socket.destroy();
+      else socket.write(event);
+    }
+  }
+
+  const attached = new Set<{ channel: StatusChannelAdapter; detach: () => void }>();
+  let currentStatusSocketPath: string | undefined;
+
+  function attachStatusChannel(channel: StatusChannelAdapter): () => void {
+    const detach = channel.subscribe(frame => publish(frame));
+    const entry = { channel, detach };
+    attached.add(entry);
+    currentStatusSocketPath = channel.socketPath;
+    return () => {
+      if (!attached.delete(entry)) return;
+      detach();
+      const last = [...attached].at(-1);
+      currentStatusSocketPath = last?.channel.socketPath;
+    };
+  }
+
+  if (options?.statusChannel) {
+    attachStatusChannel(options.statusChannel);
+  }
+
   let closing: Promise<void> | undefined;
   async function close() {
+    const channelsToClose: StatusChannelAdapter[] = [];
+    for (const entry of attached) {
+      entry.detach();
+      if (options?.closeStatusChannelOnClose) channelsToClose.push(entry.channel);
+    }
+    attached.clear();
+    currentStatusSocketPath = undefined;
     try {
       const current = await fs.lstat(socketPath, { bigint: true }).catch(() => undefined);
       if (current?.isSocket() && current.dev === owner.dev && current.ino === owner.ino) {
@@ -124,18 +179,24 @@ export async function serveWorkbench(home: string, handlers: ActionMap): Promise
       server.close();
       for (const socket of clients.keys()) socket.destroy();
       await stopped;
+      for (const channel of channelsToClose) {
+        await channel.close().catch(() => {});
+      }
     }
   }
   return {
     socketPath,
-    publish(raw) {
-      const frame = parseFrame(raw);
-      const event = encode({ event: 'status', frame });
-      for (const [socket, filter] of clients) {
-        if (!filter || (filter.runId && filter.runId !== frame.ref.runId)) continue;
-        if (socket.writableNeedDrain) socket.destroy();
-        else socket.write(event);
+    get statusSocketPath() {
+      return currentStatusSocketPath;
+    },
+    publish,
+    attachStatusChannel,
+    subscriberCount() {
+      let count = 0;
+      for (const filter of clients.values()) {
+        if (filter !== null) count++;
       }
+      return count;
     },
     close: () => closing ??= close(),
   };

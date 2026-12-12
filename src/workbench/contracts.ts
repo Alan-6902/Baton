@@ -47,3 +47,42 @@ export function parseFrame(raw: unknown): StatusFrame {
     throw new Error('invalid-status-frame');
   }
 }
+
+export const RECEIPT_STATES = Object.freeze(['delivered', 'failed', 'unknown'] as const);
+export const RECEIPT_REASON_CODES = Object.freeze([
+  ...FRAME_REASON_CODES,
+  'invalid-claim',
+  'already-started',
+  'adapter-unavailable',
+  'launch-failed',
+  'backend-mismatch',
+] as const);
+
+export type ReceiptState = (typeof RECEIPT_STATES)[number];
+export type ReceiptReasonCode = (typeof RECEIPT_REASON_CODES)[number];
+
+const receiptSchema = z.strictObject({
+  requestId: id,
+  ref: refSchema,
+  source: z.enum(FRAME_SOURCES),
+  ownerEpoch: counter,
+  state: z.enum(RECEIPT_STATES),
+  observedAt: z.number().int().safe().nonnegative(),
+  instanceId: id.optional(),
+  processEpoch: counter.optional(),
+  jumpRef: id.optional(),
+  reasonCode: z.enum(RECEIPT_REASON_CODES).optional(),
+}).refine(
+  value => (value.instanceId === undefined) === (value.processEpoch === undefined),
+  { message: 'paired-instance-required' },
+);
+
+export type Receipt = z.infer<typeof receiptSchema>;
+
+export function parseReceipt(raw: unknown): Receipt {
+  try {
+    return receiptSchema.parse(raw);
+  } catch {
+    throw new Error('invalid-receipt');
+  }
+}
