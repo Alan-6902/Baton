@@ -1,6 +1,6 @@
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { chmodSync, mkdirSync, mkdtempSync, promises as fs, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
 import { homedir } from 'node:os';
@@ -30,6 +30,7 @@ import {
   type ProcessProbeFn,
   type TmuxControllerConfig,
 } from '../../src/workbench/execution/tmux.js';
+import * as tmux from '../../src/workbench/execution/tmux.js';
 import { compileRun } from '../../src/workbench/schedule/graph.js';
 import { reconcile } from '../../src/workbench/schedule/recovery.js';
 import { RunStore } from '../../src/workbench/schedule/run-store.js';
@@ -59,7 +60,7 @@ const sandboxes: TestSandbox[] = [];
 const openSockets = new Set<Socket>();
 const activeServices: ServiceHandle[] = [];
 const activeChannels: StatusChannel[] = [];
-const spawnedPids: number[] = [];
+const activeHosts = new Set<TestHost>();
 
 function computeWorkspaceKey(dir: string): string {
   const real = realpathSync(dir);
@@ -87,7 +88,7 @@ function runIsolatedTmux(sandbox: TestSandbox, args: readonly string[]): string 
 function writeFakeCliScript(scriptPath: string): void {
   const source = `
 import { createHmac } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { createInterface } from 'node:readline';
 
@@ -142,6 +143,23 @@ process.on('SIGTERM', () => {
 });
 
 async function main() {
+  if (mode === 'deferred-headless') {
+    // 即使用例中途失败也会自行退出，不依赖未核实的 PID 清理。
+    writeFileSync(triggerDir + '/ready', '1');
+    const deadline = Date.now() + 4000;
+    try {
+      while (!existsSync(triggerDir + '/finish') && Date.now() < deadline) {
+        if (existsSync(triggerDir + '/report')) {
+          await sendReport({ seq: 1, state: 'succeeded', observedAt: Date.now() });
+          break;
+        }
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+    } finally {
+      writeFileSync(triggerDir + '/finished', '1');
+    }
+    return;
+  }
   if (mode === 'silent-exit0') {
     setTimeout(() => process.exit(0), 120);
     return;
@@ -370,6 +388,74 @@ function trashOwnedSandbox(sandbox: TestSandbox): void {
   }
 }
 
+type TestHost = EventEmitter & Pick<ChildProcess, 'pid' | 'exitCode' | 'signalCode' | 'kill'>;
+
+function trackHost(child: TestHost): void {
+  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+  activeHosts.add(child);
+  const forget = () => activeHosts.delete(child);
+  child.once('exit', forget);
+  child.once('close', forget);
+}
+
+async function cleanupHosts(): Promise<void> {
+  for (const child of activeHosts) {
+    activeHosts.delete(child);
+    if (child.exitCode !== null || child.signalCode !== null) continue;
+    // 只使用本次 spawn 返回的活跃句柄，绝不按可能已复用的数字 PID 补杀。
+    const closed = once(child, 'close');
+    child.kill('SIGKILL');
+    await closed;
+  }
+}
+
+describe('hostCleanup', () => {
+  it('正常关闭、异常退出或启动失败后，重复清理都不能向已复用的 PID 发信号', async () => {
+    const signal = vi.spyOn(process, 'kill').mockImplementation(() => true);
+    const makeHost = () => Object.assign(new EventEmitter(), {
+      pid: 2_147_483_647,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      kill: vi.fn(() => true),
+    });
+    try {
+      const normal = makeHost();
+      trackHost(normal);
+      normal.exitCode = 0;
+      normal.emit('exit', 0, null);
+      normal.emit('close', 0, null);
+      const early = makeHost();
+      trackHost(early);
+      early.signalCode = 'SIGTERM';
+      early.emit('exit', null, 'SIGTERM');
+      const failed = makeHost();
+      trackHost(failed);
+      failed.emit('close', -1, null);
+      const reused = makeHost();
+      await cleanupHosts();
+      await cleanupHosts();
+      expect(signal).not.toHaveBeenCalled();
+      for (const host of [normal, early, failed, reused]) expect(host.kill).not.toHaveBeenCalled();
+
+      // 相同编号的新对象只有被本次显式跟踪后才归清理器所有。
+      reused.kill.mockImplementation(() => {
+        reused.signalCode = 'SIGKILL';
+        reused.emit('exit', null, 'SIGKILL');
+        reused.emit('close', null, 'SIGKILL');
+        return true;
+      });
+      trackHost(reused);
+      await cleanupHosts();
+      await cleanupHosts();
+      expect(reused.kill).toHaveBeenCalledTimes(1);
+      expect(signal).not.toHaveBeenCalled();
+    } finally {
+      await cleanupHosts();
+      signal.mockRestore();
+    }
+  });
+});
+
 afterEach(async () => {
   for (const socket of openSockets) socket.destroy();
   openSockets.clear();
@@ -379,18 +465,137 @@ afterEach(async () => {
   while (activeChannels.length > 0) {
     await activeChannels.pop()!.close().catch(() => {});
   }
-  while (spawnedPids.length > 0) {
-    const pid = spawnedPids.pop()!;
-    try {
-      process.kill(pid, 'SIGKILL');
-    } catch {
-      // 已退出
-    }
-  }
+  await cleanupHosts();
   while (sandboxes.length > 0) {
     const sandbox = sandboxes.pop()!;
     await killTmuxServer(sandbox.tmuxConfig).catch(() => {});
     trashOwnedSandbox(sandbox);
+  }
+});
+
+it('tmuxGeneration：同一专属 socket 重建后允许跨代复用编号，但同代重复和旧身份仍拒绝', async () => {
+  const sandbox = createSandbox();
+  const channel = await createStatusChannel(sandbox.home);
+  activeChannels.push(channel);
+  const options = {
+    home: sandbox.home,
+    adapters: new Map<Claim['cli'], CliAdapter>([['claude', makeAdapter(sandbox, { mode: 'silent-alive' })]]),
+    workspaceRoots: new Map([['root-main', sandbox.work]]),
+    tmux: sandbox.tmuxConfig,
+  };
+  const executor = new LocalExecutor({ ...options, statusChannel: channel });
+  const first = makeClaim(sandbox);
+  const second = makeClaim(sandbox, { ref: { ...first.ref, taskId: 'task-2', attemptId: 'attempt-2' } });
+  expect((await executor.start(first)).state).toBe('delivered');
+  const oldPane = executor.getTmuxBinding(first.ref)!;
+  await killTmuxServer(sandbox.tmuxConfig);
+  // tmux 退出后可能保留专属 socket 文件，不能用路径存在性代替进程身份。
+  await vi.waitFor(() => expect(probeProcess(oldPane.serverPid, oldPane.serverStartedAt).status).toBe('exited'));
+  expect((await executor.start(second)).state).toBe('delivered');
+  const newPane = executor.getTmuxBinding(second.ref)!;
+  expect(newPane).toMatchObject({
+    socketPath: oldPane.socketPath, sessionId: oldPane.sessionId,
+    windowId: oldPane.windowId, paneId: oldPane.paneId,
+  });
+  expect(newPane.serverPid).not.toBe(oldPane.serverPid);
+  await executor.flushPersistence();
+  await channel.close();
+  const restored = await createStatusChannel(sandbox.home);
+  activeChannels.push(restored);
+  const cold = new LocalExecutor({ ...options, statusChannel: restored });
+  await cold.recover();
+  expect(await cold.focusAttempt(second.ref)).toMatchObject({ status: 'focused', matched: { panePid: newPane.panePid } });
+  expect(await cold.focusAttempt(first.ref)).toMatchObject({ status: 'unlocated', reasonCode: 'server-replaced' });
+  expect(restored.getBinding(first.ref.attemptId)).toBeUndefined();
+  expect(restored.getBinding(second.ref.attemptId)?.instanceId).toBe(newPane.instanceId);
+
+  // 在隔离副本上分别模拟服务 PID 复用、同一服务内重复和跨项目错配。
+  const file = 'local-execution-bindings.json';
+  const original = await fs.readFile(join(sandbox.home, file), 'utf8');
+  for (const variant of ['reused-pid', 'duplicate', 'wrong-project']) {
+    const home = join(sandbox.root, variant);
+    mkdirSync(home, { mode: 0o700 });
+    const snapshot = JSON.parse(original);
+    const prior = snapshot.entries[0].tmuxBinding;
+    prior.serverPid = newPane.serverPid;
+    prior.serverStartedAt = variant === 'duplicate' ? newPane.serverStartedAt : 'previous-generation';
+    if (variant === 'wrong-project') prior.projectId = 'other-project';
+    const bytes = JSON.stringify(snapshot);
+    writeFileSync(join(home, file), bytes, { mode: 0o600 });
+    const copy = new LocalExecutor({ ...options, home, statusChannel: restored });
+    await copy.recover();
+    expect(copy.getTmuxBinding(second.ref)).toEqual(variant === 'reused-pid' ? newPane : undefined);
+    expect((await copy.focusAttempt(first.ref)).status).toBe('unlocated');
+    expect(await fs.readFile(join(home, file), 'utf8')).toBe(bytes);
+  }
+  expect((await cold.cancel(first.ref)).evidence).toBe('unverified');
+  expect(await cold.inspectProcessPresence(second.ref)).toBe('present');
+  expect((await cold.cancel(second.ref)).evidence).toBe('stop-proven');
+});
+
+it.each(['late', 'restart'])('headlessIdentity：已启动但暂缺出生时间时保守防重发（%s）', async scenario => {
+  const sandbox = createSandbox();
+  const triggerDir = sandbox.work;
+  const channel = await createStatusChannel(sandbox.home);
+  activeChannels.push(channel);
+  let launches = 0;
+  const adapter = makeAdapter(sandbox, {
+    mode: 'deferred-headless', interactive: false, triggerDir,
+    onBuild() { launches++; },
+  });
+  const options = {
+    home: sandbox.home,
+    adapters: new Map<Claim['cli'], CliAdapter>([['claude', adapter]]),
+    workspaceRoots: new Map([['root-main', sandbox.work]]),
+    tmux: sandbox.tmuxConfig,
+  };
+  const claim = makeClaim(sandbox);
+  const executor = new LocalExecutor({ ...options, statusChannel: channel });
+  const startTime = vi.spyOn(tmux, 'readProcessStartTime').mockReturnValue(undefined);
+  const signal = vi.spyOn(process, 'kill').mockImplementation(() => true);
+  const marker = (name: string) => join(triggerDir, name);
+  try {
+    const receipt = await executor.start(claim);
+    await vi.waitFor(async () => expect(await fs.readFile(marker('ready'), 'utf8')).toBe('1'));
+    expect(receipt).toMatchObject({ state: 'unknown', reasonCode: 'source-unavailable', ref: claim.ref });
+    expect(await executor.start(claim)).toEqual(receipt);
+    expect(await executor.start({ ...claim, fresh: false })).toEqual(receipt);
+    expect(await executor.cancel(claim.ref)).toMatchObject({ state: 'unknown', evidence: 'unverified' });
+    expect(await executor.observe(claim.ref)).toMatchObject({ state: 'unknown', evidence: 'unverified' });
+    expect(signal).not.toHaveBeenCalled();
+    await executor.flushPersistence();
+    const saved = JSON.parse(await fs.readFile(join(sandbox.home, 'local-execution-bindings.json'), 'utf8'));
+    expect(saved.entries[0]).not.toHaveProperty('headlessProcess');
+    expect(saved.entries[0]).not.toHaveProperty('pendingChild');
+    startTime.mockRestore();
+    if (scenario === 'restart') {
+      await channel.close();
+      const restored = await createStatusChannel(sandbox.home);
+      activeChannels.push(restored);
+      const cold = new LocalExecutor({ ...options, statusChannel: restored });
+      await cold.recover();
+      expect(await cold.start(claim)).toEqual(receipt);
+      expect(await cold.start({ ...claim, fresh: false })).toEqual(receipt);
+      expect((await cold.cancel(claim.ref)).evidence).toBe('unverified');
+      expect(restored.getBinding(claim.ref.attemptId)).toBeUndefined();
+      expect(signal).not.toHaveBeenCalled();
+    } else {
+      signal.mockRestore();
+      writeFileSync(marker('report'), '1');
+      // 由原进程重新鉴别触发身份补证，不能依赖窗口先轮询 observe。
+      await vi.waitFor(() => expect(channel.getBinding(claim.ref.attemptId)?.lastSeq()).toBe(1));
+      expect(await executor.observe(claim.ref)).toMatchObject({
+        state: 'succeeded', evidence: 'verified', seq: 1,
+        instance: { instanceId: receipt.instanceId, processEpoch: receipt.processEpoch },
+      });
+      await executor.flushPersistence();
+    }
+    expect(launches).toBe(1);
+  } finally {
+    startTime.mockRestore();
+    signal.mockRestore();
+    writeFileSync(marker('finish'), '1');
+    await vi.waitFor(async () => expect(await fs.readFile(marker('finished'), 'utf8')).toBe('1'));
   }
 });
 
@@ -1224,8 +1429,10 @@ describe('paneReuse', () => {
 
     const startDetachedService = async () => {
       const child = spawn(process.execPath, ['--import', 'tsx', serviceEntry, serviceHome, '--bootstrap-fd3'], {
+        env: cleanTmuxEnv(sandbox.tmpHome),
         stdio: ['ignore', 'pipe', 'pipe', 'pipe'],
       });
+      trackHost(child);
       const pipe = child.stdio[3];
       if (!(pipe instanceof Readable)) throw new Error('missing-fd3');
       const chunks: Buffer[] = [];
@@ -1816,7 +2023,7 @@ for await (const line of rl) {
         env: cleanTmuxEnv(sandbox.tmpHome),
         stdio: ['pipe', 'pipe', 'pipe'],
       });
-      if (child.pid) spawnedPids.push(child.pid);
+      trackHost(child);
       const rl = createInterface({ input: child.stdout! });
       const iter = rl[Symbol.asyncIterator]();
       const nextJson = async () => {

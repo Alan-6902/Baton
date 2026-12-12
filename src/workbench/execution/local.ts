@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { type ChildProcess, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { accessSync, constants as fsConstants, realpathSync, statSync } from 'node:fs';
 import { basename, isAbsolute, join, relative } from 'node:path';
@@ -233,7 +233,9 @@ interface AttemptRecord {
   readonly receipt: Receipt;
   readonly interactive: boolean;
   readonly tmuxBinding?: TmuxOriginBinding;
-  readonly headlessProcess?: HeadlessProcessBinding;
+  headlessProcess?: HeadlessProcessBinding;
+  // 只在内存中保留本次启动的子进程句柄，未确认启动时间的 PID 不落盘、不用于发信号。
+  pendingChild?: ChildProcess;
   readonly resumeDescriptor?: ResumeDescriptor;
   lastSeq: number;
   lastSignature?: string;
@@ -348,11 +350,7 @@ function sameRef(a: Ref, b: Ref): boolean {
   );
 }
 
-interface LiveTarget {
-  readonly interactive: boolean;
-  readonly tmuxBinding?: TmuxOriginBinding;
-  readonly headlessProcess?: HeadlessProcessBinding;
-}
+type LiveTarget = Pick<AttemptRecord, 'interactive' | 'tmuxBinding' | 'headlessProcess' | 'pendingChild'>;
 
 export class LocalExecutor implements Executor {
   readonly backend = 'local' as const;
@@ -419,6 +417,16 @@ export class LocalExecutor implements Executor {
     await this.#persistQueue;
   }
 
+  #confirmPendingChild(target: LiveTarget): void {
+    const child = target.pendingChild;
+    if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+    const startedAt = readProcessStartTime(child.pid);
+    if (!startedAt) return;
+    target.headlessProcess = { pid: child.pid, startedAt };
+    target.pendingChild = undefined;
+    void this.#persistBindings().catch(() => {});
+  }
+
   async #verifyLiveTarget(target: LiveTarget): Promise<AttemptIdentityVerdict> {
     if (target.interactive && target.tmuxBinding) {
       const inspected = await inspectTmuxPane(target.tmuxBinding, {
@@ -432,6 +440,7 @@ export class LocalExecutor implements Executor {
       }
       return 'unverifiable';
     }
+    this.#confirmPendingChild(target);
     if (!target.interactive && target.headlessProcess) {
       const probe = this.#probeProcess(target.headlessProcess.pid, target.headlessProcess.startedAt);
       if (probe.status === 'alive') return 'valid';
@@ -498,12 +507,20 @@ export class LocalExecutor implements Executor {
       ) {
         return { ok: false };
       }
-      const paneKey = `${tb.socketPath}|${tb.sessionId}|${tb.windowId}|${tb.paneId}`;
+      const paneKey = JSON.stringify([
+        tb.socketPath, tb.serverPid, tb.serverStartedAt, tb.sessionId, tb.windowId, tb.paneId,
+      ]);
       if (seenPanes.has(paneKey)) return { ok: false };
       seenPanes.add(paneKey);
     } else {
       const hp = entry.headlessProcess;
-      if (!hp || entry.tmuxBinding !== undefined || !hp.startedAt.trim()) return { ok: false };
+      if (entry.tmuxBinding !== undefined || (hp && !hp.startedAt.trim())) return { ok: false };
+      // 无头进程启动后暂时无法取证时，仅允许恢复原始的防重发记录。
+      if (!hp) {
+        const unresolved = receipt.state === 'unknown' && receipt.reasonCode === 'source-unavailable';
+        if (!unresolved || !entry.bindingId || entry.lastSeq !== 0 ||
+            entry.lastSignature !== undefined || entry.terminalState !== undefined) return { ok: false };
+      }
     }
 
     seenKeys.add(key);
@@ -607,7 +624,7 @@ export class LocalExecutor implements Executor {
           };
 
           // 若未吊销且具备 bindingId，则在核验未被替换后尝试从 0600 凭据文件恢复状态通道鉴权。
-          if (!record.revoked && record.bindingId) {
+          if (!record.revoked && record.bindingId && (record.tmuxBinding || record.headlessProcess)) {
             const initialVerdict = await this.#verifyLiveTarget(liveTarget);
             if (initialVerdict === 'replaced') {
               record.compromised = true;
@@ -750,8 +767,8 @@ export class LocalExecutor implements Executor {
 
     const key = attemptKeyOf(claim.ref);
     const existing = this.#attempts.get(key);
-    if (!claim.fresh) {
-      // 非首次派发权：绝不新起进程；有已匹配记录则幂等返回原回执，否则保守返回 unknown。
+    if (!claim.fresh || existing?.receipt.state === 'unknown') {
+      // 重放或已有启动待核实：复用匹配的回执，不能把不确定的启动改判为失败。
       if (existing && existing.ownerEpoch === claim.ownerEpoch) {
         return existing.receipt;
       }
@@ -886,7 +903,7 @@ export class LocalExecutor implements Executor {
       }
 
       let tmuxBinding: TmuxOriginBinding | undefined;
-      let headlessProcess: HeadlessProcessBinding | undefined;
+      let spawnedChild: ChildProcess | undefined;
 
       try {
         if (command.interactive) {
@@ -907,7 +924,7 @@ export class LocalExecutor implements Executor {
           });
         } else {
           // 必须监听 spawn 与异步 error 事件，防止 ENOEXEC/ENOENT 崩掉服务或伪造已送达。
-          headlessProcess = await new Promise<HeadlessProcessBinding>((resolve, reject) => {
+          spawnedChild = await new Promise<ChildProcess>((resolve, reject) => {
             const child = spawn(command.executable, [...command.args], {
               cwd: verifiedCwd,
               env: childEnv,
@@ -915,26 +932,10 @@ export class LocalExecutor implements Executor {
               stdio: 'ignore',
               shell: false,
             });
-            let settled = false;
-            child.once('error', err => {
-              if (settled) return;
-              settled = true;
-              reject(err);
-            });
+            child.once('error', reject);
             child.once('spawn', () => {
-              if (settled) return;
-              settled = true;
-              if (!child.pid) {
-                reject(new Error('spawn-missing-pid'));
-                return;
-              }
               child.unref();
-              const startedAt = readProcessStartTime(child.pid);
-              if (!startedAt) {
-                reject(new Error('process-start-time-unavailable'));
-                return;
-              }
-              resolve({ pid: child.pid, startedAt });
+              resolve(child);
             });
           });
         }
@@ -944,7 +945,13 @@ export class LocalExecutor implements Executor {
         return this.#makeReceipt(claim, 'failed', { reasonCode: 'launch-failed' });
       }
 
-      const receipt = this.#makeReceipt(claim, 'delivered', {
+      // spawn 已成功时，即使系统暂时无法返回出生时间，也不能允许重派。
+      const pid = spawnedChild?.pid;
+      const startedAt = pid ? readProcessStartTime(pid) : undefined;
+      const headlessProcess = pid && startedAt ? { pid, startedAt } : undefined;
+      const pendingChild = headlessProcess ? undefined : spawnedChild;
+      const receipt = this.#makeReceipt(claim, pendingChild ? 'unknown' : 'delivered', {
+        reasonCode: pendingChild ? 'source-unavailable' : undefined,
         instanceId,
         processEpoch,
         jumpRef,
@@ -969,6 +976,7 @@ export class LocalExecutor implements Executor {
         interactive: command.interactive,
         tmuxBinding,
         headlessProcess,
+        pendingChild,
         resumeDescriptor,
         lastSeq: 0,
         revoked: false,
@@ -976,13 +984,13 @@ export class LocalExecutor implements Executor {
       };
       this.#attempts.set(key, record);
 
-      const liveTarget: LiveTarget = {
-        interactive: command.interactive,
-        tmuxBinding,
-        headlessProcess,
-      };
+      pendingChild?.once('exit', () => {
+        if (!record.pendingChild) return;
+        record.pendingChild = undefined;
+        void binding.revoke().catch(() => {});
+      });
       binding.setIdentityVerifier(async () => {
-        const verdict = await this.#verifyLiveTarget(liveTarget);
+        const verdict = await this.#verifyLiveTarget(record);
         if (verdict === 'replaced') {
           record.compromised = true;
           record.revoked = true;
@@ -990,7 +998,7 @@ export class LocalExecutor implements Executor {
         }
         return verdict;
       });
-      settleLaunch(liveTarget);
+      settleLaunch(record);
       await this.#persistBindings();
 
       return receipt;
@@ -1003,6 +1011,7 @@ export class LocalExecutor implements Executor {
     await this.#ensureLoaded();
     const record = this.#attempts.get(attemptKeyOf(ref));
     if (!record) return 'missing';
+    this.#confirmPendingChild(record);
     if (record.interactive && record.tmuxBinding) {
       const inspected = await inspectTmuxPane(record.tmuxBinding, {
         tmuxBin: this.#tmux.tmuxBin,
@@ -1047,6 +1056,7 @@ export class LocalExecutor implements Executor {
     if (record.cancelledObservation) {
       return record.cancelledObservation;
     }
+    this.#confirmPendingChild(record);
 
     const latest = record.binding?.latestEvent();
     if (latest && latest.frame.seq > record.lastSeq) {
@@ -1252,6 +1262,7 @@ export class LocalExecutor implements Executor {
     if (record.cancelledObservation) {
       return record.cancelledObservation;
     }
+    this.#confirmPendingChild(record);
 
     const unverifiedObs = (reasonCode: 'identity-mismatch' | 'source-unavailable' | 'timeout') =>
       parseObservation({
