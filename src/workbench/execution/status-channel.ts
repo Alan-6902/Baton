@@ -22,8 +22,6 @@ const KEY_BYTES = 32;
 const MAX_LINE_BYTES = 4096;
 const MAX_SOCKET_BYTES = 103;
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
-// 仅原持有者明确汇报 succeeded / failed 时由通道封口；普通 cancelled 帧不替代进程级 stop-proven，不锁死通道绑定。
-const TERMINAL_STATES = new Set<FrameState>(['succeeded', 'failed']);
 
 export const REQUIRED_ACTIONS = Object.freeze([
   'none',
@@ -66,6 +64,12 @@ const reportSchema = z.strictObject({
   source: z.literal('local').optional(),
 });
 
+export type AttemptIdentityVerdict = 'valid' | 'replaced' | 'unverifiable';
+
+export type AttemptIdentityVerifier = (
+  phase: 'auth' | 'report',
+) => Promise<AttemptIdentityVerdict> | AttemptIdentityVerdict;
+
 export interface AttemptBindingInput {
   readonly claim: Claim;
   readonly sessionId: string;
@@ -73,6 +77,24 @@ export interface AttemptBindingInput {
   readonly processEpoch: number;
   readonly configuredModelRef?: string;
   readonly jumpRef?: string;
+  readonly verifyIdentity?: AttemptIdentityVerifier;
+}
+
+export interface RestoreAttemptBindingInput {
+  readonly bindingId: string;
+  readonly ref: Readonly<Ref>;
+  readonly roleId: string;
+  readonly phase: string;
+  readonly ownerEpoch: number;
+  readonly sessionId: string;
+  readonly instanceId: string;
+  readonly processEpoch: number;
+  readonly configuredModelRef?: string;
+  readonly jumpRef?: string;
+  readonly lastSeq: number;
+  readonly lastSignature?: string;
+  readonly terminalState?: 'succeeded' | 'failed';
+  readonly verifyIdentity?: AttemptIdentityVerifier;
 }
 
 export interface AttemptStatusEvent {
@@ -95,8 +117,16 @@ export interface AttemptBinding {
   readonly processEpoch: number;
   readonly ownerEpoch: number;
   readonly revoked: boolean;
+  setIdentityVerifier(verifier: AttemptIdentityVerifier): void;
+  lastSeq(): number;
+  lastSignature(): string | undefined;
+  terminalState(): 'succeeded' | 'failed' | undefined;
   latestEvent(): AttemptStatusEvent | undefined;
   revoke(): Promise<void>;
+}
+
+export interface StatusChannelCloseOptions {
+  readonly revokeActiveBindings?: boolean;
 }
 
 export interface StatusChannel {
@@ -104,7 +134,7 @@ export interface StatusChannel {
   subscribe(listener: (frame: StatusFrame) => void): () => void;
   subscribeEvents(listener: (event: AttemptStatusEvent) => void): () => void;
   getBinding(attemptId: string): AttemptBinding | undefined;
-  close(): Promise<void>;
+  close(options?: StatusChannelCloseOptions): Promise<void>;
 }
 
 export interface StatusChannelOptions {
@@ -169,11 +199,13 @@ interface BindingRecord {
   readonly processEpoch: number;
   readonly configuredModelRef?: string;
   readonly jumpRef?: string;
+  verifyIdentity?: AttemptIdentityVerifier;
   revoked: boolean;
   lastSeq: number;
   lastSignature?: string;
-  terminalState?: FrameState;
+  terminalState?: 'succeeded' | 'failed';
   latestEvent?: AttemptStatusEvent;
+  reportQueue: Promise<void>;
   readonly sockets: Set<Socket>;
 }
 
@@ -183,6 +215,7 @@ interface ChannelInternal {
   readonly socketPath: string;
   readonly bindingsById: Map<string, BindingRecord>;
   readonly bindingsByAttemptId: Map<string, BindingRecord>;
+  readonly pendingAttempts: Set<string>;
   readonly handlesById: Map<string, AttemptBinding>;
   readonly frameListeners: Set<(frame: StatusFrame) => void>;
   readonly eventListeners: Set<(event: AttemptStatusEvent) => void>;
@@ -242,7 +275,11 @@ async function publishChannelSocket(bound: string, socketPath: string) {
   }
 }
 
-async function revokeRecord(internal: ChannelInternal, record: BindingRecord): Promise<void> {
+async function revokeRecord(
+  internal: ChannelInternal,
+  record: BindingRecord,
+  excludeSocket?: Socket,
+): Promise<void> {
   if (record.revoked) return;
   record.revoked = true;
   record.key.fill(0);
@@ -251,107 +288,165 @@ async function revokeRecord(internal: ChannelInternal, record: BindingRecord): P
     internal.bindingsByAttemptId.delete(record.ref.attemptId);
   }
   for (const sock of record.sockets) {
-    sock.destroy();
+    if (sock !== excludeSocket) {
+      sock.destroy();
+    }
   }
   record.sockets.clear();
   await scrubKeyFile(record.keyFilePath);
 }
 
-function handleReport(
+async function verifyRecordLive(
+  internal: ChannelInternal,
+  record: BindingRecord,
+  phase: 'auth' | 'report',
+  currentSocket?: Socket,
+): Promise<boolean> {
+  if (record.revoked || internal.closed) return false;
+  if (!record.verifyIdentity) return true;
+  let verdict: AttemptIdentityVerdict;
+  try {
+    verdict = await record.verifyIdentity(phase);
+  } catch {
+    verdict = 'unverifiable';
+  }
+  if (verdict === 'replaced') {
+    await revokeRecord(internal, record, currentSocket);
+    return false;
+  }
+  return verdict === 'valid' && !record.revoked && !internal.closed;
+}
+
+async function handleReport(
   internal: ChannelInternal,
   record: BindingRecord,
   raw: unknown,
-): { ok: true; status: 'accepted' | 'duplicate' | 'ignored'; reasonCode?: string } | { ok: false } {
-  if (record.revoked || internal.closed) return { ok: false };
-  const parsed = reportSchema.safeParse(raw);
-  if (!parsed.success) return { ok: false };
-  const data = parsed.data;
+  currentSocket?: Socket,
+): Promise<{ ok: true; status: 'accepted' | 'duplicate' | 'ignored'; reasonCode?: string } | { ok: false }> {
+  let result: { ok: true; status: 'accepted' | 'duplicate' | 'ignored'; reasonCode?: string } | { ok: false } = {
+    ok: false,
+  };
+  const task = record.reportQueue
+    .catch(() => {})
+    .then(async () => {
+      if (record.revoked || internal.closed) {
+        result = { ok: false };
+        return;
+      }
+      const parsed = reportSchema.safeParse(raw);
+      if (!parsed.success) {
+        result = { ok: false };
+        return;
+      }
+      const data = parsed.data;
 
-  // 若上报体携带了身份核对字段，必须与当前认证绑定逐项严格一致，禁止覆盖服务端绑定身份。
-  if (
-    (data.attemptId !== undefined && data.attemptId !== record.ref.attemptId) ||
-    (data.sessionId !== undefined && data.sessionId !== record.sessionId) ||
-    (data.processEpoch !== undefined && data.processEpoch !== record.processEpoch) ||
-    (data.source !== undefined && data.source !== 'local')
-  ) {
-    return { ok: false };
-  }
+      // 若上报体携带了身份核对字段，必须与当前认证绑定逐项严格一致，禁止覆盖服务端绑定身份。
+      if (
+        (data.attemptId !== undefined && data.attemptId !== record.ref.attemptId) ||
+        (data.sessionId !== undefined && data.sessionId !== record.sessionId) ||
+        (data.processEpoch !== undefined && data.processEpoch !== record.processEpoch) ||
+        (data.source !== undefined && data.source !== 'local')
+      ) {
+        result = { ok: false };
+        return;
+      }
 
-  const signature = JSON.stringify([
-    data.state,
-    data.reasonCode ?? null,
-    data.actualModelRef ?? null,
-    data.requiredAction ?? null,
-    data.artifactHandle ?? null,
-  ]);
+      // 在接收回报当下实时核验原进程/窗格身份仍成立；已替换则当场吊销，暂不可证则拒收且不吊销。
+      const liveOk = await verifyRecordLive(internal, record, 'report', currentSocket);
+      if (!liveOk) {
+        result = { ok: false };
+        return;
+      }
 
-  if (record.terminalState !== undefined) {
-    if (data.seq === record.lastSeq && signature === record.lastSignature) {
-      return { ok: true, status: 'duplicate' };
-    }
-    if (data.seq < record.lastSeq) {
-      return { ok: true, status: 'ignored', reasonCode: 'stale-sequence' };
-    }
-    return { ok: false };
-  }
+      const signature = JSON.stringify([
+        data.state,
+        data.reasonCode ?? null,
+        data.actualModelRef ?? null,
+        data.requiredAction ?? null,
+        data.artifactHandle ?? null,
+      ]);
 
-  if (data.seq < record.lastSeq) {
-    return { ok: true, status: 'ignored', reasonCode: 'stale-sequence' };
-  }
-  if (data.seq === record.lastSeq) {
-    if (signature === record.lastSignature) {
-      return { ok: true, status: 'duplicate' };
-    }
-    return { ok: false };
-  }
+      if (record.terminalState !== undefined) {
+        if (data.seq === record.lastSeq && signature === record.lastSignature) {
+          result = { ok: true, status: 'duplicate' };
+          return;
+        }
+        if (data.seq < record.lastSeq) {
+          result = { ok: true, status: 'ignored', reasonCode: 'stale-sequence' };
+          return;
+        }
+        result = { ok: false };
+        return;
+      }
 
-  const frame = parseFrame({
-    ref: record.ref,
-    source: 'local',
-    roleId: record.roleId,
-    phase: record.phase,
-    state: data.state,
-    ownerEpoch: record.ownerEpoch,
-    seq: data.seq,
-    observedAt: data.observedAt,
-    ...(record.configuredModelRef !== undefined ? { configuredModelRef: record.configuredModelRef } : {}),
-    ...(data.actualModelRef !== undefined ? { actualModelRef: data.actualModelRef } : {}),
-    ...(record.jumpRef !== undefined ? { jumpRef: record.jumpRef } : {}),
-    ...(data.reasonCode !== undefined ? { reasonCode: data.reasonCode } : {}),
-  });
+      if (data.seq < record.lastSeq) {
+        result = { ok: true, status: 'ignored', reasonCode: 'stale-sequence' };
+        return;
+      }
+      if (data.seq === record.lastSeq) {
+        if (record.lastSignature !== undefined && signature === record.lastSignature) {
+          result = { ok: true, status: 'duplicate' };
+          return;
+        }
+        if (record.lastSignature === undefined) {
+          result = { ok: true, status: 'ignored', reasonCode: 'stale-sequence' };
+          return;
+        }
+        result = { ok: false };
+        return;
+      }
 
-  const event: AttemptStatusEvent = Object.freeze({
-    frame: Object.freeze({ ...frame, ref: Object.freeze({ ...frame.ref }) }),
-    sessionId: record.sessionId,
-    instanceId: record.instanceId,
-    processEpoch: record.processEpoch,
-    ...(data.requiredAction !== undefined ? { requiredAction: data.requiredAction } : {}),
-    ...(data.artifactHandle !== undefined ? { artifactHandle: data.artifactHandle } : {}),
-  });
+      const frame = parseFrame({
+        ref: record.ref,
+        source: 'local',
+        roleId: record.roleId,
+        phase: record.phase,
+        state: data.state,
+        ownerEpoch: record.ownerEpoch,
+        seq: data.seq,
+        observedAt: data.observedAt,
+        ...(record.configuredModelRef !== undefined ? { configuredModelRef: record.configuredModelRef } : {}),
+        ...(data.actualModelRef !== undefined ? { actualModelRef: data.actualModelRef } : {}),
+        ...(record.jumpRef !== undefined ? { jumpRef: record.jumpRef } : {}),
+        ...(data.reasonCode !== undefined ? { reasonCode: data.reasonCode } : {}),
+      });
 
-  record.lastSeq = data.seq;
-  record.lastSignature = signature;
-  record.latestEvent = event;
-  if (TERMINAL_STATES.has(data.state)) {
-    record.terminalState = data.state;
-  }
+      const event: AttemptStatusEvent = Object.freeze({
+        frame: Object.freeze({ ...frame, ref: Object.freeze({ ...frame.ref }) }),
+        sessionId: record.sessionId,
+        instanceId: record.instanceId,
+        processEpoch: record.processEpoch,
+        ...(data.requiredAction !== undefined ? { requiredAction: data.requiredAction } : {}),
+        ...(data.artifactHandle !== undefined ? { artifactHandle: data.artifactHandle } : {}),
+      });
 
-  for (const listener of internal.eventListeners) {
-    try {
-      listener(event);
-    } catch {
-      // 单个监听器异常不中断状态通道处理。
-    }
-  }
-  for (const listener of internal.frameListeners) {
-    try {
-      listener(frame);
-    } catch {
-      // 单个订阅方异常不影响其他订阅方。
-    }
-  }
+      record.lastSeq = data.seq;
+      record.lastSignature = signature;
+      record.latestEvent = event;
+      if (data.state === 'succeeded' || data.state === 'failed') {
+        record.terminalState = data.state;
+      }
 
-  return { ok: true, status: 'accepted' };
+      for (const listener of internal.eventListeners) {
+        try {
+          listener(event);
+        } catch {
+          // 单个监听器异常不中断状态通道处理。
+        }
+      }
+      for (const listener of internal.frameListeners) {
+        try {
+          listener(frame);
+        } catch {
+          // 单个订阅方异常不影响其他订阅方。
+        }
+      }
+
+      result = { ok: true, status: 'accepted' };
+    });
+  record.reportQueue = task;
+  await task;
+  return result;
 }
 
 async function handleConnection(socket: Socket, internal: ChannelInternal): Promise<void> {
@@ -394,13 +489,17 @@ async function handleConnection(socket: Socket, internal: ChannelInternal): Prom
           if (!timingSafeEqual(expected, Buffer.from(proof, 'hex'))) {
             throw new Error('invalid-proof');
           }
+          const liveOk = await verifyRecordLive(internal, record, 'auth', socket);
+          if (!liveOk) {
+            throw new Error('identity-not-live');
+          }
           authenticatedRecord = record;
           record.sockets.add(socket);
           socket.write(encodeLine({ ok: true }));
           continue;
         }
 
-        const outcome = handleReport(internal, authenticatedRecord, raw);
+        const outcome = await handleReport(internal, authenticatedRecord, raw, socket);
         if (!outcome.ok) throw new Error('invalid-report');
         socket.write(
           encodeLine({
@@ -437,6 +536,7 @@ export async function createStatusChannel(
     socketPath,
     bindingsById: new Map(),
     bindingsByAttemptId: new Map(),
+    pendingAttempts: new Set(),
     handlesById: new Map(),
     frameListeners: new Set(),
     eventListeners: new Set(),
@@ -461,11 +561,23 @@ export async function createStatusChannel(
   });
 
   let closing: Promise<void> | undefined;
-  async function close(): Promise<void> {
+  async function close(closeOptions?: StatusChannelCloseOptions): Promise<void> {
     internal.closed = true;
     const active = [...internal.bindingsById.values()];
-    for (const record of active) {
-      await revokeRecord(internal, record);
+    if (closeOptions?.revokeActiveBindings) {
+      for (const record of active) {
+        await revokeRecord(internal, record);
+      }
+    } else {
+      // 受控退出默认仅清空内存密钥并关闭连接，保留活跃尝试的 0600 凭据文件以便重启后的新服务恢复鉴权。
+      for (const record of active) {
+        record.key.fill(0);
+        for (const sock of record.sockets) sock.destroy();
+        record.sockets.clear();
+      }
+      internal.bindingsById.clear();
+      internal.bindingsByAttemptId.clear();
+      internal.handlesById.clear();
     }
     try {
       const current = await fs.lstat(socketPath, { bigint: true }).catch(() => undefined);
@@ -498,10 +610,44 @@ export async function createStatusChannel(
       const record = internal.bindingsByAttemptId.get(attemptId);
       return record ? internal.handlesById.get(record.bindingId) : undefined;
     },
-    close: () => (closing ??= close()),
+    close: closeOptions => (closing ??= close(closeOptions)),
   };
   channelInternals.set(channel, internal);
   return channel;
+}
+
+function createAttemptHandle(internal: ChannelInternal, record: BindingRecord): AttemptBinding {
+  // 返回对象绝不暴露 key 原文，防止意外序列化进入日志或报告。
+  return {
+    bindingId: record.bindingId,
+    socketPath: record.socketPath,
+    keyFilePath: record.keyFilePath,
+    ref: record.ref,
+    source: 'local',
+    sessionId: record.sessionId,
+    instanceId: record.instanceId,
+    processEpoch: record.processEpoch,
+    ownerEpoch: record.ownerEpoch,
+    get revoked() {
+      return record.revoked;
+    },
+    setIdentityVerifier(verifier) {
+      record.verifyIdentity = verifier;
+    },
+    lastSeq() {
+      return record.lastSeq;
+    },
+    lastSignature() {
+      return record.lastSignature;
+    },
+    terminalState() {
+      return record.terminalState;
+    },
+    latestEvent() {
+      return record.latestEvent;
+    },
+    revoke: () => revokeRecord(internal, record),
+  };
 }
 
 export async function bindAttempt(
@@ -522,60 +668,126 @@ export async function bindAttempt(
   ) {
     throw new Error('invalid-binding-input');
   }
-  if (internal.bindingsByAttemptId.has(input.claim.ref.attemptId)) {
+  const attemptId = input.claim.ref.attemptId;
+  // 首次 await 之前同步占坑，防止同尝试并发 bindAttempt 在异步边界两侧双赢。
+  if (internal.bindingsByAttemptId.has(attemptId) || internal.pendingAttempts.has(attemptId)) {
     throw new Error('attempt-already-bound');
   }
+  internal.pendingAttempts.add(attemptId);
 
-  await ensurePrivateDirectory(internal.attemptsDir);
-  const bindingId = `bind-${randomBytes(8).toString('hex')}`;
-  const key = randomBytes(KEY_BYTES);
-  const keyFilePath = join(internal.attemptsDir, `${bindingId}.key`);
-  await fs.writeFile(keyFilePath, key, { flag: 'wx', mode: PRIVATE_FILE_MODE });
+  try {
+    await ensurePrivateDirectory(internal.attemptsDir);
+    if (internal.closed) throw new Error('status-channel-unavailable');
+    const bindingId = `bind-${randomBytes(8).toString('hex')}`;
+    const key = randomBytes(KEY_BYTES);
+    const keyFilePath = join(internal.attemptsDir, `${bindingId}.key`);
+    await fs.writeFile(keyFilePath, key, { flag: 'wx', mode: PRIVATE_FILE_MODE });
 
-  const frozenRef: Readonly<Ref> = Object.freeze({ ...input.claim.ref });
-  const record: BindingRecord = {
-    bindingId,
-    socketPath: internal.socketPath,
-    keyFilePath,
-    key,
-    ref: frozenRef,
-    roleId: input.claim.roleId,
-    phase: input.claim.phase,
-    ownerEpoch: input.claim.ownerEpoch,
-    sessionId: input.sessionId,
-    instanceId: input.instanceId,
-    processEpoch: input.processEpoch,
-    configuredModelRef: input.configuredModelRef,
-    jumpRef: input.jumpRef,
-    revoked: false,
-    lastSeq: 0,
-    sockets: new Set(),
-  };
+    const frozenRef: Readonly<Ref> = Object.freeze({ ...input.claim.ref });
+    const record: BindingRecord = {
+      bindingId,
+      socketPath: internal.socketPath,
+      keyFilePath,
+      key,
+      ref: frozenRef,
+      roleId: input.claim.roleId,
+      phase: input.claim.phase,
+      ownerEpoch: input.claim.ownerEpoch,
+      sessionId: input.sessionId,
+      instanceId: input.instanceId,
+      processEpoch: input.processEpoch,
+      configuredModelRef: input.configuredModelRef,
+      jumpRef: input.jumpRef,
+      verifyIdentity: input.verifyIdentity,
+      revoked: false,
+      lastSeq: 0,
+      reportQueue: Promise.resolve(),
+      sockets: new Set(),
+    };
 
-  // 返回对象绝不暴露 key 原文，防止意外序列化进入日志或报告。
-  const handle: AttemptBinding = {
-    bindingId: record.bindingId,
-    socketPath: record.socketPath,
-    keyFilePath: record.keyFilePath,
-    ref: record.ref,
-    source: 'local',
-    sessionId: record.sessionId,
-    instanceId: record.instanceId,
-    processEpoch: record.processEpoch,
-    ownerEpoch: record.ownerEpoch,
-    get revoked() {
-      return record.revoked;
-    },
-    latestEvent() {
-      return record.latestEvent;
-    },
-    revoke: () => revokeRecord(internal, record),
-  };
+    const handle = createAttemptHandle(internal, record);
+    internal.bindingsById.set(bindingId, record);
+    internal.bindingsByAttemptId.set(frozenRef.attemptId, record);
+    internal.handlesById.set(bindingId, handle);
+    return handle;
+  } finally {
+    internal.pendingAttempts.delete(attemptId);
+  }
+}
 
-  internal.bindingsById.set(bindingId, record);
-  internal.bindingsByAttemptId.set(frozenRef.attemptId, record);
-  internal.handlesById.set(bindingId, handle);
-  return handle;
+export async function restoreAttemptBinding(
+  channel: StatusChannel,
+  input: RestoreAttemptBindingInput,
+): Promise<AttemptBinding> {
+  const internal = channelInternals.get(channel);
+  if (!internal || internal.closed) {
+    throw new Error('status-channel-unavailable');
+  }
+  if (
+    !idSchema.safeParse(input.bindingId).success ||
+    !idSchema.safeParse(input.roleId).success ||
+    !idSchema.safeParse(input.phase).success ||
+    !idSchema.safeParse(input.sessionId).success ||
+    !idSchema.safeParse(input.instanceId).success ||
+    !positiveCounter.safeParse(input.ownerEpoch).success ||
+    !positiveCounter.safeParse(input.processEpoch).success ||
+    !nonNegativeCounter.safeParse(input.lastSeq).success
+  ) {
+    throw new Error('invalid-binding-input');
+  }
+
+  const attemptId = input.ref.attemptId;
+  if (
+    internal.bindingsById.has(input.bindingId) ||
+    internal.bindingsByAttemptId.has(attemptId) ||
+    internal.pendingAttempts.has(attemptId)
+  ) {
+    throw new Error('attempt-already-bound');
+  }
+  internal.pendingAttempts.add(attemptId);
+
+  try {
+    await ensurePrivateDirectory(internal.attemptsDir);
+    if (internal.closed) throw new Error('status-channel-unavailable');
+    const keyFilePath = join(internal.attemptsDir, `${input.bindingId}.key`);
+    const key = await readPrivateFile(keyFilePath);
+    if (key.length !== KEY_BYTES) {
+      key.fill(0);
+      throw new Error('invalid-attempt-key');
+    }
+
+    const frozenRef: Readonly<Ref> = Object.freeze({ ...input.ref });
+    const record: BindingRecord = {
+      bindingId: input.bindingId,
+      socketPath: internal.socketPath,
+      keyFilePath,
+      key,
+      ref: frozenRef,
+      roleId: input.roleId,
+      phase: input.phase,
+      ownerEpoch: input.ownerEpoch,
+      sessionId: input.sessionId,
+      instanceId: input.instanceId,
+      processEpoch: input.processEpoch,
+      configuredModelRef: input.configuredModelRef,
+      jumpRef: input.jumpRef,
+      verifyIdentity: input.verifyIdentity,
+      revoked: false,
+      lastSeq: input.lastSeq,
+      lastSignature: input.lastSignature,
+      terminalState: input.terminalState,
+      reportQueue: Promise.resolve(),
+      sockets: new Set(),
+    };
+
+    const handle = createAttemptHandle(internal, record);
+    internal.bindingsById.set(input.bindingId, record);
+    internal.bindingsByAttemptId.set(frozenRef.attemptId, record);
+    internal.handlesById.set(input.bindingId, handle);
+    return handle;
+  } finally {
+    internal.pendingAttempts.delete(attemptId);
+  }
 }
 
 export async function sendAttemptStatus(

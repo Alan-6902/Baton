@@ -124,9 +124,23 @@ export type Origin =
       readonly guidance: string;
     };
 
+export type ProcessProbeStatus = 'alive' | 'exited' | 'replaced' | 'unverifiable';
+
+export interface ProcessProbeResult {
+  readonly status: ProcessProbeStatus;
+  readonly startedAt?: string;
+  readonly reason?: string;
+}
+
+export type ProcessProbeFn = (
+  pid: number,
+  expectedStartedAt: string,
+) => ProcessProbeResult;
+
 export interface FocusOriginOptions {
   readonly tmuxBin?: string;
   readonly homeDir?: string;
+  readonly probeProcess?: ProcessProbeFn;
 }
 
 export interface TmuxGuidance {
@@ -174,7 +188,8 @@ export interface TmuxPaneInspection {
     | 'server-replaced'
     | 'pane-missing'
     | 'socket-unavailable'
-    | 'tmux-missing';
+    | 'tmux-missing'
+    | 'unverifiable';
   readonly serverPid?: number;
   readonly panePid?: number;
   readonly paneStartedAt?: string;
@@ -292,32 +307,74 @@ function parsePaneRow(line: string): ParsedPaneRow | undefined {
 }
 
 // 仅查询进程 PID 与启动时间，绝不读取命令行参数（args/command），防止泄露任何外部进程参数。
-export function readProcessStartTime(pid: number): string | undefined {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return undefined;
+// 仅查询进程 PID 与启动时间，绝不读取命令行参数（args/command），防止泄露任何外部进程参数。
+function readProcessStartTimeDetailed(
+  pid: number,
+): { ok: true; startedAt: string } | { ok: false; reason: 'empty' | 'query-failed' } {
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    return { ok: false, reason: 'query-failed' };
+  }
   try {
     const output = execFileSync('/bin/ps', ['-o', 'pid=,lstart=', '-p', String(pid)], {
       encoding: 'utf8',
       env: { PATH: '/bin:/usr/bin', LANG: 'C', LC_ALL: 'C' },
       stdio: ['ignore', 'pipe', 'ignore'],
     }).trim();
-    if (!output) return undefined;
+    if (!output) return { ok: false, reason: 'empty' };
     const match = output.match(/^(\d+)\s+(.+)$/);
-    if (!match || Number(match[1]) !== pid) return undefined;
-    return match[2].replace(/\s+/g, ' ').trim();
+    if (!match || Number(match[1]) !== pid) return { ok: false, reason: 'query-failed' };
+    const normalized = match[2].replace(/\s+/g, ' ').trim();
+    return normalized ? { ok: true, startedAt: normalized } : { ok: false, reason: 'query-failed' };
   } catch {
-    return undefined;
+    return { ok: false, reason: 'query-failed' };
   }
 }
 
-export function isSameProcessAlive(pid: number, expectedStartedAt: string): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 0 || !expectedStartedAt) return false;
+export function readProcessStartTime(pid: number): string | undefined {
+  const result = readProcessStartTimeDetailed(pid);
+  return result.ok ? result.startedAt : undefined;
+}
+
+// 严格区分确证存活、确证退出（内核 ESRCH）、确证 PID 复用与无法核实；绝不把查询失败或缺失出生时间混作已退出。
+export function probeProcess(pid: number, expectedStartedAt: string): ProcessProbeResult {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || !expectedStartedAt || !expectedStartedAt.trim()) {
+    return { status: 'unverifiable', reason: 'missing-start-time' };
+  }
   try {
     process.kill(pid, 0);
-  } catch {
-    return false;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ESRCH') {
+      return { status: 'exited' };
+    }
+    return { status: 'unverifiable', reason: code ?? 'signal-probe-failed' };
   }
-  const actual = readProcessStartTime(pid);
-  return actual !== undefined && actual === expectedStartedAt;
+
+  const startResult = readProcessStartTimeDetailed(pid);
+  if (!startResult.ok) {
+    // 仅在再次探测内核确证 ESRCH 时才判退出；否则一律保守返回 unverifiable。
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code === 'ESRCH') {
+        return { status: 'exited' };
+      }
+    }
+    return { status: 'unverifiable', reason: startResult.reason };
+  }
+
+  if (startResult.startedAt !== expectedStartedAt) {
+    return { status: 'replaced', startedAt: startResult.startedAt };
+  }
+  return { status: 'alive', startedAt: startResult.startedAt };
+}
+
+export function isSameProcessAlive(
+  pid: number,
+  expectedStartedAt: string,
+  probe: ProcessProbeFn = probeProcess,
+): boolean {
+  return probe(pid, expectedStartedAt).status === 'alive';
 }
 
 async function execIsolatedTmux(
@@ -416,8 +473,8 @@ export async function startTmuxSession(request: TmuxStartRequest): Promise<TmuxO
   if (!row) throw new Error('tmux-launch-unparseable');
 
   // 立即采集服务进程和窗格根进程启动时间，并开启 remain-on-exit 便于准确观察自然退出。
-  const serverStartedAt = readProcessStartTime(row.serverPid) ?? '';
-  const paneStartedAt = readProcessStartTime(row.panePid) ?? '';
+  const serverStartedAt = readProcessStartTime(row.serverPid);
+  const paneStartedAt = readProcessStartTime(row.panePid);
   try {
     await execIsolatedTmux(
       tmuxBin,
@@ -426,7 +483,22 @@ export async function startTmuxSession(request: TmuxStartRequest): Promise<TmuxO
       ['set-option', '-p', '-t', row.paneId, 'remain-on-exit', 'on'],
     );
   } catch {
-    // 若极短生命周期进程在设置前已退出，不影响已记录的绑定结构。
+    // 若极短生命周期进程在设置前已退出，交由下方出生时间校验决定是否回滚。
+  }
+
+  if (!serverStartedAt || !paneStartedAt) {
+    // 出生时间缺失时拒绝签发半残绑定，并仅回收本次创建的该会话。
+    try {
+      await execIsolatedTmux(
+        tmuxBin,
+        request.config.socketPath,
+        request.config.homeDir,
+        ['kill-session', '-t', row.sessionId],
+      );
+    } catch {
+      // 忽略已退出会话清理错误
+    }
+    throw new Error('process-start-time-unavailable');
   }
 
   return Object.freeze({
@@ -457,6 +529,7 @@ export async function inspectTmuxPane(
   if (!tmuxBin) return { status: 'tmux-missing' };
   if (!hasOwnedSocket(binding.socketPath)) return { status: 'socket-unavailable' };
 
+  const probe = options?.probeProcess ?? probeProcess;
   const homeDir = options?.homeDir ?? dirname(binding.socketPath);
   let output: string;
   try {
@@ -478,13 +551,16 @@ export async function inspectTmuxPane(
   if (rows.length === 0) return { status: 'socket-unavailable' };
 
   const currentServerPid = rows[0].serverPid;
-  const currentServerStartedAt = readProcessStartTime(currentServerPid);
-  if (
-    currentServerPid !== binding.serverPid ||
-    !binding.serverStartedAt ||
-    currentServerStartedAt !== binding.serverStartedAt
-  ) {
+  if (currentServerPid !== binding.serverPid) {
     return { status: 'server-replaced', serverPid: currentServerPid };
+  }
+  const serverProbe = probe(currentServerPid, binding.serverStartedAt);
+  if (serverProbe.status === 'replaced') {
+    return { status: 'server-replaced', serverPid: currentServerPid };
+  }
+  if (serverProbe.status !== 'alive') {
+    // 出生时间缺失或查询暂时失败一律保守返回 unverifiable，绝不误判为存活或已替换。
+    return { status: 'unverifiable', serverPid: currentServerPid };
   }
 
   const matched = rows.find(
@@ -506,9 +582,28 @@ export async function inspectTmuxPane(
     };
   }
 
-  if (matched.paneDead) {
+  if (!binding.paneStartedAt || !binding.paneStartedAt.trim()) {
     return {
-      status: 'exited',
+      status: 'unverifiable',
+      serverPid: currentServerPid,
+      panePid: matched.panePid,
+    };
+  }
+
+  const paneProbe = probe(matched.panePid, binding.paneStartedAt);
+  if (matched.paneDead) {
+    if (paneProbe.status === 'exited') {
+      return {
+        status: 'exited',
+        serverPid: currentServerPid,
+        panePid: matched.panePid,
+        exitStatus: matched.exitStatus,
+        windowActive: matched.windowActive,
+        paneActive: matched.paneActive,
+      };
+    }
+    return {
+      status: 'unverifiable',
       serverPid: currentServerPid,
       panePid: matched.panePid,
       exitStatus: matched.exitStatus,
@@ -517,20 +612,26 @@ export async function inspectTmuxPane(
     };
   }
 
-  const currentPaneStartedAt = readProcessStartTime(matched.panePid);
-  if (!currentPaneStartedAt) {
+  if (paneProbe.status === 'replaced') {
+    return {
+      status: 'pane-reused',
+      serverPid: currentServerPid,
+      panePid: matched.panePid,
+      paneStartedAt: paneProbe.startedAt,
+    };
+  }
+  if (paneProbe.status === 'exited') {
     return {
       status: 'exited',
       serverPid: currentServerPid,
       panePid: matched.panePid,
     };
   }
-  if (binding.paneStartedAt && currentPaneStartedAt !== binding.paneStartedAt) {
+  if (paneProbe.status !== 'alive') {
     return {
-      status: 'pane-reused',
+      status: 'unverifiable',
       serverPid: currentServerPid,
       panePid: matched.panePid,
-      paneStartedAt: currentPaneStartedAt,
     };
   }
 
@@ -538,7 +639,7 @@ export async function inspectTmuxPane(
     status: 'alive',
     serverPid: currentServerPid,
     panePid: matched.panePid,
-    paneStartedAt: currentPaneStartedAt,
+    paneStartedAt: paneProbe.startedAt,
     windowActive: matched.windowActive,
     paneActive: matched.paneActive,
   };
@@ -610,6 +711,16 @@ export async function focusOrigin(
         interactiveTerminal: false,
       };
     }
+    if (
+      !ID_PATTERN.test(origin.coordinator.coordinatorSessionId) ||
+      !ID_PATTERN.test(origin.coordinator.workspaceBindingId)
+    ) {
+      return {
+        status: 'unlocated',
+        reasonCode: 'coordinator-missing',
+        interactiveTerminal: false,
+      };
+    }
     if (origin.coordinator.tmux) {
       const delegated = await focusOrigin(
         {
@@ -631,12 +742,15 @@ export async function focusOrigin(
         interactiveTerminal: false,
       };
     }
+    // 仅有协调会话 ID 而无实际可操作的终端定位句柄时，绝不谎报 focused，只返回可核实的原协调入口。
     return {
-      status: 'focused',
+      status: 'manual-entry-required',
       mode: 'coordinator-session',
+      verifiedActive: false,
       coordinatorSessionId: origin.coordinator.coordinatorSessionId,
       workspaceBindingId: origin.coordinator.workspaceBindingId,
       interactiveTerminal: false,
+      guidance: `该无头单元没有独立交互终端；请手动回到工作区 ${origin.coordinator.workspaceBindingId} 的原协调会话 ${origin.coordinator.coordinatorSessionId}。`,
     };
   }
 
@@ -668,6 +782,7 @@ export async function focusOrigin(
     const inspected = await inspectTmuxPane(candidate, {
       tmuxBin,
       homeDir: options?.homeDir,
+      probeProcess: options?.probeProcess,
     });
     if (inspected.status === 'alive') {
       validAlive.push(candidate);
@@ -729,7 +844,11 @@ export async function focusOrigin(
   }
 
   // 切焦点后再次回查核验确实成为活跃窗口与窗格，且进程未被中途替换。
-  const confirmed = await inspectTmuxPane(winner, { tmuxBin, homeDir });
+  const confirmed = await inspectTmuxPane(winner, {
+    tmuxBin,
+    homeDir,
+    probeProcess: options?.probeProcess,
+  });
   if (confirmed.status !== 'alive' || !confirmed.windowActive || !confirmed.paneActive) {
     const reason: FocusReasonCode =
       confirmed.status === 'pane-reused'

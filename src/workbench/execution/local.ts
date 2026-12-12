@@ -20,19 +20,22 @@ import {
 } from '../storage.js';
 import {
   bindAttempt,
+  restoreAttemptBinding,
   type AttemptBinding,
+  type AttemptIdentityVerdict,
   type StatusChannel,
 } from './status-channel.js';
 import {
   focusOrigin,
   inspectTmuxPane,
-  isSameProcessAlive,
+  probeProcess,
   readProcessStartTime,
   startTmuxSession,
   type CoordinatorOrigin,
   type FocusOriginOptions,
   type FocusResult,
   type Origin,
+  type ProcessProbeFn,
   type ResumeDescriptor,
   type TmuxControllerConfig,
   type TmuxOriginBinding,
@@ -92,6 +95,8 @@ const persistedEntrySchema = z.strictObject({
   ownerEpoch: positiveInt,
   workspaceBindingId: idSchema,
   workspaceKey: idSchema,
+  bindingId: idSchema.optional(),
+  configuredModelRef: idSchema.optional(),
   sessionId: idSchema,
   instanceId: idSchema,
   processEpoch: positiveInt,
@@ -101,6 +106,9 @@ const persistedEntrySchema = z.strictObject({
   tmuxBinding: persistedTmuxBindingSchema.optional(),
   headlessProcess: persistedHeadlessSchema.optional(),
   lastSeq: nonNegativeInt,
+  lastSignature: z.string().max(256).optional(),
+  terminalState: z.enum(['succeeded', 'failed']).optional(),
+  revoked: z.boolean().optional(),
 });
 
 const persistedBindingsFileSchema = z.strictObject({
@@ -174,6 +182,7 @@ export interface LocalExecutorOptions {
   readonly coordinatorOrigin?: CoordinatorOrigin;
   readonly now?: () => number;
   readonly cancelTimeoutMs?: number;
+  readonly probeProcess?: ProcessProbeFn;
 }
 
 interface HeadlessProcessBinding {
@@ -182,6 +191,7 @@ interface HeadlessProcessBinding {
 }
 
 // 仅持久化最小不透明身份和进程绑定，绝不存储密钥、正文、提示词、日志或命令行参数。
+// 仅持久化最小不透明身份和进程绑定，绝不存储密钥、正文、提示词、日志或命令行参数。
 interface PersistedAttemptBinding {
   readonly ref: Readonly<Ref>;
   readonly roleId: string;
@@ -189,6 +199,8 @@ interface PersistedAttemptBinding {
   readonly ownerEpoch: number;
   readonly workspaceBindingId: string;
   readonly workspaceKey: string;
+  readonly bindingId?: string;
+  readonly configuredModelRef?: string;
   readonly sessionId: string;
   readonly instanceId: string;
   readonly processEpoch: number;
@@ -198,6 +210,9 @@ interface PersistedAttemptBinding {
   readonly tmuxBinding?: TmuxOriginBinding;
   readonly headlessProcess?: HeadlessProcessBinding;
   readonly lastSeq: number;
+  readonly lastSignature?: string;
+  readonly terminalState?: 'succeeded' | 'failed';
+  readonly revoked?: boolean;
 }
 
 interface AttemptRecord {
@@ -208,17 +223,22 @@ interface AttemptRecord {
   readonly ownerEpoch: number;
   readonly workspaceBindingId: string;
   readonly workspaceKey: string;
+  readonly bindingId?: string;
+  readonly configuredModelRef?: string;
   readonly sessionId: string;
   readonly instanceId: string;
   readonly processEpoch: number;
   readonly jumpRef: string;
-  readonly binding?: AttemptBinding;
+  binding?: AttemptBinding;
   readonly receipt: Receipt;
   readonly interactive: boolean;
   readonly tmuxBinding?: TmuxOriginBinding;
   readonly headlessProcess?: HeadlessProcessBinding;
   readonly resumeDescriptor?: ResumeDescriptor;
   lastSeq: number;
+  lastSignature?: string;
+  terminalState?: 'succeeded' | 'failed';
+  revoked: boolean;
   compromised: boolean;
   cancelledObservation?: Observation;
 }
@@ -300,13 +320,38 @@ function delay(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-async function waitProcessExit(pid: number, startedAt: string, timeoutMs: number): Promise<boolean> {
+type StopWaitOutcome = 'stopped' | 'timeout' | 'replaced' | 'unverifiable';
+
+async function waitProcessExit(
+  pid: number,
+  startedAt: string,
+  timeoutMs: number,
+  probe: ProcessProbeFn,
+): Promise<StopWaitOutcome> {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() <= deadline) {
-    if (!isSameProcessAlive(pid, startedAt)) return true;
+  while (true) {
+    const res = probe(pid, startedAt);
+    if (res.status === 'exited') return 'stopped';
+    if (res.status === 'replaced') return 'replaced';
+    if (res.status === 'unverifiable') return 'unverifiable';
+    if (Date.now() >= deadline) return 'timeout';
     await delay(POLL_INTERVAL_MS);
   }
-  return !isSameProcessAlive(pid, startedAt);
+}
+
+function sameRef(a: Ref, b: Ref): boolean {
+  return (
+    a.projectId === b.projectId &&
+    a.runId === b.runId &&
+    a.taskId === b.taskId &&
+    a.attemptId === b.attemptId
+  );
+}
+
+interface LiveTarget {
+  readonly interactive: boolean;
+  readonly tmuxBinding?: TmuxOriginBinding;
+  readonly headlessProcess?: HeadlessProcessBinding;
 }
 
 export class LocalExecutor implements Executor {
@@ -320,9 +365,11 @@ export class LocalExecutor implements Executor {
   readonly #coordinatorOrigin?: CoordinatorOrigin;
   readonly #now: () => number;
   readonly #cancelTimeoutMs: number;
+  readonly #probeProcess: ProcessProbeFn;
   readonly #attempts = new Map<string, AttemptRecord>();
   readonly #starting = new Set<string>();
   #loadPromise?: Promise<void>;
+  #persistenceCorrupted = false;
   #persistQueue: Promise<void> = Promise.resolve();
   #nextEpoch = 1;
 
@@ -336,60 +383,273 @@ export class LocalExecutor implements Executor {
     this.#coordinatorOrigin = options.coordinatorOrigin;
     this.#now = options.now ?? (() => Date.now());
     this.#cancelTimeoutMs = options.cancelTimeoutMs ?? DEFAULT_CANCEL_TIMEOUT_MS;
+    this.#probeProcess = options.probeProcess ?? probeProcess;
     if (options.onFrame) {
       this.#statusChannel.subscribe(options.onFrame);
     }
     this.#statusChannel.subscribeEvents(event => {
       const record = this.#attempts.get(attemptKeyOf(event.frame.ref));
       if (!record) return;
+      let changed = false;
       if (event.frame.seq > record.lastSeq) {
         record.lastSeq = event.frame.seq;
+        changed = true;
+      }
+      const sig = record.binding?.lastSignature();
+      if (sig !== undefined && sig !== record.lastSignature) {
+        record.lastSignature = sig;
+        changed = true;
+      }
+      const term = record.binding?.terminalState();
+      if (term !== undefined && term !== record.terminalState) {
+        record.terminalState = term;
+        changed = true;
+      }
+      if (changed) {
         void this.#persistBindings().catch(() => {});
       }
     });
+  }
+
+  async recover(): Promise<void> {
+    await this.#ensureLoaded();
   }
 
   async flushPersistence(): Promise<void> {
     await this.#persistQueue;
   }
 
+  async #verifyLiveTarget(target: LiveTarget): Promise<AttemptIdentityVerdict> {
+    if (target.interactive && target.tmuxBinding) {
+      const inspected = await inspectTmuxPane(target.tmuxBinding, {
+        tmuxBin: this.#tmux.tmuxBin,
+        homeDir: this.#tmux.homeDir,
+        probeProcess: this.#probeProcess,
+      });
+      if (inspected.status === 'alive') return 'valid';
+      if (inspected.status === 'pane-reused' || inspected.status === 'server-replaced') {
+        return 'replaced';
+      }
+      return 'unverifiable';
+    }
+    if (!target.interactive && target.headlessProcess) {
+      const probe = this.#probeProcess(target.headlessProcess.pid, target.headlessProcess.startedAt);
+      if (probe.status === 'alive') return 'valid';
+      if (probe.status === 'replaced') return 'replaced';
+      return 'unverifiable';
+    }
+    return 'unverifiable';
+  }
+
+  #validatePersistedEntry(
+    entry: z.infer<typeof persistedEntrySchema>,
+    seenKeys: Set<string>,
+    seenBindings: Set<string>,
+    seenSessions: Set<string>,
+    seenInstances: Set<string>,
+    seenPanes: Set<string>,
+  ): { ok: true; receipt: Receipt } | { ok: false } {
+    let receipt: Receipt;
+    try {
+      receipt = parseReceipt(entry.receipt);
+    } catch {
+      return { ok: false };
+    }
+
+    // 外层 Ref / 实例 / 代次 / 跳转句柄 必须与 receipt 逐项严格一致。
+    if (
+      receipt.source !== 'local' ||
+      receipt.ownerEpoch !== entry.ownerEpoch ||
+      !sameRef(receipt.ref, entry.ref) ||
+      receipt.instanceId !== entry.instanceId ||
+      receipt.processEpoch !== entry.processEpoch ||
+      receipt.jumpRef !== entry.jumpRef
+    ) {
+      return { ok: false };
+    }
+
+    // 核验当前 workspaceRoots 真实包含该绑定且真实根 workspaceKey 一致。
+    if (!verifyWorkspaceRoot(this.#workspaceRoots, entry.workspaceBindingId, entry.workspaceKey)) {
+      return { ok: false };
+    }
+
+    const key = attemptKeyOf(entry.ref);
+    if (seenKeys.has(key) || seenSessions.has(entry.sessionId) || seenInstances.has(entry.instanceId)) {
+      return { ok: false };
+    }
+    if (entry.bindingId !== undefined && seenBindings.has(entry.bindingId)) {
+      return { ok: false };
+    }
+
+    if (entry.interactive) {
+      const tb = entry.tmuxBinding;
+      if (!tb || entry.headlessProcess !== undefined) return { ok: false };
+      if (
+        tb.socketPath !== this.#tmux.socketPath ||
+        tb.projectId !== entry.ref.projectId ||
+        tb.workspaceKey !== entry.workspaceKey ||
+        !sameRef(tb.ref, entry.ref) ||
+        tb.ownerEpoch !== entry.ownerEpoch ||
+        tb.instanceId !== entry.instanceId ||
+        tb.processEpoch !== entry.processEpoch ||
+        tb.jumpRef !== entry.jumpRef ||
+        !tb.serverStartedAt.trim() ||
+        !tb.paneStartedAt.trim()
+      ) {
+        return { ok: false };
+      }
+      const paneKey = `${tb.socketPath}|${tb.sessionId}|${tb.windowId}|${tb.paneId}`;
+      if (seenPanes.has(paneKey)) return { ok: false };
+      seenPanes.add(paneKey);
+    } else {
+      const hp = entry.headlessProcess;
+      if (!hp || entry.tmuxBinding !== undefined || !hp.startedAt.trim()) return { ok: false };
+    }
+
+    seenKeys.add(key);
+    seenSessions.add(entry.sessionId);
+    seenInstances.add(entry.instanceId);
+    if (entry.bindingId !== undefined) seenBindings.add(entry.bindingId);
+    return { ok: true, receipt };
+  }
+
   async #ensureLoaded(): Promise<void> {
     if (!this.#loadPromise) {
       this.#loadPromise = (async () => {
+        let raw: Buffer;
         try {
           await checkPrivateDirectory(this.#home);
-          const raw = await readPrivateFile(this.#bindingsFilePath);
-          const parsed = persistedBindingsFileSchema.safeParse(JSON.parse(raw.toString('utf8')));
-          if (!parsed.success) return;
-          if (parsed.data.nextEpoch > this.#nextEpoch) {
-            this.#nextEpoch = parsed.data.nextEpoch;
+          raw = await readPrivateFile(this.#bindingsFilePath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+            return;
           }
-          for (const entry of parsed.data.entries) {
-            const key = attemptKeyOf(entry.ref);
-            if (this.#attempts.has(key)) continue;
-            const receipt = parseReceipt(entry.receipt);
-            this.#attempts.set(key, {
-              key,
-              ref: Object.freeze({ ...entry.ref }),
-              roleId: entry.roleId,
-              phase: entry.phase,
-              ownerEpoch: entry.ownerEpoch,
-              workspaceBindingId: entry.workspaceBindingId,
-              workspaceKey: entry.workspaceKey,
-              sessionId: entry.sessionId,
-              instanceId: entry.instanceId,
-              processEpoch: entry.processEpoch,
-              jumpRef: entry.jumpRef,
-              receipt,
-              interactive: entry.interactive,
-              tmuxBinding: entry.tmuxBinding,
-              headlessProcess: entry.headlessProcess,
-              lastSeq: entry.lastSeq,
-              compromised: false,
-            });
-          }
+          // 目录或文件权限不安全、软链或读取故障时，标记为不可信且绝不覆写。
+          this.#persistenceCorrupted = true;
+          return;
+        }
+
+        let json: unknown;
+        try {
+          json = JSON.parse(raw.toString('utf8'));
         } catch {
-          // 首次启动无持久化绑定文件或校验未通过时，不凭猜测恢复任何会话。
+          this.#persistenceCorrupted = true;
+          return;
+        }
+
+        const parsed = persistedBindingsFileSchema.safeParse(json);
+        if (!parsed.success) {
+          this.#persistenceCorrupted = true;
+          return;
+        }
+
+        const seenKeys = new Set<string>();
+        const seenBindings = new Set<string>();
+        const seenSessions = new Set<string>();
+        const seenInstances = new Set<string>();
+        const seenPanes = new Set<string>();
+        const validated: Array<{ entry: z.infer<typeof persistedEntrySchema>; receipt: Receipt }> = [];
+
+        for (const entry of parsed.data.entries) {
+          const check = this.#validatePersistedEntry(
+            entry,
+            seenKeys,
+            seenBindings,
+            seenSessions,
+            seenInstances,
+            seenPanes,
+          );
+          if (!check.ok) {
+            // 发现任意一条错配、跨尝试污染或缺失出生时间的不可信记录，整份拒绝且绝不覆写磁盘文件。
+            this.#persistenceCorrupted = true;
+            return;
+          }
+          validated.push({ entry, receipt: check.receipt });
+        }
+
+        if (parsed.data.nextEpoch > this.#nextEpoch) {
+          this.#nextEpoch = parsed.data.nextEpoch;
+        }
+
+        for (const { entry, receipt } of validated) {
+          const key = attemptKeyOf(entry.ref);
+          if (this.#attempts.has(key)) continue;
+
+          const record: AttemptRecord = {
+            key,
+            ref: Object.freeze({ ...entry.ref }),
+            roleId: entry.roleId,
+            phase: entry.phase,
+            ownerEpoch: entry.ownerEpoch,
+            workspaceBindingId: entry.workspaceBindingId,
+            workspaceKey: entry.workspaceKey,
+            bindingId: entry.bindingId,
+            configuredModelRef: entry.configuredModelRef,
+            sessionId: entry.sessionId,
+            instanceId: entry.instanceId,
+            processEpoch: entry.processEpoch,
+            jumpRef: entry.jumpRef,
+            receipt,
+            interactive: entry.interactive,
+            tmuxBinding: entry.tmuxBinding,
+            headlessProcess: entry.headlessProcess,
+            lastSeq: entry.lastSeq,
+            lastSignature: entry.lastSignature,
+            terminalState: entry.terminalState,
+            revoked: entry.revoked ?? false,
+            compromised: false,
+          };
+
+          const liveTarget: LiveTarget = {
+            interactive: record.interactive,
+            tmuxBinding: record.tmuxBinding,
+            headlessProcess: record.headlessProcess,
+          };
+
+          // 若未吊销且具备 bindingId，则在核验未被替换后尝试从 0600 凭据文件恢复状态通道鉴权。
+          if (!record.revoked && record.bindingId) {
+            const initialVerdict = await this.#verifyLiveTarget(liveTarget);
+            if (initialVerdict === 'replaced') {
+              record.compromised = true;
+              record.revoked = true;
+            } else {
+              const existingHandle = this.#statusChannel.getBinding(record.ref.attemptId);
+              if (existingHandle && existingHandle.bindingId === record.bindingId) {
+                record.binding = existingHandle;
+              } else {
+                try {
+                  const restored = await restoreAttemptBinding(this.#statusChannel, {
+                    bindingId: record.bindingId,
+                    ref: record.ref,
+                    roleId: record.roleId,
+                    phase: record.phase,
+                    ownerEpoch: record.ownerEpoch,
+                    sessionId: record.sessionId,
+                    instanceId: record.instanceId,
+                    processEpoch: record.processEpoch,
+                    configuredModelRef: record.configuredModelRef,
+                    jumpRef: record.jumpRef,
+                    lastSeq: record.lastSeq,
+                    lastSignature: record.lastSignature,
+                    terminalState: record.terminalState,
+                    verifyIdentity: async () => {
+                      const verdict = await this.#verifyLiveTarget(liveTarget);
+                      if (verdict === 'replaced') {
+                        record.compromised = true;
+                        record.revoked = true;
+                      }
+                      return verdict;
+                    },
+                  });
+                  record.binding = restored;
+                } catch {
+                  // 凭据文件已缺失或被清零时不复活通道绑定，保留记录供只读核验/取消判断。
+                }
+              }
+            }
+          }
+
+          this.#attempts.set(key, record);
         }
       })();
     }
@@ -397,11 +657,22 @@ export class LocalExecutor implements Executor {
   }
 
   #persistBindings(): Promise<void> {
+    if (this.#persistenceCorrupted) {
+      return Promise.resolve();
+    }
     const write = async () => {
+      if (this.#persistenceCorrupted) return;
       await ensurePrivateDirectory(this.#home);
       const entries: PersistedAttemptBinding[] = [];
       for (const record of this.#attempts.values()) {
-        const latestSeq = Math.max(record.binding?.latestEvent()?.frame.seq ?? 0, record.lastSeq);
+        const latestSeq = Math.max(
+          record.binding?.lastSeq() ?? 0,
+          record.binding?.latestEvent()?.frame.seq ?? 0,
+          record.lastSeq,
+        );
+        const lastSignature = record.binding?.lastSignature() ?? record.lastSignature;
+        const terminalState = record.binding?.terminalState() ?? record.terminalState;
+        const revoked = record.revoked || Boolean(record.binding?.revoked);
         entries.push({
           ref: record.ref,
           roleId: record.roleId,
@@ -409,6 +680,8 @@ export class LocalExecutor implements Executor {
           ownerEpoch: record.ownerEpoch,
           workspaceBindingId: record.workspaceBindingId,
           workspaceKey: record.workspaceKey,
+          ...(record.bindingId !== undefined ? { bindingId: record.bindingId } : {}),
+          ...(record.configuredModelRef !== undefined ? { configuredModelRef: record.configuredModelRef } : {}),
           sessionId: record.sessionId,
           instanceId: record.instanceId,
           processEpoch: record.processEpoch,
@@ -418,6 +691,9 @@ export class LocalExecutor implements Executor {
           ...(record.tmuxBinding ? { tmuxBinding: record.tmuxBinding } : {}),
           ...(record.headlessProcess ? { headlessProcess: record.headlessProcess } : {}),
           lastSeq: latestSeq,
+          ...(lastSignature !== undefined ? { lastSignature } : {}),
+          ...(terminalState !== undefined ? { terminalState } : {}),
+          ...(revoked ? { revoked: true } : {}),
         });
       }
       await writePrivateFileAtomic(
@@ -461,6 +737,10 @@ export class LocalExecutor implements Executor {
   async start(claim: Claim): Promise<Receipt> {
     await this.#ensureLoaded();
 
+    if (this.#persistenceCorrupted) {
+      // 持久化绑定文件不可信或已损坏时，绝不当作首次启动空状态覆写。
+      return this.#makeReceipt(claim, 'failed', { reasonCode: 'launch-failed' });
+    }
     if (claim.backend !== 'local') {
       return this.#makeReceipt(claim, 'failed', { reasonCode: 'backend-mismatch' });
     }
@@ -506,6 +786,18 @@ export class LocalExecutor implements Executor {
       const processEpoch = this.#nextEpoch++;
       const jumpRef = `jmp-${randomBytes(6).toString('hex')}`;
 
+      // 启动期与状态通道接收端通过 launchGate 同步衔接：进程一启动即可上报，一旦窗格/进程更换当场拦截。
+      let resolveLaunch!: (target: LiveTarget | undefined) => void;
+      const launchGate = new Promise<LiveTarget | undefined>(resolve => {
+        resolveLaunch = resolve;
+      });
+      let launchSettled = false;
+      const settleLaunch = (target: LiveTarget | undefined) => {
+        if (launchSettled) return;
+        launchSettled = true;
+        resolveLaunch(target);
+      };
+
       const binding = await bindAttempt(this.#statusChannel, {
         claim,
         sessionId,
@@ -513,6 +805,11 @@ export class LocalExecutor implements Executor {
         processEpoch,
         configuredModelRef: claim.modelGroup,
         jumpRef,
+        verifyIdentity: async () => {
+          const target = await launchGate;
+          if (!target) return 'replaced';
+          return this.#verifyLiveTarget(target);
+        },
       });
 
       let secretHex = '';
@@ -523,6 +820,7 @@ export class LocalExecutor implements Executor {
         secretBase64 = keyBytes.toString('base64');
         keyBytes.fill(0);
       } catch {
+        settleLaunch(undefined);
         await binding.revoke();
         return this.#makeReceipt(claim, 'failed', { reasonCode: 'launch-failed' });
       }
@@ -543,12 +841,14 @@ export class LocalExecutor implements Executor {
           processEpoch,
         });
       } catch {
+        settleLaunch(undefined);
         await binding.revoke();
         return this.#makeReceipt(claim, 'failed', { reasonCode: 'launch-failed' });
       }
 
       const verifiedCwd = validateRegisteredCommand(command, realWorkspaceRoot, secretHex, secretBase64);
       if (!verifiedCwd) {
+        settleLaunch(undefined);
         await binding.revoke();
         return this.#makeReceipt(claim, 'failed', { reasonCode: 'launch-failed' });
       }
@@ -606,19 +906,40 @@ export class LocalExecutor implements Executor {
             jumpRef,
           });
         } else {
-          const child = spawn(command.executable, [...command.args], {
-            cwd: verifiedCwd,
-            env: childEnv,
-            detached: true,
-            stdio: 'ignore',
-            shell: false,
+          // 必须监听 spawn 与异步 error 事件，防止 ENOEXEC/ENOENT 崩掉服务或伪造已送达。
+          headlessProcess = await new Promise<HeadlessProcessBinding>((resolve, reject) => {
+            const child = spawn(command.executable, [...command.args], {
+              cwd: verifiedCwd,
+              env: childEnv,
+              detached: true,
+              stdio: 'ignore',
+              shell: false,
+            });
+            let settled = false;
+            child.once('error', err => {
+              if (settled) return;
+              settled = true;
+              reject(err);
+            });
+            child.once('spawn', () => {
+              if (settled) return;
+              settled = true;
+              if (!child.pid) {
+                reject(new Error('spawn-missing-pid'));
+                return;
+              }
+              child.unref();
+              const startedAt = readProcessStartTime(child.pid);
+              if (!startedAt) {
+                reject(new Error('process-start-time-unavailable'));
+                return;
+              }
+              resolve({ pid: child.pid, startedAt });
+            });
           });
-          if (!child.pid) throw new Error('spawn-missing-pid');
-          child.unref();
-          const startedAt = readProcessStartTime(child.pid) ?? '';
-          headlessProcess = { pid: child.pid, startedAt };
         }
       } catch {
+        settleLaunch(undefined);
         await binding.revoke();
         return this.#makeReceipt(claim, 'failed', { reasonCode: 'launch-failed' });
       }
@@ -629,7 +950,7 @@ export class LocalExecutor implements Executor {
         jumpRef,
       });
 
-      this.#attempts.set(key, {
+      const record: AttemptRecord = {
         key,
         ref: Object.freeze({ ...claim.ref }),
         roleId: claim.roleId,
@@ -637,6 +958,8 @@ export class LocalExecutor implements Executor {
         ownerEpoch: claim.ownerEpoch,
         workspaceBindingId: claim.workspaceBindingId,
         workspaceKey: claim.workspaceKey,
+        bindingId: binding.bindingId,
+        configuredModelRef: claim.modelGroup,
         sessionId,
         instanceId,
         processEpoch,
@@ -648,8 +971,26 @@ export class LocalExecutor implements Executor {
         headlessProcess,
         resumeDescriptor,
         lastSeq: 0,
+        revoked: false,
         compromised: false,
+      };
+      this.#attempts.set(key, record);
+
+      const liveTarget: LiveTarget = {
+        interactive: command.interactive,
+        tmuxBinding,
+        headlessProcess,
+      };
+      binding.setIdentityVerifier(async () => {
+        const verdict = await this.#verifyLiveTarget(liveTarget);
+        if (verdict === 'replaced') {
+          record.compromised = true;
+          record.revoked = true;
+          void this.#persistBindings().catch(() => {});
+        }
+        return verdict;
       });
+      settleLaunch(liveTarget);
       await this.#persistBindings();
 
       return receipt;
@@ -666,17 +1007,21 @@ export class LocalExecutor implements Executor {
       const inspected = await inspectTmuxPane(record.tmuxBinding, {
         tmuxBin: this.#tmux.tmuxBin,
         homeDir: this.#tmux.homeDir,
+        probeProcess: this.#probeProcess,
       });
       if (inspected.status === 'alive') return 'present';
       if (inspected.status === 'pane-reused' || inspected.status === 'server-replaced') {
         return 'compromised';
       }
-      return 'exited';
+      if (inspected.status === 'exited') return 'exited';
+      return 'missing';
     }
     if (record.headlessProcess) {
-      return isSameProcessAlive(record.headlessProcess.pid, record.headlessProcess.startedAt)
-        ? 'present'
-        : 'exited';
+      const probe = this.#probeProcess(record.headlessProcess.pid, record.headlessProcess.startedAt);
+      if (probe.status === 'alive') return 'present';
+      if (probe.status === 'replaced') return 'compromised';
+      if (probe.status === 'exited') return 'exited';
+      return 'missing';
     }
     return 'missing';
   }
@@ -715,11 +1060,14 @@ export class LocalExecutor implements Executor {
       const inspected = await inspectTmuxPane(record.tmuxBinding, {
         tmuxBin: this.#tmux.tmuxBin,
         homeDir: this.#tmux.homeDir,
+        probeProcess: this.#probeProcess,
       });
 
       if (inspected.status === 'pane-reused' || inspected.status === 'server-replaced') {
         record.compromised = true;
+        record.revoked = true;
         await record.binding?.revoke();
+        await this.#persistBindings();
         return parseObservation({
           ref: record.ref,
           source: 'local',
@@ -772,7 +1120,7 @@ export class LocalExecutor implements Executor {
             ...(latest.frame.reasonCode ? { reasonCode: latest.frame.reasonCode } : {}),
           });
         }
-        // 进程存在不等于执行中：未收到经鉴别结构化状态帧时，对账观测保守标 unknown + unverified，不推进序号、不释放写占用。
+        // 进程存在不等于执行中：未收到经鉴别结构化状态帧时，对账观测保守标 unknown + unverified。
         return parseObservation({
           ref: record.ref,
           source: 'local',
@@ -786,7 +1134,7 @@ export class LocalExecutor implements Executor {
         });
       }
 
-      // 进程已退出或窗格缺失且无经鉴别终结帧：绝不根据退出码猜测成功。
+      // 进程已退出、窗格缺失或无法核实且无经鉴别终结帧：绝不根据退出码猜测成功。
       return parseObservation({
         ref: record.ref,
         source: 'local',
@@ -802,6 +1150,29 @@ export class LocalExecutor implements Executor {
     }
 
     // 无头进程核验路径
+    const headlessProbe = record.headlessProcess
+      ? this.#probeProcess(record.headlessProcess.pid, record.headlessProcess.startedAt)
+      : { status: 'unverifiable' as const };
+
+    if (headlessProbe.status === 'replaced') {
+      record.compromised = true;
+      record.revoked = true;
+      await record.binding?.revoke();
+      await this.#persistBindings();
+      return parseObservation({
+        ref: record.ref,
+        source: 'local',
+        roleId: record.roleId,
+        phase: record.phase,
+        ownerEpoch: record.ownerEpoch,
+        state: 'unknown',
+        seq: 0,
+        observedAt: this.#now(),
+        evidence: 'unverified',
+        reasonCode: 'identity-mismatch',
+      });
+    }
+
     if (isTerminalVerified) {
       return parseObservation({
         ref: record.ref,
@@ -818,10 +1189,7 @@ export class LocalExecutor implements Executor {
       });
     }
 
-    const alive =
-      record.headlessProcess !== undefined &&
-      isSameProcessAlive(record.headlessProcess.pid, record.headlessProcess.startedAt);
-    if (alive && latest) {
+    if (headlessProbe.status === 'alive' && latest) {
       return parseObservation({
         ref: record.ref,
         source: 'local',
@@ -836,7 +1204,7 @@ export class LocalExecutor implements Executor {
         ...(latest.frame.actualModelRef ? { actualModelRef: latest.frame.actualModelRef } : {}),
       });
     }
-    if (alive) {
+    if (headlessProbe.status === 'alive') {
       return parseObservation({
         ref: record.ref,
         source: 'local',
@@ -885,102 +1253,8 @@ export class LocalExecutor implements Executor {
       return record.cancelledObservation;
     }
 
-    await record.binding?.revoke();
-
-    let targetPid: number | undefined;
-    let targetStartedAt = '';
-    let alreadyStopped = false;
-
-    if (record.interactive && record.tmuxBinding) {
-      const inspected = await inspectTmuxPane(record.tmuxBinding, {
-        tmuxBin: this.#tmux.tmuxBin,
-        homeDir: this.#tmux.homeDir,
-      });
-      if (inspected.status === 'pane-reused' || inspected.status === 'server-replaced') {
-        record.compromised = true;
-        // 窗格已被陌生进程替换，绝不向陌生进程发信号，也不签发停止证明。
-        return parseObservation({
-          ref: record.ref,
-          source: 'local',
-          roleId: record.roleId,
-          phase: record.phase,
-          ownerEpoch: record.ownerEpoch,
-          state: 'unknown',
-          seq: 0,
-          observedAt: this.#now(),
-          evidence: 'unverified',
-          reasonCode: 'identity-mismatch',
-        });
-      }
-      if (inspected.status === 'exited' || inspected.status === 'pane-missing') {
-        if (!isSameProcessAlive(record.tmuxBinding.panePid, record.tmuxBinding.paneStartedAt)) {
-          alreadyStopped = true;
-        } else {
-          targetPid = record.tmuxBinding.panePid;
-          targetStartedAt = record.tmuxBinding.paneStartedAt;
-        }
-      } else if (inspected.status === 'alive') {
-        targetPid = record.tmuxBinding.panePid;
-        targetStartedAt = record.tmuxBinding.paneStartedAt;
-      } else {
-        return parseObservation({
-          ref: record.ref,
-          source: 'local',
-          roleId: record.roleId,
-          phase: record.phase,
-          ownerEpoch: record.ownerEpoch,
-          state: 'unknown',
-          seq: 0,
-          observedAt: this.#now(),
-          evidence: 'unverified',
-          reasonCode: 'source-unavailable',
-        });
-      }
-    } else if (record.headlessProcess) {
-      if (!isSameProcessAlive(record.headlessProcess.pid, record.headlessProcess.startedAt)) {
-        alreadyStopped = true;
-      } else {
-        targetPid = record.headlessProcess.pid;
-        targetStartedAt = record.headlessProcess.startedAt;
-      }
-    }
-
-    if (!alreadyStopped && targetPid !== undefined && targetStartedAt) {
-      if (isSameProcessAlive(targetPid, targetStartedAt)) {
-        try {
-          process.kill(targetPid, 'SIGTERM');
-        } catch {
-          // 可能在竞态下刚退出，交给下方核验。
-        }
-      }
-      let exited = await waitProcessExit(targetPid, targetStartedAt, this.#cancelTimeoutMs);
-      if (!exited && isSameProcessAlive(targetPid, targetStartedAt)) {
-        try {
-          process.kill(targetPid, 'SIGKILL');
-        } catch {
-          // 忽略竞态退出
-        }
-        exited = await waitProcessExit(targetPid, targetStartedAt, 500);
-      }
-      if (!exited) {
-        return parseObservation({
-          ref: record.ref,
-          source: 'local',
-          roleId: record.roleId,
-          phase: record.phase,
-          ownerEpoch: record.ownerEpoch,
-          state: 'unknown',
-          seq: 0,
-          observedAt: this.#now(),
-          evidence: 'unverified',
-          reasonCode: 'timeout',
-        });
-      }
-      alreadyStopped = true;
-    }
-
-    if (!alreadyStopped) {
-      return parseObservation({
+    const unverifiedObs = (reasonCode: 'identity-mismatch' | 'source-unavailable' | 'timeout') =>
+      parseObservation({
         ref: record.ref,
         source: 'local',
         roleId: record.roleId,
@@ -990,11 +1264,148 @@ export class LocalExecutor implements Executor {
         seq: 0,
         observedAt: this.#now(),
         evidence: 'unverified',
-        reasonCode: 'source-unavailable',
+        reasonCode,
       });
+
+    // 严禁在核验前提前 revoke：仅当确认身份替换或确认原进程已停止时才吊销绑定，
+    // 未知/查询失败/超时情况下保留原持有者合法迟到回报通道。
+    let targetPid: number | undefined;
+    let targetStartedAt = '';
+    let stopConfirmed = false;
+
+    if (record.interactive && record.tmuxBinding) {
+      const inspected = await inspectTmuxPane(record.tmuxBinding, {
+        tmuxBin: this.#tmux.tmuxBin,
+        homeDir: this.#tmux.homeDir,
+        probeProcess: this.#probeProcess,
+      });
+      if (inspected.status === 'pane-reused' || inspected.status === 'server-replaced') {
+        record.compromised = true;
+        record.revoked = true;
+        await record.binding?.revoke();
+        await this.#persistBindings();
+        return unverifiedObs('identity-mismatch');
+      }
+      if (inspected.status === 'exited') {
+        // inspectTmuxPane 已在出生时间完整前提下经 probeProcess 确证 exited。
+        stopConfirmed = true;
+      } else if (inspected.status === 'pane-missing') {
+        const probe = this.#probeProcess(record.tmuxBinding.panePid, record.tmuxBinding.paneStartedAt);
+        if (probe.status === 'exited') {
+          stopConfirmed = true;
+        } else if (probe.status === 'alive') {
+          targetPid = record.tmuxBinding.panePid;
+          targetStartedAt = record.tmuxBinding.paneStartedAt;
+        } else if (probe.status === 'replaced') {
+          record.compromised = true;
+          record.revoked = true;
+          await record.binding?.revoke();
+          await this.#persistBindings();
+          return unverifiedObs('identity-mismatch');
+        } else {
+          return unverifiedObs('source-unavailable');
+        }
+      } else if (inspected.status === 'alive') {
+        targetPid = record.tmuxBinding.panePid;
+        targetStartedAt = record.tmuxBinding.paneStartedAt;
+      } else {
+        // unverifiable / socket-unavailable / tmux-missing：绝不发信号、绝不吊销原通道、绝不解锁。
+        return unverifiedObs('source-unavailable');
+      }
+    } else if (record.headlessProcess) {
+      const probe = this.#probeProcess(record.headlessProcess.pid, record.headlessProcess.startedAt);
+      if (probe.status === 'exited') {
+        stopConfirmed = true;
+      } else if (probe.status === 'alive') {
+        targetPid = record.headlessProcess.pid;
+        targetStartedAt = record.headlessProcess.startedAt;
+      } else if (probe.status === 'replaced') {
+        record.compromised = true;
+        record.revoked = true;
+        await record.binding?.revoke();
+        await this.#persistBindings();
+        return unverifiedObs('identity-mismatch');
+      } else {
+        return unverifiedObs('source-unavailable');
+      }
+    } else {
+      return unverifiedObs('source-unavailable');
     }
 
-    const lastSeq = Math.max(record.binding?.latestEvent()?.frame.seq ?? 0, record.lastSeq);
+    if (!stopConfirmed && targetPid !== undefined && targetStartedAt) {
+      const preKill = this.#probeProcess(targetPid, targetStartedAt);
+      if (preKill.status === 'exited') {
+        stopConfirmed = true;
+      } else if (preKill.status === 'replaced') {
+        record.compromised = true;
+        record.revoked = true;
+        await record.binding?.revoke();
+        await this.#persistBindings();
+        return unverifiedObs('identity-mismatch');
+      } else if (preKill.status !== 'alive') {
+        return unverifiedObs('source-unavailable');
+      } else {
+        try {
+          process.kill(targetPid, 'SIGTERM');
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException | undefined)?.code !== 'ESRCH') {
+            return unverifiedObs('source-unavailable');
+          }
+        }
+        let outcome = await waitProcessExit(
+          targetPid,
+          targetStartedAt,
+          this.#cancelTimeoutMs,
+          this.#probeProcess,
+        );
+        if (outcome === 'timeout') {
+          const recheck = this.#probeProcess(targetPid, targetStartedAt);
+          if (recheck.status === 'alive') {
+            try {
+              process.kill(targetPid, 'SIGKILL');
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException | undefined)?.code !== 'ESRCH') {
+                return unverifiedObs('source-unavailable');
+              }
+            }
+            outcome = await waitProcessExit(targetPid, targetStartedAt, 500, this.#probeProcess);
+          } else if (recheck.status === 'exited') {
+            outcome = 'stopped';
+          } else if (recheck.status === 'replaced') {
+            outcome = 'replaced';
+          } else {
+            outcome = 'unverifiable';
+          }
+        }
+
+        if (outcome === 'stopped') {
+          stopConfirmed = true;
+        } else if (outcome === 'replaced') {
+          record.compromised = true;
+          record.revoked = true;
+          await record.binding?.revoke();
+          await this.#persistBindings();
+          return unverifiedObs('identity-mismatch');
+        } else if (outcome === 'unverifiable') {
+          return unverifiedObs('source-unavailable');
+        } else {
+          return unverifiedObs('timeout');
+        }
+      }
+    }
+
+    if (!stopConfirmed) {
+      return unverifiedObs('source-unavailable');
+    }
+
+    record.revoked = true;
+    await record.binding?.revoke();
+
+    const lastSeq = Math.max(
+      record.binding?.lastSeq() ?? 0,
+      record.binding?.latestEvent()?.frame.seq ?? 0,
+      record.lastSeq,
+    );
     const nextSeq = Math.max(lastSeq + 1, 1);
     record.lastSeq = nextSeq;
     const obs = parseObservation({
@@ -1044,11 +1455,15 @@ export class LocalExecutor implements Executor {
   async focusAttempt(ref: Ref, options?: FocusOriginOptions): Promise<FocusResult> {
     const origin = await this.resolveOrigin(ref);
     if (!origin) {
-      return { status: 'unlocated', reasonCode: 'pane-missing' };
+      return {
+        status: 'unlocated',
+        reasonCode: this.#persistenceCorrupted ? 'unverifiable' : 'pane-missing',
+      };
     }
     return focusOrigin(origin, {
       tmuxBin: options?.tmuxBin ?? this.#tmux.tmuxBin,
       homeDir: options?.homeDir ?? this.#tmux.homeDir,
+      probeProcess: options?.probeProcess ?? this.#probeProcess,
     });
   }
 }

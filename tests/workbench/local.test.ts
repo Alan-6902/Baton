@@ -26,6 +26,8 @@ import {
   focusOrigin,
   inspectTmuxPane,
   killTmuxServer,
+  probeProcess,
+  type ProcessProbeFn,
   type TmuxControllerConfig,
 } from '../../src/workbench/execution/tmux.js';
 import { compileRun } from '../../src/workbench/schedule/graph.js';
@@ -144,7 +146,12 @@ async function main() {
     setTimeout(() => process.exit(0), 120);
     return;
   }
-  if (mode === 'silent-alive' || mode === 'ignore-term') {
+  if (mode === 'silent-alive') {
+    setInterval(() => {}, 1000);
+    return;
+  }
+  if (mode === 'ignore-term') {
+    await sendReport({ seq: 1, state: 'running', observedAt: Date.now(), requiredAction: 'none' });
     setInterval(() => {}, 1000);
     return;
   }
@@ -1123,11 +1130,12 @@ describe('paneReuse', () => {
 
     const headlessFocus = await executor.focusAttempt(headlessClaim.ref);
     expect(headlessFocus).toMatchObject({
-      status: 'focused',
+      status: 'manual-entry-required',
       mode: 'coordinator-session',
       coordinatorSessionId: 'coord-sess-1',
       workspaceBindingId: 'root-main',
       interactiveTerminal: false,
+      verifiedActive: false,
     });
     const stoppedHeadless = await executor.cancel(headlessClaim.ref);
     expect(stoppedHeadless.evidence).toBe('stop-proven');
@@ -1468,5 +1476,781 @@ describe('paneReuse', () => {
     expect(corruptObs.state).toBe('unknown');
     expect(corruptObs.evidence).toBe('unverified');
     expect(corruptObs.reasonCode).toBe('source-unavailable');
+  }, 20_000);
+
+  it('返工缺口1：不先调 observe/focus 时，换窗格进程或重建同名服务后已有连接与新连接回报立即可拒，且并发 bindAttempt 仅一胜', async () => {
+    const sandbox = createSandbox();
+    const channel = await createStatusChannel(sandbox.home);
+    activeChannels.push(channel);
+    const service = await serveWorkbench(sandbox.home, {}, { statusChannel: channel });
+    activeServices.push(service);
+
+    const win = await connectWindow(sandbox.home);
+    const subId = randomUUID();
+    win.send({ version: 1, requestId: subId, action: 'subscribe', params: { runId: 'run-1' } });
+    expect(await win.read()).toEqual({ version: 1, requestId: subId, ok: true });
+
+    const receivedByChannel: StatusFrame[] = [];
+    channel.subscribe(frame => receivedByChannel.push(frame));
+
+    const executor = new LocalExecutor({
+      home: sandbox.home,
+      adapters: new Map([['claude', makeAdapter(sandbox, { mode: 'silent-alive' })]]),
+      workspaceRoots: new Map([['root-main', sandbox.work]]),
+      statusChannel: channel,
+      tmux: sandbox.tmuxConfig,
+    });
+
+    // 1. 并发同尝试 bindAttempt，在首次 await 两侧绝不能双赢
+    const raceBindClaim = makeClaim(sandbox, {
+      ref: { projectId: 'proj-1', runId: 'run-1', taskId: 'task-bind-race', attemptId: 'att-bind-race' },
+    });
+    const bindResults = await Promise.allSettled([
+      bindAttempt(channel, {
+        claim: raceBindClaim,
+        sessionId: 'sess-race-1',
+        instanceId: 'inst-race-1',
+        processEpoch: 1,
+      }),
+      bindAttempt(channel, {
+        claim: raceBindClaim,
+        sessionId: 'sess-race-2',
+        instanceId: 'inst-race-2',
+        processEpoch: 2,
+      }),
+    ]);
+    const bindWins = bindResults.filter(r => r.status === 'fulfilled');
+    expect(bindWins).toHaveLength(1);
+    if (bindWins[0]?.status === 'fulfilled') await bindWins[0].value.revoke();
+
+    // 2. 启动受控进程并建立一条已认证的持久连接发 seq=1 running
+    const claim = makeClaim(sandbox, {
+      ref: { projectId: 'proj-1', runId: 'run-1', taskId: 'task-live-auth', attemptId: 'att-live-auth' },
+    });
+    const receipt = await executor.start(claim);
+    expect(receipt.state).toBe('delivered');
+    const tmuxBinding = executor.getTmuxBinding(claim.ref)!;
+    const attemptBinding = channel.getBinding(claim.ref.attemptId)!;
+    expect(attemptBinding).toBeDefined();
+
+    const readJsonLine = async (iter: AsyncIterator<string>): Promise<Record<string, unknown>> => {
+      const next = await iter.next();
+      if (next.done) throw new Error('unexpected-eof');
+      return JSON.parse(next.value) as Record<string, unknown>;
+    };
+
+    const persistentSock = connect(channel.socketPath);
+    openSockets.add(persistentSock);
+    const persistentIt = createInterface({ input: persistentSock })[Symbol.asyncIterator]();
+    const ch = await readJsonLine(persistentIt);
+    const keyBytes = await fs.readFile(attemptBinding.keyFilePath);
+    const proof = createHmac('sha256', keyBytes)
+      .update(`baton-status:1:${String(ch.challenge)}:${attemptBinding.bindingId}:${claim.ref.attemptId}:${attemptBinding.sessionId}:${attemptBinding.processEpoch}`)
+      .digest('hex');
+    persistentSock.write(`${JSON.stringify({
+      version: 1,
+      action: 'auth',
+      bindingId: attemptBinding.bindingId,
+      attemptId: claim.ref.attemptId,
+      sessionId: attemptBinding.sessionId,
+      processEpoch: attemptBinding.processEpoch,
+      proof,
+    })}\n`);
+    expect(await readJsonLine(persistentIt)).toEqual({ version: 1, ok: true });
+
+    persistentSock.write(`${JSON.stringify({ version: 1, action: 'report', seq: 1, state: 'running', observedAt: 1000 })}\n`);
+    expect(await readJsonLine(persistentIt)).toEqual({ version: 1, ok: true, status: 'accepted' });
+    const winMsg1 = await win.read();
+    expect(winMsg1).toMatchObject({ version: 1, event: 'status', frame: { ref: claim.ref, state: 'running', seq: 1 } });
+
+    // 3. 绝不先调用 observe/focus！直接原位 respawn-pane 换掉窗格进程
+    runIsolatedTmux(sandbox, [
+      'respawn-pane', '-k', '-t', tmuxBinding.paneId,
+      '--', process.execPath, '-e', 'setInterval(() => {}, 1000)',
+    ]);
+
+    // 已有持久连接继续发 seq=2 succeeded：必须在接收回报时实时验出身份失效并拒绝，绝不推给窗口或推进序号
+    persistentSock.write(`${JSON.stringify({ version: 1, action: 'report', seq: 2, state: 'succeeded', observedAt: 2000 })}\n`);
+    const rejectedReply = await readJsonLine(persistentIt);
+    expect(rejectedReply).toEqual({ version: 1, ok: false, error: 'rejected' });
+    expect(attemptBinding.revoked).toBe(true);
+    expect(attemptBinding.latestEvent()?.frame.seq).toBe(1);
+    expect(attemptBinding.latestEvent()?.frame.state).toBe('running');
+    expect(receivedByChannel.filter(f => f.ref.attemptId === claim.ref.attemptId)).toHaveLength(1);
+
+    // 4. 再测试不先调用 observe/focus 直接重建同名 tmux 服务（$0/%0 重生但 serverPid 改变）
+    const claim2 = makeClaim(sandbox, {
+      ref: { projectId: 'proj-1', runId: 'run-1', taskId: 'task-reborn', attemptId: 'att-reborn' },
+    });
+    expect((await executor.start(claim2)).state).toBe('delivered');
+    const tmuxBinding2 = executor.getTmuxBinding(claim2.ref)!;
+    const binding2 = channel.getBinding(claim2.ref.attemptId)!;
+    const ok2 = await sendAttemptStatus({
+      socketPath: channel.socketPath,
+      keyFilePath: binding2.keyFilePath,
+      bindingId: binding2.bindingId,
+      attemptId: claim2.ref.attemptId,
+      sessionId: binding2.sessionId,
+      processEpoch: binding2.processEpoch,
+      report: { seq: 1, state: 'running', observedAt: 3000 },
+    });
+    expect(ok2).toEqual({ ok: true, status: 'accepted' });
+
+    await killTmuxServer(sandbox.tmuxConfig);
+    runIsolatedTmux(sandbox, [
+      'new-session', '-d', '-s', tmuxBinding2.sessionName, '-c', sandbox.work,
+      '--', process.execPath, '-e', 'setInterval(() => {}, 1000)',
+    ]);
+
+    // 不先调 observe/focus，直接发 seq=2 succeeded：必须当场拒收并吊销
+    const spoofAfterReborn = await sendAttemptStatus({
+      socketPath: channel.socketPath,
+      keyFilePath: binding2.keyFilePath,
+      bindingId: binding2.bindingId,
+      attemptId: claim2.ref.attemptId,
+      sessionId: binding2.sessionId,
+      processEpoch: binding2.processEpoch,
+      report: { seq: 2, state: 'succeeded', observedAt: 4000 },
+    });
+    expect(spoofAfterReborn).toEqual({ ok: false, error: 'rejected' });
+    expect(binding2.revoked).toBe(true);
+    expect(binding2.latestEvent()?.frame.seq).toBe(1);
+  }, 20_000);
+
+  it('返工缺口2：证明失败或出生时间缺失不得签发 stop-proven；未知取消不掐断原持有者迟到回报；无头异步 spawn 错误不崩服务', async () => {
+    const sandbox = createSandbox();
+    const channel = await createStatusChannel(sandbox.home);
+    activeChannels.push(channel);
+
+    // 1. 出生时间缺失的绑定绝不能误判 exited 或 alive
+    const incompleteExec = new LocalExecutor({
+      home: sandbox.home,
+      adapters: new Map([['claude', makeAdapter(sandbox, { mode: 'silent-alive' })]]),
+      workspaceRoots: new Map([['root-main', sandbox.work]]),
+      statusChannel: channel,
+      tmux: sandbox.tmuxConfig,
+    });
+    const claimAlive = makeClaim(sandbox, {
+      ref: { projectId: 'proj-1', runId: 'run-1', taskId: 'task-probe', attemptId: 'att-probe' },
+    });
+    expect((await incompleteExec.start(claimAlive)).state).toBe('delivered');
+    const liveBinding = incompleteExec.getTmuxBinding(claimAlive.ref)!;
+
+    const missingStartInspect = await inspectTmuxPane(
+      { ...liveBinding, paneStartedAt: '' },
+      { tmuxBin: TMUX_BIN, homeDir: sandbox.tmpHome },
+    );
+    expect(missingStartInspect.status).toBe('unverifiable');
+
+    const missingServerStartInspect = await inspectTmuxPane(
+      { ...liveBinding, serverStartedAt: '' },
+      { tmuxBin: TMUX_BIN, homeDir: sandbox.tmpHome },
+    );
+    expect(missingServerStartInspect.status).toBe('unverifiable');
+
+    // 2. 未知取消（如 cancel 时暂时无法核实 tmux 或超时未停）绝不能提前吊销原持有者状态通道，允许合法迟到回报
+    const attemptBinding = channel.getBinding(claimAlive.ref.attemptId)!;
+    const cancelUnverifiableExec = new LocalExecutor({
+      home: sandbox.home,
+      adapters: new Map([['claude', makeAdapter(sandbox, { mode: 'silent-alive' })]]),
+      workspaceRoots: new Map([['root-main', sandbox.work]]),
+      statusChannel: channel,
+      // 模拟 cancel 期间查询工具暂时不可用（tmux 二进制缺失）
+      tmux: { socketPath: sandbox.tmuxSocket, tmuxBin: '/nonexistent/tmux-temporarily-down', homeDir: sandbox.tmpHome },
+    });
+    // 用同一个内存执行器在 ignore-term 场景下测超时未停也保留通道
+    const ignoreExec = new LocalExecutor({
+      home: sandbox.home,
+      adapters: new Map([
+        ['pi', makeAdapter(sandbox, { id: 'pi', mode: 'silent-alive', interactive: true })],
+      ]),
+      workspaceRoots: new Map([['root-main', sandbox.work]]),
+      statusChannel: channel,
+      tmux: { socketPath: sandbox.tmuxSocket, tmuxBin: '/nonexistent/tmux-down', homeDir: sandbox.tmpHome },
+    });
+    void ignoreExec;
+
+    const unprovenCancel = await cancelUnverifiableExec.cancel(claimAlive.ref);
+    expect(unprovenCancel.state).toBe('unknown');
+    expect(unprovenCancel.evidence).toBe('unverified');
+    expect(attemptBinding.revoked).toBe(false);
+
+    // 原进程仍精确存活，随后发出合法迟到回报必须被正常接收！
+    const lateReport = await sendAttemptStatus({
+      socketPath: channel.socketPath,
+      keyFilePath: attemptBinding.keyFilePath,
+      bindingId: attemptBinding.bindingId,
+      attemptId: claimAlive.ref.attemptId,
+      sessionId: attemptBinding.sessionId,
+      processEpoch: attemptBinding.processEpoch,
+      report: { seq: 1, state: 'succeeded', observedAt: Date.now() },
+    });
+    expect(lateReport).toEqual({ ok: true, status: 'accepted' });
+
+    // 3. 无头 spawn 异步 error（如非可执行二进制格式触发 ENOEXEC）不得崩服务、不得伪造 delivered
+    const badBin = join(sandbox.root, 'b', 'not-a-binary');
+    writeFileSync(badBin, '\x00\x01\x02invalid-binary', { mode: 0o700 });
+    const badSpawnExec = new LocalExecutor({
+      home: sandbox.home,
+      adapters: new Map([
+        ['agy', makeAdapter(sandbox, { id: 'agy', interactive: false, badExecutable: badBin })],
+      ]),
+      workspaceRoots: new Map([['root-main', sandbox.work]]),
+      statusChannel: channel,
+      tmux: sandbox.tmuxConfig,
+    });
+    const badSpawnClaim = makeClaim(sandbox, {
+      cli: 'agy',
+      ref: { projectId: 'proj-1', runId: 'run-1', taskId: 'task-bad-spawn', attemptId: 'att-bad-spawn' },
+    });
+    const badSpawnReceipt = await badSpawnExec.start(badSpawnClaim);
+    expect(badSpawnReceipt.state).toBe('failed');
+    expect(badSpawnReceipt.reasonCode).toBe('launch-failed');
+    expect(channel.getBinding(badSpawnClaim.ref.attemptId)).toBeUndefined();
+  }, 20_000);
+
+  it('返工缺口3a：独立测试服务子进程退出并重建（零共享内存对象），原伪交互进程无需重发即可重鉴别续传后续状态、聚焦与取消', async () => {
+    const sandbox = createSandbox();
+    const triggerDir = join(sandbox.root, 'tr-restart');
+    mkdirSync(triggerDir, { mode: 0o700 });
+
+    const serviceUrl = new URL('../../src/workbench/service.ts', import.meta.url).href;
+    const channelUrl = new URL('../../src/workbench/execution/status-channel.ts', import.meta.url).href;
+    const localUrl = new URL('../../src/workbench/execution/local.ts', import.meta.url).href;
+
+    // 独立测试服务托管脚本：由独立 OS 子进程装配真实 serveWorkbench + createStatusChannel + LocalExecutor
+    const hostScript = join(sandbox.root, 'b', 'isolated-service-host.mjs');
+    writeFileSync(
+      hostScript,
+      `
+import { createInterface } from 'node:readline';
+import { serveWorkbench } from ${JSON.stringify(serviceUrl)};
+import { createStatusChannel } from ${JSON.stringify(channelUrl)};
+import { LocalExecutor } from ${JSON.stringify(localUrl)};
+
+const cfg = JSON.parse(process.argv[2]);
+const channel = await createStatusChannel(cfg.home);
+const service = await serveWorkbench(cfg.home, {}, { statusChannel: channel, closeStatusChannelOnClose: true });
+const adapter = {
+  id: 'claude',
+  capabilities: {
+    discover: true, launch: true, exactResume: true, statusChannel: true,
+    waitingUser: true, focusOrigin: true, rootSafe: true, gracefulStop: true,
+  },
+  buildStartCommand(ctx) {
+    return {
+      executable: process.execPath,
+      args: [cfg.fakeCliPath],
+      cwd: ctx.workspaceRoot,
+      env: { FAKE_MODE: 'interactive', FAKE_TRIGGER_DIR: cfg.triggerDir },
+      interactive: true,
+    };
+  },
+  buildResumeCommand(ctx) {
+    return {
+      executable: process.execPath,
+      args: [cfg.fakeCliPath, '--resume', ctx.sessionId],
+      cwd: ctx.workspaceRoot,
+      interactive: true,
+    };
+  },
+};
+
+const executor = new LocalExecutor({
+  home: cfg.home,
+  adapters: new Map([['claude', adapter]]),
+  workspaceRoots: new Map([['root-main', cfg.work]]),
+  statusChannel: channel,
+  tmux: cfg.tmuxConfig,
+});
+await executor.recover?.();
+
+const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n');
+send({ event: 'ready', pid: process.pid, socketPath: service.socketPath, statusSocketPath: channel.socketPath });
+
+const shutdown = async () => {
+  await executor.flushPersistence();
+  await service.close();
+  process.exit(0);
+};
+process.once('SIGTERM', () => { void shutdown(); });
+process.once('SIGINT', () => { void shutdown(); });
+
+const rl = createInterface({ input: process.stdin });
+for await (const line of rl) {
+  const req = JSON.parse(line);
+  try {
+    let result;
+    if (req.cmd === 'start') {
+      result = await executor.start(req.claim);
+    } else if (req.cmd === 'binding') {
+      const b = channel.getBinding(req.attemptId);
+      result = b ? { bindingId: b.bindingId, keyFilePath: b.keyFilePath, sessionId: b.sessionId, processEpoch: b.processEpoch } : null;
+    } else if (req.cmd === 'tmux') {
+      result = executor.getTmuxBinding(req.ref) ?? null;
+    } else if (req.cmd === 'observe') {
+      result = await executor.observe(req.ref);
+    } else if (req.cmd === 'focus') {
+      result = await executor.focusAttempt(req.ref);
+    } else if (req.cmd === 'cancel') {
+      result = await executor.cancel(req.ref);
+    }
+    send({ id: req.id, ok: true, result });
+  } catch (err) {
+    send({ id: req.id, ok: false, error: err instanceof Error ? err.message : String(err) });
+  }
+}
+`.trimStart(),
+      { mode: 0o600 },
+    );
+
+    const launchHost = async () => {
+      const cfg = {
+        home: sandbox.home,
+        work: sandbox.work,
+        fakeCliPath: sandbox.fakeCliPath,
+        triggerDir,
+        tmuxConfig: sandbox.tmuxConfig,
+      };
+      const child = spawn(process.execPath, ['--import', 'tsx', hostScript, JSON.stringify(cfg)], {
+        env: cleanTmuxEnv(sandbox.tmpHome),
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      if (child.pid) spawnedPids.push(child.pid);
+      const rl = createInterface({ input: child.stdout! });
+      const iter = rl[Symbol.asyncIterator]();
+      const nextJson = async () => {
+        const res = await iter.next();
+        if (res.done) throw new Error('host-eof');
+        return JSON.parse(res.value);
+      };
+      const ready = await nextJson();
+      expect(ready.event).toBe('ready');
+      let reqCounter = 1;
+      const call = async (payload: Record<string, unknown>) => {
+        const id = reqCounter++;
+        child.stdin!.write(`${JSON.stringify({ id, ...payload })}\n`);
+        const reply = await nextJson();
+        if (!reply.ok) throw new Error(reply.error);
+        return reply.result;
+      };
+      const stop = async () => {
+        const exited = once(child, 'close');
+        child.kill('SIGTERM');
+        await exited;
+        rl.close();
+      };
+      return { child, pid: ready.pid as number, call, stop };
+    };
+
+    // 1. 启动独立测试服务子进程 #1，窗口 W1 订阅并收到 seq=1 running
+    const host1 = await launchHost();
+    const claim = makeClaim(sandbox, {
+      ref: { projectId: 'proj-1', runId: 'run-1', taskId: 'task-host-restart', attemptId: 'att-host-restart' },
+    });
+    const win1 = await connectWindow(sandbox.home);
+    const sub1 = randomUUID();
+    win1.send({ version: 1, requestId: sub1, action: 'subscribe', params: { runId: 'run-1' } });
+    expect(await win1.read()).toEqual({ version: 1, requestId: sub1, ok: true });
+
+    const receipt = await host1.call({ cmd: 'start', claim });
+    expect(receipt.state).toBe('delivered');
+    const bindingInfo1 = await host1.call({ cmd: 'binding', attemptId: claim.ref.attemptId });
+    const tmuxInfo1 = await host1.call({ cmd: 'tmux', ref: claim.ref });
+    expect(bindingInfo1).toBeTruthy();
+    expect(tmuxInfo1).toBeTruthy();
+
+    const frame1 = await win1.read();
+    expect(frame1).toMatchObject({ version: 1, event: 'status', frame: { ref: claim.ref, state: 'running', seq: 1 } });
+
+    // 2. 受控关闭独立服务子进程 #1（完全释放内存对象！）
+    win1.socket.destroy();
+    await host1.stop();
+
+    // 原伪交互进程仍在专属 tmux 中精确存活
+    const aliveMid = await inspectTmuxPane(tmuxInfo1, { tmuxBin: TMUX_BIN, homeDir: sandbox.tmpHome });
+    expect(aliveMid.status).toBe('alive');
+    expect(aliveMid.panePid).toBe(tmuxInfo1.panePid);
+
+    // 3. 在同一私有 HOME 重建全新独立服务子进程 #2（不同 PID，零共享内存）
+    const host2 = await launchHost();
+    expect(host2.pid).not.toBe(host1.pid);
+    try {
+      const win2 = await connectWindow(sandbox.home);
+      const sub2 = randomUUID();
+      win2.send({ version: 1, requestId: sub2, action: 'subscribe', params: { runId: 'run-1' } });
+      expect(await win2.read()).toEqual({ version: 1, requestId: sub2, ok: true });
+
+      // 3a. 重启后同语义旧序号 seq=1 幂等去重、异语义 seq=1 冲突拒绝、错误 sessionId 拒绝，均不污染新窗口
+      const dupSeq1 = await sendAttemptStatus({
+        socketPath: join(sandbox.home, 'status.sock'),
+        keyFilePath: bindingInfo1.keyFilePath,
+        bindingId: bindingInfo1.bindingId,
+        attemptId: claim.ref.attemptId,
+        sessionId: bindingInfo1.sessionId,
+        processEpoch: bindingInfo1.processEpoch,
+        report: {
+          seq: 1,
+          state: 'running',
+          observedAt: 1000,
+          actualModelRef: 'model-fake-1',
+          requiredAction: 'none',
+        },
+      });
+      expect(dupSeq1).toEqual({ ok: true, status: 'duplicate' });
+
+      const conflictSeq1 = await sendAttemptStatus({
+        socketPath: join(sandbox.home, 'status.sock'),
+        keyFilePath: bindingInfo1.keyFilePath,
+        bindingId: bindingInfo1.bindingId,
+        attemptId: claim.ref.attemptId,
+        sessionId: bindingInfo1.sessionId,
+        processEpoch: bindingInfo1.processEpoch,
+        report: { seq: 1, state: 'succeeded', observedAt: 1001 },
+      });
+      expect(conflictSeq1).toEqual({ ok: false, error: 'rejected' });
+
+      const wrongIdRes = await sendAttemptStatus({
+        socketPath: join(sandbox.home, 'status.sock'),
+        keyFilePath: bindingInfo1.keyFilePath,
+        bindingId: bindingInfo1.bindingId,
+        attemptId: claim.ref.attemptId,
+        sessionId: 'sess-wrong',
+        processEpoch: bindingInfo1.processEpoch,
+        report: { seq: 2, state: 'succeeded', observedAt: 2000 },
+      });
+      expect(wrongIdRes).toEqual({ ok: false, error: 'rejected' });
+
+      // 3b. 触发原伪交互进程无需重发，重新向子进程 #2 鉴权发送 seq=2 waiting-user，W2 正常收到！
+      writeFileSync(join(triggerDir, 'step2'), '1', { mode: 0o600 });
+      const frame2 = await win2.read();
+      expect(frame2).toMatchObject({
+        version: 1,
+        event: 'status',
+        frame: { ref: claim.ref, state: 'waiting-user', seq: 2 },
+      });
+
+      // seq=2 之后再发旧序号 seq=1，必须按 stale-sequence 忽略而不污染新窗口
+      const staleAfterSeq2 = await sendAttemptStatus({
+        socketPath: join(sandbox.home, 'status.sock'),
+        keyFilePath: bindingInfo1.keyFilePath,
+        bindingId: bindingInfo1.bindingId,
+        attemptId: claim.ref.attemptId,
+        sessionId: bindingInfo1.sessionId,
+        processEpoch: bindingInfo1.processEpoch,
+        report: { seq: 1, state: 'running', observedAt: 1000 },
+      });
+      expect(staleAfterSeq2).toEqual({ ok: true, status: 'ignored', reasonCode: 'stale-sequence' });
+
+      // 3c. 子进程 #2 仍能聚焦原窗格并正常取消证实停止
+      const focused2 = await host2.call({ cmd: 'focus', ref: claim.ref });
+      expect(focused2.status).toBe('focused');
+      expect(focused2.matched?.panePid).toBe(tmuxInfo1.panePid);
+
+      const cancelObs2 = await host2.call({ cmd: 'cancel', ref: claim.ref });
+      expect(cancelObs2.state).toBe('cancelled');
+      expect(cancelObs2.evidence).toBe('stop-proven');
+      expect(cancelObs2.seq).toBeGreaterThan(2);
+    } finally {
+      await host2.stop();
+    }
+  }, 25_000);
+
+  it('返工缺口3b：冷恢复拒绝同项目两尝试错配、跨 socket/workspaceRoots 错配与损坏文件，且绝不覆写不可信文件或误发信号', async () => {
+    const sandbox = createSandbox();
+    const channel = await createStatusChannel(sandbox.home);
+    activeChannels.push(channel);
+
+    // 先启动一个真实存活的尝试 A，拿到合法 tmuxBinding，用来构造“尝试 B 冒用尝试 A 窗格”的错配记录
+    const execOrigin = new LocalExecutor({
+      home: sandbox.home,
+      adapters: new Map([['claude', makeAdapter(sandbox, { mode: 'silent-alive' })]]),
+      workspaceRoots: new Map([['root-main', sandbox.work]]),
+      statusChannel: channel,
+      tmux: sandbox.tmuxConfig,
+    });
+    const claimA = makeClaim(sandbox, {
+      ref: { projectId: 'proj-1', runId: 'run-1', taskId: 'task-a', attemptId: 'att-a' },
+    });
+    const receiptA = await execOrigin.start(claimA);
+    expect(receiptA.state).toBe('delivered');
+    const tmuxA = execOrigin.getTmuxBinding(claimA.ref)!;
+
+    // 1. 构造同项目两个尝试之间错配的冷读文件：外层是 att-b，但内层 tmuxBinding.ref 是 att-a
+    const mismatchHome = join(sandbox.root, 'mh');
+    mkdirSync(mismatchHome, { mode: 0o700 });
+    const claimBRef = { projectId: 'proj-1', runId: 'run-1', taskId: 'task-b', attemptId: 'att-b' };
+    const mismatchPayload = JSON.stringify({
+      version: 1,
+      nextEpoch: 3,
+      entries: [
+        {
+          ref: claimBRef,
+          roleId: 'dev',
+          phase: 'super-dev',
+          ownerEpoch: 1,
+          workspaceBindingId: 'root-main',
+          workspaceKey: sandbox.workKey,
+          sessionId: 'sess-b',
+          instanceId: 'loc-b',
+          processEpoch: 2,
+          jumpRef: 'jmp-b',
+          interactive: true,
+          receipt: {
+            requestId: randomUUID(),
+            ref: claimBRef,
+            source: 'local',
+            ownerEpoch: 1,
+            state: 'delivered',
+            observedAt: 1000,
+            instanceId: 'loc-b',
+            processEpoch: 2,
+            jumpRef: 'jmp-b',
+          },
+          tmuxBinding: tmuxA, // 错配！内层是 att-a 的窗格与实例
+          lastSeq: 1,
+        },
+      ],
+    });
+    const mismatchFile = join(mismatchHome, 'local-execution-bindings.json');
+    writeFileSync(mismatchFile, mismatchPayload, { mode: 0o600 });
+
+    const mismatchExec = new LocalExecutor({
+      home: mismatchHome,
+      adapters: new Map([['claude', makeAdapter(sandbox, { mode: 'silent-alive' })]]),
+      workspaceRoots: new Map([['root-main', sandbox.work]]),
+      statusChannel: channel,
+      tmux: sandbox.tmuxConfig,
+    });
+
+    // 绝不能据错配记录聚焦或发信号杀死 att-a 的进程
+    const focusMismatch = await mismatchExec.focusAttempt(claimBRef);
+    expect(focusMismatch.status).toBe('unlocated');
+    const cancelMismatch = await mismatchExec.cancel(claimBRef);
+    expect(cancelMismatch.state).toBe('unknown');
+    expect(cancelMismatch.evidence).toBe('unverified');
+    expect(() => process.kill(tmuxA.panePid, 0)).not.toThrow();
+
+    // 绝不能把不可信文件当首次启动空状态覆写！
+    const startAfterMismatch = await mismatchExec.start(
+      makeClaim(sandbox, { ref: { projectId: 'proj-1', runId: 'run-1', taskId: 'task-new', attemptId: 'att-new' } }),
+    );
+    expect(startAfterMismatch.state).toBe('failed');
+    expect(await fs.readFile(mismatchFile, 'utf8')).toBe(mismatchPayload);
+
+    // 2. 损坏的 JSON 文件同样绝不被当空状态覆写
+    const badJsonHome = join(sandbox.root, 'bj');
+    mkdirSync(badJsonHome, { mode: 0o700 });
+    const badJsonFile = join(badJsonHome, 'local-execution-bindings.json');
+    writeFileSync(badJsonFile, '{corrupt-json', { mode: 0o600 });
+
+    const badJsonExec = new LocalExecutor({
+      home: badJsonHome,
+      adapters: new Map([['claude', makeAdapter(sandbox, { mode: 'silent-alive' })]]),
+      workspaceRoots: new Map([['root-main', sandbox.work]]),
+      statusChannel: channel,
+      tmux: sandbox.tmuxConfig,
+    });
+    const startAfterBadJson = await badJsonExec.start(
+      makeClaim(sandbox, { ref: { projectId: 'proj-1', runId: 'run-1', taskId: 'task-new2', attemptId: 'att-new2' } }),
+    );
+    expect(startAfterBadJson.state).toBe('failed');
+    expect(await fs.readFile(badJsonFile, 'utf8')).toBe('{corrupt-json');
+
+    // 3. 合法记录但当前执行器的 workspaceRoots 缺失或 socketPath 不匹配时，同样拒绝恢复、不聚焦、不覆写磁盘
+    await execOrigin.flushPersistence();
+    const originFile = join(sandbox.home, 'local-execution-bindings.json');
+    const originBytesBefore = await fs.readFile(originFile, 'utf8');
+
+    const wrongSocketExec = new LocalExecutor({
+      home: sandbox.home,
+      adapters: new Map([['claude', makeAdapter(sandbox, { mode: 'silent-alive' })]]),
+      workspaceRoots: new Map([['root-main', sandbox.work]]),
+      statusChannel: channel,
+      tmux: { socketPath: join(sandbox.root, 'other.sock'), tmuxBin: TMUX_BIN, homeDir: sandbox.tmpHome },
+    });
+    expect((await wrongSocketExec.focusAttempt(claimA.ref)).status).toBe('unlocated');
+    expect((await wrongSocketExec.cancel(claimA.ref)).evidence).toBe('unverified');
+    expect((await wrongSocketExec.start(makeClaim(sandbox, {
+      ref: { projectId: 'proj-1', runId: 'run-1', taskId: 'task-ws-mismatch', attemptId: 'att-ws-mismatch' },
+    }))).state).toBe('failed');
+    expect(await fs.readFile(originFile, 'utf8')).toBe(originBytesBefore);
+
+    const missingRootExec = new LocalExecutor({
+      home: sandbox.home,
+      adapters: new Map([['claude', makeAdapter(sandbox, { mode: 'silent-alive' })]]),
+      workspaceRoots: new Map(),
+      statusChannel: channel,
+      tmux: sandbox.tmuxConfig,
+    });
+    expect((await missingRootExec.focusAttempt(claimA.ref)).status).toBe('unlocated');
+    expect((await missingRootExec.observe(claimA.ref)).evidence).toBe('unverified');
+    expect(await fs.readFile(originFile, 'utf8')).toBe(originBytesBefore);
+  }, 20_000);
+
+  it('返工缺口2b：可控查询失败覆盖无头、交互等待停止与冷恢复路径，真实未知后同一原持有者仍可合法迟到，且有真实协调 tmux 时可聚焦', async () => {
+    const sandbox = createSandbox();
+    const channel = await createStatusChannel(sandbox.home);
+    activeChannels.push(channel);
+
+    let forceUnverifiable = false;
+    const controlledProbe: ProcessProbeFn = (pid, expected) => {
+      if (forceUnverifiable) {
+        return { status: 'unverifiable', reason: 'simulated-eperm' };
+      }
+      return probeProcess(pid, expected);
+    };
+
+    // 1. 先起一个受控 tmux 协调会话，供无头单元对照“有真实 tmux 句柄可聚焦”
+    const coordExec = new LocalExecutor({
+      home: sandbox.home,
+      adapters: new Map([['claude', makeAdapter(sandbox, { mode: 'silent-alive', interactive: true })]]),
+      workspaceRoots: new Map([['root-main', sandbox.work]]),
+      statusChannel: channel,
+      tmux: sandbox.tmuxConfig,
+      probeProcess: controlledProbe,
+    });
+    const coordClaim = makeClaim(sandbox, {
+      ref: { projectId: 'proj-1', runId: 'run-1', taskId: 'task-coord', attemptId: 'att-coord' },
+    });
+    expect((await coordExec.start(coordClaim)).state).toBe('delivered');
+    const coordTmux = coordExec.getTmuxBinding(coordClaim.ref)!;
+
+    // 2. 启动无头单元并绑定真实 coordTmux
+    const headlessHome = join(sandbox.root, 'hh');
+    mkdirSync(headlessHome, { mode: 0o700 });
+    const headlessExec = new LocalExecutor({
+      home: headlessHome,
+      adapters: new Map([['pi', makeAdapter(sandbox, { id: 'pi', mode: 'silent-alive', interactive: false })]]),
+      workspaceRoots: new Map([['root-main', sandbox.work]]),
+      statusChannel: channel,
+      tmux: sandbox.tmuxConfig,
+      probeProcess: controlledProbe,
+      coordinatorOrigin: {
+        coordinatorSessionId: 'coord-tmux-1',
+        workspaceBindingId: 'root-main',
+        projectId: 'proj-1',
+        workspaceKey: sandbox.workKey,
+        tmux: coordTmux,
+      },
+    });
+    const headlessClaim = makeClaim(sandbox, {
+      cli: 'pi',
+      ref: { projectId: 'proj-1', runId: 'run-1', taskId: 'task-hl-probe', attemptId: 'att-hl-probe' },
+    });
+    expect((await headlessExec.start(headlessClaim)).state).toBe('delivered');
+    const hlBinding = channel.getBinding(headlessClaim.ref.attemptId)!;
+
+    // 有真实可操作协调 tmux 句柄时，focusAttempt 经核验返回 focused + interactiveTerminal: false
+    const hlFocused = await headlessExec.focusAttempt(headlessClaim.ref);
+    expect(hlFocused).toMatchObject({
+      status: 'focused',
+      mode: 'coordinator-session',
+      verifiedActive: true,
+      interactiveTerminal: false,
+      coordinatorSessionId: 'coord-tmux-1',
+    });
+
+    // 3. 注入暂时查询失败（unverifiable）：
+    //    - 通道当场拒收但不吊销绑定、不推进序号；
+    //    - observe 与 cancel 均保守返回 unknown/unverified，绝不误发信号、绝不解锁；
+    //    - 冷恢复聚焦返回 unlocated/unverifiable，不谎报定位成功。
+    forceUnverifiable = true;
+    const blockedWhileUnknown = await sendAttemptStatus({
+      socketPath: channel.socketPath,
+      keyFilePath: hlBinding.keyFilePath,
+      bindingId: hlBinding.bindingId,
+      attemptId: headlessClaim.ref.attemptId,
+      sessionId: hlBinding.sessionId,
+      processEpoch: hlBinding.processEpoch,
+      report: { seq: 1, state: 'running', observedAt: 1000 },
+    });
+    expect(blockedWhileUnknown).toEqual({ ok: false, error: 'rejected' });
+    expect(hlBinding.revoked).toBe(false);
+    expect(hlBinding.lastSeq()).toBe(0);
+
+    const hlObsUnknown = await headlessExec.observe(headlessClaim.ref);
+    expect(hlObsUnknown.state).toBe('unknown');
+    expect(hlObsUnknown.evidence).toBe('unverified');
+    expect(hlObsUnknown.reasonCode).toBe('source-unavailable');
+
+    const hlCancelUnknown = await headlessExec.cancel(headlessClaim.ref);
+    expect(hlCancelUnknown.state).toBe('unknown');
+    expect(hlCancelUnknown.evidence).toBe('unverified');
+    expect(hlCancelUnknown.reasonCode).toBe('source-unavailable');
+    expect(hlBinding.revoked).toBe(false);
+
+    const coldCoordWhileUnknown = new LocalExecutor({
+      home: sandbox.home,
+      adapters: new Map(),
+      workspaceRoots: new Map([['root-main', sandbox.work]]),
+      statusChannel: channel,
+      tmux: sandbox.tmuxConfig,
+      probeProcess: controlledProbe,
+    });
+    const focusWhileUnknown = await coldCoordWhileUnknown.focusAttempt(coordClaim.ref);
+    expect(focusWhileUnknown.status).toBe('unlocated');
+    expect(focusWhileUnknown.reasonCode).toBe('unverifiable');
+
+    // 4. 恢复正常探针后：原无头进程仍存活，合法迟到回报 seq=1 succeeded 被正常接纳，随后显式 cancel 正常证实停止！
+    forceUnverifiable = false;
+    expect(await headlessExec.inspectProcessPresence(headlessClaim.ref)).toBe('present');
+    const lateAccepted = await sendAttemptStatus({
+      socketPath: channel.socketPath,
+      keyFilePath: hlBinding.keyFilePath,
+      bindingId: hlBinding.bindingId,
+      attemptId: headlessClaim.ref.attemptId,
+      sessionId: hlBinding.sessionId,
+      processEpoch: hlBinding.processEpoch,
+      report: { seq: 1, state: 'succeeded', observedAt: 2000 },
+    });
+    expect(lateAccepted).toEqual({ ok: true, status: 'accepted' });
+
+    const hlStopped = await headlessExec.cancel(headlessClaim.ref);
+    expect(hlStopped.state).toBe('cancelled');
+    expect(hlStopped.evidence).toBe('stop-proven');
+
+    // 5. 等待停止阶段（SIGTERM 发出后轮询期间）探针失败：绝不发 SIGKILL，绝不签发 stop-proven，不吊销绑定
+    let waitProbeEnabled = false;
+    let probeCalls = 0;
+    const failDuringWaitProbe: ProcessProbeFn = (pid, expected) => {
+      if (waitProbeEnabled) {
+        probeCalls++;
+        // 前 3 次（inspectTmuxPane server/pane + preKill）放行，进入 waitProcessExit 轮询即失败
+        if (probeCalls >= 4) {
+          return { status: 'unverifiable', reason: 'simulated-wait-probe-error' };
+        }
+      }
+      return probeProcess(pid, expected);
+    };
+    const waitFailHome = join(sandbox.root, 'wf');
+    mkdirSync(waitFailHome, { mode: 0o700 });
+    const waitFailExec = new LocalExecutor({
+      home: waitFailHome,
+      adapters: new Map([['codex', makeAdapter(sandbox, { id: 'codex', mode: 'ignore-term', interactive: true })]]),
+      workspaceRoots: new Map([['root-main', sandbox.work]]),
+      statusChannel: channel,
+      tmux: sandbox.tmuxConfig,
+      probeProcess: failDuringWaitProbe,
+    });
+    const waitFailClaim = makeClaim(sandbox, {
+      cli: 'codex',
+      ref: { projectId: 'proj-1', runId: 'run-1', taskId: 'task-wait-fail', attemptId: 'att-wait-fail' },
+    });
+    expect((await waitFailExec.start(waitFailClaim)).state).toBe('delivered');
+    const waitFailBinding = channel.getBinding(waitFailClaim.ref.attemptId)!;
+    const waitFailTmux = waitFailExec.getTmuxBinding(waitFailClaim.ref)!;
+    // 等待子进程完成启动并安装好 SIGTERM 处理器（收到 seq=1）
+    await vi.waitFor(() => expect(waitFailBinding.latestEvent()?.frame.seq).toBe(1));
+
+    probeCalls = 0;
+    waitProbeEnabled = true;
+    const cancelDuringWaitFail = await waitFailExec.cancel(waitFailClaim.ref);
+    expect(cancelDuringWaitFail.state).toBe('unknown');
+    expect(cancelDuringWaitFail.evidence).toBe('unverified');
+    expect(cancelDuringWaitFail.reasonCode).toBe('source-unavailable');
+    expect(waitFailBinding.revoked).toBe(false);
+    // 忽略 SIGTERM 的原进程未被误发 SIGKILL，仍然精确存活
+    expect(probeProcess(waitFailTmux.panePid, waitFailTmux.paneStartedAt).status).toBe('alive');
   }, 20_000);
 });
