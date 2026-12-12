@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
-import { promises as fs } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { promises as fs, realpathSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { FRAME_REASON_CODES, FRAME_SOURCES, FRAME_STATES } from '../contracts.js';
 import {
@@ -172,6 +172,66 @@ function cloneSnapshot(snapshot: PersistedRunSnapshot): PersistedRunSnapshot {
   return structuredClone(snapshot);
 }
 
+const TERMINAL_ATTEMPT_STATES = new Set<string>(['succeeded', 'failed', 'cancelled']);
+const ACTIVE_ATTEMPT_STATES = new Set<string>([
+  'starting',
+  'delivered',
+  'running',
+  'waiting-user',
+  'waiting-upstream',
+  'unknown',
+]);
+const IDLE_TASK_STATES = new Set<string>(['pending', 'waiting-manual', 'ready']);
+
+// 同一服务进程内，指向同一实际存储目录的所有 RunStore 共享同一条串行锁链。
+const storeLocks = new Map<string, Promise<void>>();
+
+function ownGet<T>(record: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
+}
+
+// 纯只读解析规范存储目录键：向上解析最近已存在祖先的真实路径，绝不创建目录。
+function resolveCanonicalStoreKey(storeDir: string): string {
+  const normalized = resolve(storeDir);
+  const trailing: string[] = [];
+  let current = normalized;
+  while (true) {
+    try {
+      const real = realpathSync(current);
+      return trailing.length === 0 ? real : join(real, ...trailing.reverse());
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        return normalized;
+      }
+      const parent = dirname(current);
+      if (parent === current) {
+        return normalized;
+      }
+      trailing.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+async function runWithStoreLock<T>(storeDir: string, work: () => Promise<T>): Promise<T> {
+  const lockKey = resolveCanonicalStoreKey(storeDir);
+  const previous = storeLocks.get(lockKey) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>(resolveLock => {
+    release = resolveLock;
+  });
+  storeLocks.set(lockKey, next);
+  await previous;
+  try {
+    return await work();
+  } finally {
+    release();
+    if (storeLocks.get(lockKey) === next) {
+      storeLocks.delete(lockKey);
+    }
+  }
+}
+
 function validateSnapshotObject(raw: unknown, expectedRunId?: string): PersistedRunSnapshot {
   const parsed = persistedRunSnapshotSchema.safeParse(raw);
   if (!parsed.success) {
@@ -186,16 +246,11 @@ function validateSnapshotObject(raw: unknown, expectedRunId?: string): Persisted
   }
 
   const unitIds = new Set(snapshot.plan.units.map(unit => unit.unitId));
-  for (const [taskId, taskState] of Object.entries(snapshot.tasks)) {
-    if (!unitIds.has(taskId)) {
-      throw new ScheduleError('invalid-run-snapshot');
-    }
-    if (taskState.currentAttemptId !== undefined && !snapshot.attempts[taskState.currentAttemptId]) {
-      throw new ScheduleError('invalid-run-snapshot');
-    }
-  }
   for (const [attemptId, attempt] of Object.entries(snapshot.attempts)) {
+    const isTerminal = TERMINAL_ATTEMPT_STATES.has(attempt.state);
+    const isActive = ACTIVE_ATTEMPT_STATES.has(attempt.state);
     if (
+      (!isTerminal && !isActive) ||
       attempt.ref.attemptId !== attemptId ||
       attempt.ref.runId !== snapshot.runId ||
       attempt.ref.projectId !== snapshot.plan.project.projectId ||
@@ -204,8 +259,41 @@ function validateSnapshotObject(raw: unknown, expectedRunId?: string): Persisted
       throw new ScheduleError('invalid-run-snapshot');
     }
   }
+
+  for (const [taskId, taskState] of Object.entries(snapshot.tasks)) {
+    if (!unitIds.has(taskId)) {
+      throw new ScheduleError('invalid-run-snapshot');
+    }
+    if (taskState.currentAttemptId !== undefined) {
+      const attempt = ownGet(snapshot.attempts, taskState.currentAttemptId);
+      if (!attempt || attempt.ref.taskId !== taskId) {
+        throw new ScheduleError('invalid-run-snapshot');
+      }
+      if (ACTIVE_ATTEMPT_STATES.has(attempt.state)) {
+        if (taskState.state !== 'running') {
+          throw new ScheduleError('invalid-run-snapshot');
+        }
+      } else if (taskState.state !== attempt.state) {
+        throw new ScheduleError('invalid-run-snapshot');
+      }
+    } else if (!IDLE_TASK_STATES.has(taskState.state)) {
+      throw new ScheduleError('invalid-run-snapshot');
+    }
+  }
+
+  // 禁止存在未被对应任务 currentAttemptId 持有的孤儿活动尝试。
+  for (const [attemptId, attempt] of Object.entries(snapshot.attempts)) {
+    if (!ACTIVE_ATTEMPT_STATES.has(attempt.state)) {
+      continue;
+    }
+    const taskState = ownGet(snapshot.tasks, attempt.ref.taskId);
+    if (!taskState || taskState.state !== 'running' || taskState.currentAttemptId !== attemptId) {
+      throw new ScheduleError('invalid-run-snapshot');
+    }
+  }
+
   for (const [requestId, binding] of Object.entries(snapshot.requests)) {
-    const attempt = snapshot.attempts[binding.attemptId];
+    const attempt = ownGet(snapshot.attempts, binding.attemptId);
     if (
       !unitIds.has(binding.taskId) ||
       !attempt ||
@@ -237,6 +325,7 @@ function mapFsError(error: unknown, writePhase: boolean): ScheduleError {
 
 export interface RunStoreTransactionContext {
   readonly runs: ReadonlyMap<string, PersistedRunSnapshot>;
+  assertFresh(runId: string): void;
   putRun(snapshot: PersistedRunSnapshot): void;
 }
 
@@ -249,8 +338,7 @@ export interface RunStoreTransactionContext {
 export class RunStore {
   readonly storeDir: string;
   readonly #runsDir: string;
-  #queue: Promise<void> = Promise.resolve();
-  #cache: Map<string, PersistedRunSnapshot> | null = null;
+  readonly #observedGenerations = new Map<string, number>();
 
   constructor(storeDir: string) {
     if (!isAbsolute(storeDir) || storeDir.includes('\0')) {
@@ -339,40 +427,39 @@ export class RunStore {
     return loaded;
   }
 
-  async #ensureLoaded(): Promise<Map<string, PersistedRunSnapshot>> {
-    if (this.#cache === null) {
-      this.#cache = await this.#loadAllFromDisk();
-    }
-    return this.#cache;
-  }
-
-  async #runSerialized<T>(work: () => Promise<T>): Promise<T> {
-    const previous = this.#queue;
-    let release!: () => void;
-    this.#queue = new Promise<void>(resolve => {
-      release = resolve;
-    });
-    await previous;
-    try {
-      return await work();
-    } finally {
-      release();
+  #recordObserved(runs: ReadonlyMap<string, PersistedRunSnapshot>): void {
+    this.#observedGenerations.clear();
+    for (const [runId, snapshot] of runs) {
+      this.#observedGenerations.set(runId, snapshot.generation);
     }
   }
 
   async transact<T>(fn: (tx: RunStoreTransactionContext) => T | Promise<T>): Promise<T> {
-    return this.#runSerialized(async () => {
-      const committedCache = await this.#ensureLoaded();
+    return runWithStoreLock(this.storeDir, async () => {
+      // 每次在共享目录锁内直读磁盘最新全量事实，确保多实例与失败回退后均不漏看跨运行占用。
+      const diskRuns = await this.#loadAllFromDisk();
       const workingRuns = new Map<string, PersistedRunSnapshot>();
-      for (const [runId, snapshot] of committedCache) {
+      for (const [runId, snapshot] of diskRuns) {
         workingRuns.set(runId, cloneSnapshot(snapshot));
       }
+
+      const checkFresh = (runId: string): void => {
+        const observed = this.#observedGenerations.get(runId);
+        const currentDiskGen = diskRuns.get(runId)?.generation ?? 0;
+        if (observed !== undefined && observed !== currentDiskGen) {
+          throw new ScheduleError('snapshot-conflict');
+        }
+      };
 
       const dirtyRunIds = new Set<string>();
       const tx: RunStoreTransactionContext = {
         runs: workingRuns,
+        assertFresh(runId: string) {
+          checkFresh(runId);
+        },
         putRun(snapshot: PersistedRunSnapshot) {
-          const expectedPrevGeneration = committedCache.get(snapshot.runId)?.generation ?? 0;
+          checkFresh(snapshot.runId);
+          const expectedPrevGeneration = diskRuns.get(snapshot.runId)?.generation ?? 0;
           const validated = validateSnapshotObject(
             {
               ...cloneSnapshot(snapshot),
@@ -399,54 +486,61 @@ export class RunStore {
         throw mapFsError(error, true);
       }
 
-      const newlyCommitted = new Map<string, PersistedRunSnapshot>();
+      const committedDuringTx = new Map<string, PersistedRunSnapshot>();
+      try {
+        for (const runId of [...dirtyRunIds].sort()) {
+          const draft = workingRuns.get(runId);
+          if (!draft) continue;
+          const filePath = this.#runFilePath(runId);
+          const expectedPrevGeneration = diskRuns.get(runId)?.generation ?? 0;
 
-      for (const runId of [...dirtyRunIds].sort()) {
-        const draft = workingRuns.get(runId);
-        if (!draft) continue;
-        const filePath = this.#runFilePath(runId);
-        const expectedPrev = committedCache.get(runId);
-        const expectedPrevGeneration = expectedPrev?.generation ?? 0;
-
-        // 写前复核磁盘文件，防止覆盖外部损坏文件或更高代次快照。
-        let diskCurrent: PersistedRunSnapshot | undefined;
-        try {
-          diskCurrent = await this.#readRunFile(filePath, runId);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-            throw error;
+          // 写前复核磁盘文件，防止覆盖外部损坏文件或更高代次快照。
+          let diskCurrent: PersistedRunSnapshot | undefined;
+          try {
+            diskCurrent = await this.#readRunFile(filePath, runId);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+              throw error;
+            }
           }
-        }
-        if (diskCurrent) {
-          if (diskCurrent.generation !== expectedPrevGeneration) {
+          if (diskCurrent) {
+            if (diskCurrent.generation !== expectedPrevGeneration) {
+              throw new ScheduleError('snapshot-conflict');
+            }
+          } else if (expectedPrevGeneration > 0) {
             throw new ScheduleError('snapshot-conflict');
           }
-        } else if (expectedPrevGeneration > 0) {
-          throw new ScheduleError('snapshot-conflict');
+
+          const nextSnapshot = validateSnapshotObject(
+            {
+              ...draft,
+              version: RUN_SNAPSHOT_VERSION,
+              generation: expectedPrevGeneration + 1,
+            },
+            runId,
+          );
+          const checksum = computeChecksum(nextSnapshot);
+
+          try {
+            await writePrivateFileAtomic(filePath, JSON.stringify({ ...nextSnapshot, checksum }));
+          } catch (error) {
+            throw mapFsError(error, true);
+          }
+
+          committedDuringTx.set(runId, nextSnapshot);
         }
-
-        const nextSnapshot = validateSnapshotObject(
-          {
-            ...draft,
-            version: RUN_SNAPSHOT_VERSION,
-            generation: expectedPrevGeneration + 1,
-          },
-          runId,
-        );
-        const checksum = computeChecksum(nextSnapshot);
-
-        try {
-          await writePrivateFileAtomic(filePath, JSON.stringify({ ...nextSnapshot, checksum }));
-        } catch (error) {
-          throw mapFsError(error, true);
+      } catch (error) {
+        // 若部分写入已落盘但事务最终失败，同步已落盘代次且不保留虚假无占用观测。
+        for (const [runId, snapshot] of committedDuringTx) {
+          this.#observedGenerations.set(runId, snapshot.generation);
         }
-
-        newlyCommitted.set(runId, nextSnapshot);
+        throw error;
       }
 
-      for (const [runId, snapshot] of newlyCommitted) {
-        committedCache.set(runId, snapshot);
+      for (const [runId, snapshot] of committedDuringTx) {
+        diskRuns.set(runId, snapshot);
       }
+      this.#recordObserved(diskRuns);
 
       return result;
     });
@@ -456,17 +550,19 @@ export class RunStore {
     if (!ID_PATTERN.test(runId)) {
       throw new ScheduleError('invalid-run-snapshot');
     }
-    return this.#runSerialized(async () => {
-      const cache = await this.#ensureLoaded();
-      const found = cache.get(runId);
+    return runWithStoreLock(this.storeDir, async () => {
+      const runs = await this.#loadAllFromDisk();
+      this.#recordObserved(runs);
+      const found = runs.get(runId);
       return found ? cloneSnapshot(found) : undefined;
     });
   }
 
   async listRuns(): Promise<readonly PersistedRunSnapshot[]> {
-    return this.#runSerialized(async () => {
-      const cache = await this.#ensureLoaded();
-      return [...cache.values()].map(cloneSnapshot);
+    return runWithStoreLock(this.storeDir, async () => {
+      const runs = await this.#loadAllFromDisk();
+      this.#recordObserved(runs);
+      return [...runs.values()].map(cloneSnapshot);
     });
   }
 }

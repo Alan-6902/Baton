@@ -39,6 +39,26 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
+function ownGet<T>(record: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
+}
+
+function hasActiveAttempt(run: PersistedRunSnapshot, taskId: string): boolean {
+  const taskRecord = ownGet(run.tasks, taskId);
+  if (taskRecord?.currentAttemptId !== undefined) {
+    const current = ownGet(run.attempts, taskRecord.currentAttemptId);
+    if (current && current.ref.taskId === taskId && ACTIVE_OCCUPYING_FRAME_STATES.has(current.state)) {
+      return true;
+    }
+  }
+  for (const attempt of Object.values(run.attempts)) {
+    if (attempt.ref.taskId === taskId && ACTIVE_OCCUPYING_FRAME_STATES.has(attempt.state)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function collectActiveWriteWorkspaces(
   runs: ReadonlyMap<string, PersistedRunSnapshot>,
   exclude?: { runId: string; taskId?: string },
@@ -52,7 +72,10 @@ function collectActiveWriteWorkspaces(
       if (exclude && run.runId === exclude.runId && unit.unitId === exclude.taskId) {
         continue;
       }
-      if (unit.writeScopes.length > 0 && run.tasks[unit.unitId]?.state === 'running') {
+      if (
+        unit.writeScopes.length > 0 &&
+        (ownGet(run.tasks, unit.unitId)?.state === 'running' || hasActiveAttempt(run, unit.unitId))
+      ) {
         occupied.add(unit.workspaceKey);
       }
     }
@@ -61,9 +84,11 @@ function collectActiveWriteWorkspaces(
 }
 
 function extractUnitStates(run: PersistedRunSnapshot): Record<string, UnitScheduleState> {
-  const states: Record<string, UnitScheduleState> = {};
+  const states: Record<string, UnitScheduleState> = Object.create(null);
   for (const unit of run.plan.units) {
-    states[unit.unitId] = run.tasks[unit.unitId]?.state ?? 'pending';
+    states[unit.unitId] = hasActiveAttempt(run, unit.unitId)
+      ? 'running'
+      : (ownGet(run.tasks, unit.unitId)?.state ?? 'pending');
   }
   return states;
 }
@@ -111,10 +136,10 @@ function buildRunView(
   const ownActiveWrites = new Set<string>();
 
   for (const unit of run.plan.units) {
-    const effectiveState = promoted.states[unit.unitId] ?? 'pending';
-    const persistedTask = run.tasks[unit.unitId];
+    const effectiveState = ownGet(promoted.states, unit.unitId) ?? 'pending';
+    const persistedTask = ownGet(run.tasks, unit.unitId);
     const currentAttemptId = persistedTask?.currentAttemptId;
-    const attempt = currentAttemptId ? run.attempts[currentAttemptId] : undefined;
+    const attempt = currentAttemptId !== undefined ? ownGet(run.attempts, currentAttemptId) : undefined;
 
     if (unit.writeScopes.length > 0 && effectiveState === 'running') {
       ownActiveWrites.add(unit.workspaceKey);
@@ -172,7 +197,7 @@ function computeNextJoinTriggers(
     if (unit.dependsOn.length < 2 || seen.has(unit.unitId)) {
       continue;
     }
-    const allDepsSucceeded = unit.dependsOn.every(depId => states[depId] === 'succeeded');
+    const allDepsSucceeded = unit.dependsOn.every(depId => ownGet(states, depId) === 'succeeded');
     if (allDepsSucceeded) {
       seen.add(unit.unitId);
       triggers.push(unit.unitId);
@@ -241,6 +266,7 @@ export class Scheduler {
     }
 
     return this.#store.transact(tx => {
+      tx.assertFresh(runId);
       const run = tx.runs.get(runId);
       if (!run) throw new ScheduleError('run-not-found');
       const unit = run.plan.units.find(item => item.unitId === taskId);
@@ -260,9 +286,9 @@ export class Scheduler {
 
       const nextTasks: Record<string, PersistedTaskState> = {};
       for (const item of run.plan.units) {
-        const prev = run.tasks[item.unitId];
+        const prev = ownGet(run.tasks, item.unitId);
         nextTasks[item.unitId] = {
-          state: promoted.states[item.unitId] ?? 'pending',
+          state: ownGet(promoted.states, item.unitId) ?? 'pending',
           ...(prev?.currentAttemptId !== undefined
             ? { currentAttemptId: prev.currentAttemptId }
             : {}),
@@ -299,19 +325,22 @@ export class Scheduler {
     }
 
     return this.#store.transact(tx => {
-      // 1. 跨所有运行检查请求去重表：同请求同目标幂等复用且不交出第二次派发权，跨目标拒绝。
+      // 1. 跨所有运行检查自有请求去重表：同请求同目标幂等复用且不交出第二次派发权，跨目标拒绝。
       for (const existingRun of tx.runs.values()) {
-        const binding = existingRun.requests[requestId];
+        const binding = ownGet(existingRun.requests, requestId);
         if (!binding) continue;
         if (existingRun.runId !== runId || binding.taskId !== taskId) {
           throw new ScheduleError('request-conflict');
         }
-        const existingAttempt = existingRun.attempts[binding.attemptId];
+        const existingAttempt = ownGet(existingRun.attempts, binding.attemptId);
         if (!existingAttempt) {
           throw new ScheduleError('invalid-run-snapshot');
         }
         return buildClaimFromAttempt(existingRun, existingAttempt, false);
       }
+
+      // 保护过期实例不基于陈旧观测写同一运行。
+      tx.assertFresh(runId);
 
       const run = tx.runs.get(runId);
       if (!run) throw new ScheduleError('run-not-found');
@@ -319,8 +348,8 @@ export class Scheduler {
       const unit = run.plan.units.find(item => item.unitId === taskId);
       if (!unit) throw new ScheduleError('task-not-found');
 
-      const currentTaskState = run.tasks[taskId]?.state ?? 'pending';
-      if (currentTaskState === 'running') {
+      const currentTaskState = ownGet(run.tasks, taskId)?.state ?? 'pending';
+      if (currentTaskState === 'running' || hasActiveAttempt(run, taskId)) {
         throw new ScheduleError('task-already-claimed');
       }
       if (
@@ -336,13 +365,13 @@ export class Scheduler {
       const manualApprovals = new Set<string>(run.manualApprovals);
 
       const withoutExternalWrites = promoteReadyTasks(run.plan, unitStates, { manualApprovals });
-      const localState = withoutExternalWrites.states[taskId];
+      const localState = ownGet(withoutExternalWrites.states, taskId);
       if (localState === 'waiting-manual') {
         throw new ScheduleError('manual-gate-blocked');
       }
       if (localState !== 'ready') {
         if (unit.writeScopes.length > 0) {
-          const allDepsDone = unit.dependsOn.every(depId => unitStates[depId] === 'succeeded');
+          const allDepsDone = unit.dependsOn.every(depId => ownGet(unitStates, depId) === 'succeeded');
           if (allDepsDone) {
             throw new ScheduleError('workspace-write-conflict');
           }
@@ -355,7 +384,7 @@ export class Scheduler {
         manualApprovals,
         activeWriteWorkspaces: externalActiveWrites,
       });
-      if (withAllWriteLeases.states[taskId] !== 'ready') {
+      if (ownGet(withAllWriteLeases.states, taskId) !== 'ready') {
         throw new ScheduleError('workspace-write-conflict');
       }
 
@@ -394,10 +423,11 @@ export class Scheduler {
         lastSeq: 0,
       };
 
-      const updatedStates: Record<string, UnitScheduleState> = {
-        ...unitStates,
-        [taskId]: 'running',
-      };
+      const updatedStates: Record<string, UnitScheduleState> = Object.assign(
+        Object.create(null),
+        unitStates,
+        { [taskId]: 'running' },
+      );
       const promotedAfterClaim = promoteReadyTasks(run.plan, updatedStates, {
         manualApprovals,
         activeWriteWorkspaces: externalActiveWrites,
@@ -408,9 +438,9 @@ export class Scheduler {
         if (item.unitId === taskId) {
           nextTasks[item.unitId] = { state: 'running', currentAttemptId: attemptId };
         } else {
-          const prev = run.tasks[item.unitId];
+          const prev = ownGet(run.tasks, item.unitId);
           nextTasks[item.unitId] = {
-            state: promotedAfterClaim.states[item.unitId] ?? 'pending',
+            state: ownGet(promotedAfterClaim.states, item.unitId) ?? 'pending',
             ...(prev?.currentAttemptId !== undefined
               ? { currentAttemptId: prev.currentAttemptId }
               : {}),
@@ -443,6 +473,7 @@ export class Scheduler {
     const { projectId, runId, taskId, attemptId } = frame.ref;
 
     return this.#store.transact(tx => {
+      tx.assertFresh(runId);
       const run = tx.runs.get(runId);
       if (!run) throw new ScheduleError('run-not-found');
 
@@ -458,12 +489,12 @@ export class Scheduler {
         throw new ScheduleError('identity-mismatch');
       }
 
-      const attempt = run.attempts[attemptId];
+      const attempt = ownGet(run.attempts, attemptId);
       if (!attempt || attempt.ref.taskId !== taskId) {
         throw new ScheduleError('attempt-mismatch');
       }
 
-      const taskRecord = run.tasks[taskId];
+      const taskRecord = ownGet(run.tasks, taskId);
       if (!taskRecord || taskRecord.currentAttemptId !== attemptId) {
         throw new ScheduleError('stale-attempt');
       }
@@ -535,10 +566,11 @@ export class Scheduler {
         ? (frame.state as 'succeeded' | 'failed' | 'cancelled')
         : 'running';
 
-      const baseStates: Record<string, UnitScheduleState> = {
-        ...extractUnitStates(run),
-        [taskId]: nextUnitScheduleState,
-      };
+      const baseStates: Record<string, UnitScheduleState> = Object.assign(
+        Object.create(null),
+        extractUnitStates(run),
+        { [taskId]: nextUnitScheduleState },
+      );
       const manualApprovals = new Set<string>(run.manualApprovals);
       const externalActiveWrites = collectActiveWriteWorkspaces(tx.runs, { runId });
       const promoted = promoteReadyTasks(run.plan, baseStates, {
@@ -548,9 +580,9 @@ export class Scheduler {
 
       const nextTasks: Record<string, PersistedTaskState> = {};
       for (const item of run.plan.units) {
-        const prev = run.tasks[item.unitId];
+        const prev = ownGet(run.tasks, item.unitId);
         nextTasks[item.unitId] = {
-          state: promoted.states[item.unitId] ?? 'pending',
+          state: ownGet(promoted.states, item.unitId) ?? 'pending',
           ...(prev?.currentAttemptId !== undefined
             ? { currentAttemptId: prev.currentAttemptId }
             : {}),
