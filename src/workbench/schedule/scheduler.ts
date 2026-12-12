@@ -207,6 +207,7 @@ function buildClaimFromAttempt(
     claimedAt: attempt.claimedAt,
     fresh,
     attemptState: attempt.state,
+    ...(attempt.cancelPending ? { cancelPending: true as const } : {}),
     lastSeq: attempt.lastSeq,
     ...(attempt.executionInstanceId !== undefined
       ? { executionInstanceId: attempt.executionInstanceId }
@@ -357,6 +358,25 @@ function commitAttemptUpdate(
     joinTriggers: nextJoinTriggers,
   });
   return buildRunView(tx.runs.get(run.runId)!, tx.runs);
+}
+
+// 待核实消息不是执行证据，不能覆盖上次可信回报的序号、时间、实例或定位/模型引用。
+function markUnverified(
+  tx: RunStoreTransactionContext,
+  run: PersistedRunSnapshot,
+  attempt: PersistedAttempt,
+  reasonCode: StatusFrame['reasonCode'],
+  cancelPending: true | undefined = attempt.cancelPending,
+): RunView {
+  if (
+    attempt.state === 'unknown' &&
+    attempt.reasonCode === reasonCode &&
+    attempt.cancelPending === cancelPending
+  ) {
+    return buildRunView(run, tx.runs);
+  }
+  const next: PersistedAttempt = { ...attempt, state: 'unknown', reasonCode, cancelPending };
+  return commitAttemptUpdate(tx, run, attempt.ref.taskId, next, false);
 }
 
 export class Scheduler {
@@ -662,6 +682,10 @@ export class Scheduler {
         return buildRunView(run, tx.runs);
       }
 
+      if (decision.kind === 'verify') {
+        return markUnverified(tx, run, attempt, frame.reasonCode);
+      }
+
       const nextState = decision.nextState ?? attempt.state;
       const nextSeq = decision.advanceSeq ? frame.seq : attempt.lastSeq;
       const configuredModelRef = frame.configuredModelRef ?? attempt.configuredModelRef;
@@ -688,6 +712,7 @@ export class Scheduler {
         requestId: attempt.requestId,
         claimedAt: attempt.claimedAt,
         state: nextState,
+        cancelPending: decision.releaseLease ? undefined : attempt.cancelPending,
         lastSeq: nextSeq,
         lastSource: frame.source,
         lastObservedAt: frame.observedAt,
@@ -756,6 +781,11 @@ export class Scheduler {
         return deepFreeze({ decision, view: buildRunView(run, tx.runs) });
       }
 
+      if (decision.kind === 'verify') {
+        const view = markUnverified(tx, run, currentAttempt, observation.reasonCode);
+        return deepFreeze({ decision, view });
+      }
+
       const nextState = decision.nextState ?? currentAttempt.state;
       const nextSeq = decision.advanceSeq ? observation.seq : currentAttempt.lastSeq;
       const executionInstanceId =
@@ -786,6 +816,7 @@ export class Scheduler {
         requestId: currentAttempt.requestId,
         claimedAt: currentAttempt.claimedAt,
         state: nextState,
+        cancelPending: decision.releaseLease ? undefined : currentAttempt.cancelPending,
         lastSeq: nextSeq,
         lastSource: observation.source,
         lastObservedAt: observation.observedAt,
@@ -904,32 +935,16 @@ export class Scheduler {
         });
       }
 
-      // 缺少停止观测：转为 unknown 且保留写占用、绝不推进 lastSeq。
-      if (observation === undefined) {
-        const decision: Decision = {
-          kind: 'verify',
-          reasonCode: 'stop-unproven',
-          nextState: 'unknown',
-          releaseLease: false,
-          advanceSeq: false,
-        };
-        const updatedAttempt: PersistedAttempt = {
-          ...currentAttempt,
-          state: 'unknown',
-        };
-        const view = commitAttemptUpdate(tx, run, taskId, updatedAttempt, false);
-        return deepFreeze({ decision, view });
-      }
-
-      const currentClaim = buildClaimFromAttempt(run, currentAttempt, false);
-      const rawDecision = decideReconcile(currentClaim, observation);
-
-      if (rawDecision.kind === 'reject') {
+      const rawDecision = observation
+        ? decideReconcile(buildClaimFromAttempt(run, currentAttempt, false), observation)
+        : undefined;
+      if (rawDecision?.kind === 'reject' || rawDecision?.kind === 'ignore') {
         return deepFreeze({ decision: rawDecision, view: buildRunView(run, tx.runs) });
       }
 
       if (
-        rawDecision.kind === 'accept' &&
+        observation &&
+        rawDecision?.kind === 'accept' &&
         rawDecision.reasonCode === 'cancelled-confirmed' &&
         rawDecision.nextState === 'cancelled' &&
         rawDecision.releaseLease
@@ -987,47 +1002,7 @@ export class Scheduler {
         releaseLease: false,
         advanceSeq: false,
       };
-      const updatedAttempt: PersistedAttempt = {
-        ref: currentAttempt.ref,
-        backend: currentAttempt.backend,
-        roleId: currentAttempt.roleId,
-        roleInstanceId: currentAttempt.roleInstanceId,
-        contextId: currentAttempt.contextId,
-        phase: currentAttempt.phase,
-        cli: currentAttempt.cli,
-        modelGroup: currentAttempt.modelGroup,
-        permissions: currentAttempt.permissions,
-        rootSafe: currentAttempt.rootSafe,
-        workspaceBindingId: currentAttempt.workspaceBindingId,
-        workspaceKey: currentAttempt.workspaceKey,
-        readScopes: currentAttempt.readScopes,
-        writeScopes: currentAttempt.writeScopes,
-        ownerEpoch: currentAttempt.ownerEpoch,
-        requestId: currentAttempt.requestId,
-        claimedAt: currentAttempt.claimedAt,
-        state: 'unknown',
-        lastSeq: currentAttempt.lastSeq,
-        lastSource: observation.source,
-        lastObservedAt: observation.observedAt,
-        ...(observation.reasonCode !== undefined ? { reasonCode: observation.reasonCode } : {}),
-        ...(currentAttempt.configuredModelRef !== undefined
-          ? { configuredModelRef: currentAttempt.configuredModelRef }
-          : {}),
-        ...(currentAttempt.actualModelRef !== undefined
-          ? { actualModelRef: currentAttempt.actualModelRef }
-          : {}),
-        ...(currentAttempt.jumpRef !== undefined ? { jumpRef: currentAttempt.jumpRef } : {}),
-        ...(currentAttempt.executionInstanceId !== undefined
-          ? { executionInstanceId: currentAttempt.executionInstanceId }
-          : {}),
-        ...(currentAttempt.processEpoch !== undefined
-          ? { processEpoch: currentAttempt.processEpoch }
-          : {}),
-        ...(currentAttempt.retriedFromAttemptId !== undefined
-          ? { retriedFromAttemptId: currentAttempt.retriedFromAttemptId }
-          : {}),
-      };
-      const view = commitAttemptUpdate(tx, run, taskId, updatedAttempt, false);
+      const view = markUnverified(tx, run, currentAttempt, observation?.reasonCode, true);
       return deepFreeze({ decision: unprovenDecision, view });
     });
   }

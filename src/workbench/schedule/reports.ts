@@ -59,6 +59,7 @@ export function isValidClaimShape(claim: unknown): claim is Claim {
     return false;
   }
   if (typeof c.backend !== 'string' || !VALID_BACKENDS.has(c.backend)) return false;
+  if (c.cancelPending !== undefined && c.cancelPending !== true) return false;
   if (typeof c.roleId !== 'string' || !ID_PATTERN.test(c.roleId)) return false;
   if (typeof c.phase !== 'string' || !ID_PATTERN.test(c.phase)) return false;
   if (typeof c.ownerEpoch !== 'number' || !Number.isSafeInteger(c.ownerEpoch) || c.ownerEpoch <= 0) {
@@ -147,10 +148,12 @@ export function acceptResult(claim: Claim, frame: StatusFrame): Decision {
     return rejectDecision('conflicting-sequence');
   }
 
-  if (parsed.state === 'unknown') {
+  // 受信状态帧可以报告自然终结，但显式取消必须另有匹配实例的停止证明。
+  const unprovenStop = parsed.state === 'cancelled' && claim.cancelPending;
+  if (parsed.state === 'unknown' || unprovenStop) {
     return makeDecision({
       kind: 'verify',
-      reasonCode: 'evidence-missing',
+      reasonCode: unprovenStop ? 'stop-unproven' : 'evidence-missing',
       nextState: 'unknown',
       releaseLease: false,
       advanceSeq: false,

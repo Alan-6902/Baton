@@ -273,6 +273,138 @@ function readAllPersistedSnapshotText(storeDir: string): string {
   return files.map(name => readFileSync(join(runsDir, name), 'utf8')).join('\n');
 }
 
+async function startRecoveryCase() {
+  const repoPath = makeProjectRepo('bt-verify-repo-');
+  const storeDir = makeStoreDir('bt-verify-store-');
+  const scheduler = new Scheduler(new RunStore(storeDir));
+  const runId = 'run-verify';
+  await scheduler.registerRun(compileSyntheticRun({ runId, repoPath }));
+  const claim = await scheduler.claim(runId, 'dev', 'req-verify');
+  const instance = { instanceId: 'inst-live', processEpoch: 2 };
+  const cancel: CancelRequest = {
+    ref: claim.ref,
+    backend: claim.backend,
+    roleId: claim.roleId,
+    phase: claim.phase,
+    ownerEpoch: claim.ownerEpoch,
+    actorPermissions: ['coordinate'],
+  };
+  const trusted = { jumpRef: 'jump-live', actualModelRef: 'model-live', configuredModelRef: 'group-live' };
+  const running = observationForClaim(claim, {
+    state: 'running', seq: 3, evidence: 'verified', instance, ...trusted,
+  });
+  return { scheduler, runId, storeDir, repoPath, claim, instance, cancel, trusted, running };
+}
+
+describe('lostReceipt：待核实与取消边界', () => {
+  it.each(['settle', 'reconcile'] as const)('%s 待核实时不引入或覆盖定位和模型，冷启动后仍接受迟到结果', async entry => {
+    const { scheduler, runId, storeDir, claim, trusted, running } = await startRecoveryCase();
+    const unknown = frameForClaim(claim, {
+      state: 'unknown', seq: 90, reasonCode: 'timeout',
+      jumpRef: 'untrusted-jump', actualModelRef: 'untrusted-model', configuredModelRef: 'untrusted-group',
+    });
+    const verify = async () => entry === 'settle'
+      ? scheduler.settle(unknown)
+      : (await scheduler.reconcile({ ...unknown, state: 'succeeded', evidence: 'unverified' })).view;
+
+    const empty = await verify();
+    expect(empty.tasks.dev!.jumpRef).toBeUndefined();
+    expect(empty.tasks.dev!.actualModelRef).toBeUndefined();
+    expect(empty.tasks.dev!.configuredModelRef).toBeUndefined();
+    await scheduler.reconcile(running);
+    const pending = await verify();
+    expect(pending.tasks.dev).toMatchObject({
+      ...trusted, lastSeq: 3, lastObservedAt: running.observedAt, currentAttemptState: 'unknown', reasonCode: 'timeout',
+    });
+    expect(pending.activeWriteWorkspaces).toHaveLength(1);
+    expect(readAllPersistedSnapshotText(storeDir)).not.toContain('untrusted-');
+    const cold = new Scheduler(new RunStore(storeDir));
+    expect((await cold.getRunView(runId)).tasks.dev).toMatchObject(trusted);
+    const late = await cold.settle(frameForClaim(claim, { state: 'succeeded', seq: 4 }));
+    expect(late.tasks.dev!.state).toBe('succeeded');
+  });
+
+  it.each(['settle', 'reconcile', 'cancel'] as const)('%s 重复的无证据消息不反复提交相同快照', async entry => {
+    const { scheduler, storeDir, claim, cancel, running } = await startRecoveryCase();
+    await scheduler.reconcile(running);
+    const unknown = frameForClaim(claim, { state: 'unknown', seq: 80 });
+    const verify = async () => {
+      if (entry === 'settle') return scheduler.settle(unknown);
+      if (entry === 'cancel') return (await scheduler.cancel(cancel)).view;
+      return (await scheduler.reconcile({ ...unknown, evidence: 'unverified' })).view;
+    };
+    const first = await verify();
+    expect(first.tasks.dev!.currentAttemptState).toBe('unknown');
+    const bytes = readAllPersistedSnapshotText(storeDir);
+    expect((await verify()).generation).toBe(first.generation);
+    expect(readAllPersistedSnapshotText(storeDir)).toBe(bytes);
+  });
+
+  it.each(['stale-sequence', 'duplicate-sequence'] as const)('取消入口保持 %s 的忽略决定，不倒写运行状态', async reasonCode => {
+    const { scheduler, storeDir, claim, instance, cancel, running } = await startRecoveryCase();
+    const before = await scheduler.reconcile(running);
+    const bytes = readAllPersistedSnapshotText(storeDir);
+    const observation = reasonCode === 'stale-sequence'
+      ? observationForClaim(claim, { state: 'cancelled', seq: 2, evidence: 'stop-proven', instance })
+      : running;
+    const result = await scheduler.cancel({ ...cancel, observation });
+    expect(result.decision).toMatchObject({ kind: 'ignore', reasonCode, releaseLease: false, advanceSeq: false });
+    expect(result.view).toStrictEqual(before.view);
+    expect(readAllPersistedSnapshotText(storeDir)).toBe(bytes);
+  });
+
+  it('显式取消待核实经冷启动后，普通取消帧不能解锁或触发重试，停止证明只结算原尝试', async () => {
+    const { scheduler, runId, storeDir, repoPath, claim, instance, cancel, running } = await startRecoveryCase();
+    await scheduler.registerRun(compileSyntheticRun({ runId: 'run-peer', repoPath }));
+    await scheduler.reconcile(running);
+    await scheduler.cancel(cancel);
+    const cold = new Scheduler(new RunStore(storeDir));
+    const frame = frameForClaim(claim, { state: 'cancelled', seq: 70 });
+    const current = await cold.getCurrentClaim(runId, 'dev');
+    expect(acceptResult(current!, frame)).toMatchObject({
+      kind: 'verify', reasonCode: 'stop-unproven', releaseLease: false, advanceSeq: false,
+    });
+    const held = await cold.settle(frame);
+    expect(held.tasks.dev).toMatchObject({ state: 'running', currentAttemptState: 'unknown', lastSeq: 3 });
+    await expectScheduleError(() => cold.claim('run-peer', 'dev', 'req-peer'), 'workspace-write-conflict');
+    const retry = {
+      projectId: claim.ref.projectId, runId, taskId: 'dev', previousAttemptId: claim.ref.attemptId,
+      requestId: 'req-retry', backend: claim.backend, roleId: claim.roleId, phase: claim.phase,
+      actorPermissions: cancel.actorPermissions,
+    };
+    await expectScheduleError(() => cold.retry(retry), 'retry-not-allowed');
+    const stopped = observationForClaim(claim, { state: 'cancelled', seq: 4, evidence: 'stop-proven', instance });
+    const confirmed = await cold.reconcile(stopped);
+    expect(confirmed.view.tasks.dev!.state).toBe('cancelled');
+    expect(confirmed.view.activeWriteWorkspaces).toHaveLength(0);
+    expect((await cold.reconcile(stopped)).view.generation).toBe(confirmed.view.generation);
+    const fresh = await cold.retry(retry);
+    expect(fresh.ref.attemptId).not.toBe(claim.ref.attemptId);
+    const done = await cold.settle(frameForClaim(fresh, { state: 'cancelled', seq: 1 }));
+    expect(done.tasks.dev!.state).toBe('cancelled');
+  });
+
+  it.each(['succeeded', 'failed'] as const)('无停止证明的取消不能被中途进度清除，且仍接收迟到的 %s', async state => {
+    const { scheduler, runId, storeDir, claim, instance, cancel, running } = await startRecoveryCase();
+    await scheduler.reconcile(running);
+    const pending = await scheduler.cancel({
+      ...cancel,
+      observation: observationForClaim(claim, { state: 'cancelled', seq: 50, evidence: 'verified', instance }),
+    });
+    expect(pending.decision.kind).toBe('verify');
+    await scheduler.settle(frameForClaim(claim, { state: 'running', seq: 4 }));
+    await scheduler.reconcile({ ...running, seq: 5 });
+    const cold = new Scheduler(new RunStore(storeDir));
+    const held = await cold.settle(frameForClaim(claim, { state: 'cancelled', seq: 60 }));
+    expect(held.activeWriteWorkspaces).toHaveLength(1);
+    expect(held.tasks.dev!.lastSeq).toBe(5);
+    const late = await cold.settle(frameForClaim(claim, { state, seq: 6 }));
+    expect(late.tasks.dev!.state).toBe(state);
+    expect(late.tasks['spec-review']!.ready).toBe(state === 'succeeded');
+    expect((await cold.getRunView(runId)).activeWriteWorkspaces).toHaveLength(0);
+  });
+});
+
 describe('lostReceipt', () => {
   it('RF1 四个崩溃窗口（认领前、认领后、启动后丢回执、结算后）重启恢复后同一尝试总启动 <= 1，合法迟到结果恰好接纳一次', async () => {
     // 窗口 1：认领前崩溃 — 持久化无认领记录，冷重启后才首次认领并启动恰好 1 次

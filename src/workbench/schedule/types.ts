@@ -286,6 +286,8 @@ export interface Claim {
   readonly claimedAt: number;
   readonly fresh: boolean;
   readonly attemptState?: FrameState;
+  // 仅显式取消仍待停止证明时存在，不能把普通状态帧当作停止证明。
+  readonly cancelPending?: true;
   readonly lastSeq?: number;
   readonly executionInstanceId?: string;
   readonly processEpoch?: number;
@@ -312,6 +314,7 @@ export interface PersistedAttempt {
   readonly requestId: string;
   readonly claimedAt: number;
   readonly state: FrameState;
+  readonly cancelPending?: true;
   readonly lastSeq: number;
   readonly lastSource?: FrameSource;
   readonly lastObservedAt?: number;

@@ -138,6 +138,7 @@ const persistedAttemptSchema = z.strictObject({
   executionInstanceId: idSchema.optional(),
   processEpoch: positiveCounter.optional(),
   retriedFromAttemptId: idSchema.optional(),
+  cancelPending: z.literal(true).optional(),
 });
 
 const persistedTaskStateSchema = z.strictObject({
@@ -256,6 +257,7 @@ function validateSnapshotObject(raw: unknown, expectedRunId?: string): Persisted
     const hasProcessEpoch = attempt.processEpoch !== undefined;
     if (
       (!isTerminal && !isActive) ||
+      (isTerminal && attempt.cancelPending) ||
       hasInstanceId !== hasProcessEpoch ||
       attempt.ref.attemptId !== attemptId ||
       attempt.ref.runId !== snapshot.runId ||
