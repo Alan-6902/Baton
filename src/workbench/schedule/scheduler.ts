@@ -1,33 +1,120 @@
 import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
 import { parseFrame, type StatusFrame } from '../contracts.js';
 import { promoteReadyTasks } from './graph.js';
-import { persistedRunPlanSchema, type RunStore } from './run-store.js';
+import { parseObservation, reconcile as decideReconcile } from './recovery.js';
 import {
+  acceptResult,
+  ACTIVE_OCCUPYING_FRAME_STATES,
+  TERMINAL_FRAME_STATES,
+} from './reports.js';
+import {
+  persistedRunPlanSchema,
+  type RunStore,
+  type RunStoreTransactionContext,
+} from './run-store.js';
+import {
+  BACKENDS,
+  PERMISSIONS,
   RUN_SNAPSHOT_VERSION,
   ScheduleError,
+  type CancelRequest,
   type Claim,
-  type FrameState,
+  type Decision,
+  type DecisionReasonCode,
+  type ExecutionInstance,
+  type Observation,
   type PersistedAttempt,
   type PersistedRunSnapshot,
   type PersistedTaskState,
+  type ReconcileResult,
+  type RetryRequest,
   type RunPlan,
   type RunTaskView,
   type RunView,
+  type ScheduleErrorCode,
   type SchedulerOptions,
   type UnitScheduleState,
 } from './types.js';
 
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
+const idSchema = z.string().regex(ID_PATTERN);
+const positiveCounter = z.number().int().safe().positive();
 
-const TERMINAL_FRAME_STATES = new Set<FrameState>(['succeeded', 'failed', 'cancelled']);
-const ACTIVE_OCCUPYING_FRAME_STATES = new Set<FrameState>([
-  'starting',
-  'delivered',
-  'running',
-  'waiting-user',
-  'waiting-upstream',
-  'unknown',
-]);
+const cancelRequestSchema = z.strictObject({
+  ref: z.strictObject({
+    projectId: idSchema,
+    runId: idSchema,
+    taskId: idSchema,
+    attemptId: idSchema,
+  }),
+  backend: z.enum(BACKENDS),
+  roleId: idSchema,
+  phase: idSchema,
+  ownerEpoch: positiveCounter,
+  actorPermissions: z.array(z.enum(PERMISSIONS)),
+  observation: z.unknown().optional(),
+});
+
+const retryRequestSchema = z.strictObject({
+  projectId: idSchema,
+  runId: idSchema,
+  taskId: idSchema,
+  previousAttemptId: idSchema,
+  requestId: idSchema,
+  backend: z.enum(BACKENDS),
+  roleId: idSchema,
+  phase: idSchema,
+  actorPermissions: z.array(z.enum(PERMISSIONS)),
+});
+
+function mapRejectReasonToErrorCode(reasonCode: DecisionReasonCode): ScheduleErrorCode {
+  switch (reasonCode) {
+    case 'identity-mismatch':
+      return 'identity-mismatch';
+    case 'permission-denied':
+      return 'permission-denied';
+    case 'attempt-mismatch':
+      return 'attempt-mismatch';
+    case 'epoch-mismatch':
+      return 'epoch-mismatch';
+    case 'instance-mismatch':
+      return 'instance-mismatch';
+    case 'process-epoch-mismatch':
+      return 'process-epoch-mismatch';
+    case 'invalid-frame-state':
+      return 'invalid-frame-state';
+    case 'attempt-already-settled':
+      return 'attempt-already-settled';
+    case 'conflicting-sequence':
+      return 'conflicting-sequence';
+    default:
+      return 'invalid-claim-request';
+  }
+}
+
+function collectRetiredInstances(
+  run: PersistedRunSnapshot,
+  taskId: string,
+  excludeAttemptId: string,
+): ExecutionInstance[] {
+  const retired: ExecutionInstance[] = [];
+  for (const [attemptId, attempt] of Object.entries(run.attempts)) {
+    if (
+      attemptId !== excludeAttemptId &&
+      attempt.ref.taskId === taskId &&
+      TERMINAL_FRAME_STATES.has(attempt.state) &&
+      attempt.executionInstanceId !== undefined &&
+      attempt.processEpoch !== undefined
+    ) {
+      retired.push({
+        instanceId: attempt.executionInstanceId,
+        processEpoch: attempt.processEpoch,
+      });
+    }
+  }
+  return retired;
+}
 
 function deepFreeze<T>(value: T): T {
   if (value !== null && typeof value === 'object') {
@@ -98,6 +185,7 @@ function buildClaimFromAttempt(
   attempt: PersistedAttempt,
   fresh: boolean,
 ): Claim {
+  const retiredInstances = collectRetiredInstances(run, attempt.ref.taskId, attempt.ref.attemptId);
   return deepFreeze({
     ref: { ...attempt.ref },
     backend: attempt.backend,
@@ -118,6 +206,16 @@ function buildClaimFromAttempt(
     requestId: attempt.requestId,
     claimedAt: attempt.claimedAt,
     fresh,
+    attemptState: attempt.state,
+    lastSeq: attempt.lastSeq,
+    ...(attempt.executionInstanceId !== undefined
+      ? { executionInstanceId: attempt.executionInstanceId }
+      : {}),
+    ...(attempt.processEpoch !== undefined ? { processEpoch: attempt.processEpoch } : {}),
+    ...(attempt.retriedFromAttemptId !== undefined
+      ? { retriedFromAttemptId: attempt.retriedFromAttemptId }
+      : {}),
+    ...(retiredInstances.length > 0 ? { retiredInstances } : {}),
   });
 }
 
@@ -168,6 +266,13 @@ function buildRunView(
         : {}),
       ...(attempt?.actualModelRef !== undefined ? { actualModelRef: attempt.actualModelRef } : {}),
       ...(attempt?.jumpRef !== undefined ? { jumpRef: attempt.jumpRef } : {}),
+      ...(attempt?.executionInstanceId !== undefined
+        ? { executionInstanceId: attempt.executionInstanceId }
+        : {}),
+      ...(attempt?.processEpoch !== undefined ? { processEpoch: attempt.processEpoch } : {}),
+      ...(attempt?.retriedFromAttemptId !== undefined
+        ? { retriedFromAttemptId: attempt.retriedFromAttemptId }
+        : {}),
     };
     tasks[unit.unitId] = taskView;
   }
@@ -204,6 +309,54 @@ function computeNextJoinTriggers(
     }
   }
   return triggers;
+}
+
+function commitAttemptUpdate(
+  tx: RunStoreTransactionContext,
+  run: PersistedRunSnapshot,
+  taskId: string,
+  updatedAttempt: PersistedAttempt,
+  releaseLease: boolean,
+): RunView {
+  const nextUnitScheduleState: UnitScheduleState = releaseLease
+    ? (updatedAttempt.state as 'succeeded' | 'failed' | 'cancelled')
+    : 'running';
+
+  const baseStates: Record<string, UnitScheduleState> = Object.assign(
+    Object.create(null),
+    extractUnitStates(run),
+    { [taskId]: nextUnitScheduleState },
+  );
+  const manualApprovals = new Set<string>(run.manualApprovals);
+  const externalActiveWrites = collectActiveWriteWorkspaces(tx.runs, { runId: run.runId });
+  const promoted = promoteReadyTasks(run.plan, baseStates, {
+    manualApprovals,
+    activeWriteWorkspaces: externalActiveWrites,
+  });
+
+  const nextTasks: Record<string, PersistedTaskState> = {};
+  for (const item of run.plan.units) {
+    const prev = ownGet(run.tasks, item.unitId);
+    nextTasks[item.unitId] = {
+      state: ownGet(promoted.states, item.unitId) ?? 'pending',
+      ...(prev?.currentAttemptId !== undefined
+        ? { currentAttemptId: prev.currentAttemptId }
+        : {}),
+    };
+  }
+
+  const nextJoinTriggers = computeNextJoinTriggers(run, promoted.states);
+
+  tx.putRun({
+    ...run,
+    tasks: nextTasks,
+    attempts: {
+      ...run.attempts,
+      [updatedAttempt.ref.attemptId]: updatedAttempt,
+    },
+    joinTriggers: nextJoinTriggers,
+  });
+  return buildRunView(tx.runs.get(run.runId)!, tx.runs);
 }
 
 export class Scheduler {
@@ -499,40 +652,23 @@ export class Scheduler {
         throw new ScheduleError('stale-attempt');
       }
 
-      if (frame.ownerEpoch !== attempt.ownerEpoch) {
-        throw new ScheduleError('epoch-mismatch');
-      }
+      const currentClaim = buildClaimFromAttempt(run, attempt, false);
+      const decision = acceptResult(currentClaim, frame);
 
-      const isTerminal = TERMINAL_FRAME_STATES.has(frame.state);
-      const isOccupying = ACTIVE_OCCUPYING_FRAME_STATES.has(frame.state);
-      if (!isTerminal && !isOccupying) {
-        throw new ScheduleError('invalid-frame-state');
+      if (decision.kind === 'reject') {
+        throw new ScheduleError(mapRejectReasonToErrorCode(decision.reasonCode));
       }
-
-      // 已终结尝试：重复相同终结状态幂等忽略；试图改写为不同状态拒绝。
-      if (TERMINAL_FRAME_STATES.has(attempt.state)) {
-        if (frame.state === attempt.state) {
-          return buildRunView(run, tx.runs);
-        }
-        throw new ScheduleError('attempt-already-settled');
-      }
-
-      // 未终结尝试的序号保护：乱序旧序号不倒退状态；同序号矛盾状态拒绝。
-      if (frame.seq < attempt.lastSeq) {
+      if (decision.kind === 'ignore') {
         return buildRunView(run, tx.runs);
       }
-      if (frame.seq === attempt.lastSeq) {
-        if (frame.state === attempt.state) {
-          return buildRunView(run, tx.runs);
-        }
-        throw new ScheduleError('conflicting-sequence');
-      }
 
+      const nextState = decision.nextState ?? attempt.state;
+      const nextSeq = decision.advanceSeq ? frame.seq : attempt.lastSeq;
       const configuredModelRef = frame.configuredModelRef ?? attempt.configuredModelRef;
       const actualModelRef = frame.actualModelRef ?? attempt.actualModelRef;
       const jumpRef = frame.jumpRef ?? attempt.jumpRef;
 
-      // reasonCode 只反映当前最新状态帧，状态恢复时清除旧原因码。
+      // reasonCode 只反映当前最新状态帧，状态恢复时清除旧原因码；unknown 决策绝不推进 lastSeq。
       const updatedAttempt: PersistedAttempt = {
         ref: attempt.ref,
         backend: attempt.backend,
@@ -551,56 +687,533 @@ export class Scheduler {
         ownerEpoch: attempt.ownerEpoch,
         requestId: attempt.requestId,
         claimedAt: attempt.claimedAt,
-        state: frame.state,
-        lastSeq: frame.seq,
+        state: nextState,
+        lastSeq: nextSeq,
         lastSource: frame.source,
         lastObservedAt: frame.observedAt,
         ...(frame.reasonCode !== undefined ? { reasonCode: frame.reasonCode } : {}),
         ...(configuredModelRef !== undefined ? { configuredModelRef } : {}),
         ...(actualModelRef !== undefined ? { actualModelRef } : {}),
         ...(jumpRef !== undefined ? { jumpRef } : {}),
+        ...(attempt.executionInstanceId !== undefined
+          ? { executionInstanceId: attempt.executionInstanceId }
+          : {}),
+        ...(attempt.processEpoch !== undefined ? { processEpoch: attempt.processEpoch } : {}),
+        ...(attempt.retriedFromAttemptId !== undefined
+          ? { retriedFromAttemptId: attempt.retriedFromAttemptId }
+          : {}),
       };
 
-      // 送达、等待与未知仍保持 running 占用态，绝不释放写租约；仅明确终结态释放占用并解锁下游。
-      const nextUnitScheduleState: UnitScheduleState = isTerminal
-        ? (frame.state as 'succeeded' | 'failed' | 'cancelled')
-        : 'running';
+      return commitAttemptUpdate(tx, run, taskId, updatedAttempt, decision.releaseLease);
+    });
+  }
 
-      const baseStates: Record<string, UnitScheduleState> = Object.assign(
+  async getCurrentClaim(runId: string, taskId: string): Promise<Claim | undefined> {
+    if (!ID_PATTERN.test(runId) || !ID_PATTERN.test(taskId)) {
+      throw new ScheduleError('invalid-claim-request');
+    }
+    const run = await this.#store.readRun(runId);
+    if (!run) throw new ScheduleError('run-not-found');
+    const unit = run.plan.units.find(item => item.unitId === taskId);
+    if (!unit) throw new ScheduleError('task-not-found');
+    const attemptId = ownGet(run.tasks, taskId)?.currentAttemptId;
+    if (attemptId === undefined) return undefined;
+    const attempt = ownGet(run.attempts, attemptId);
+    return attempt ? buildClaimFromAttempt(run, attempt, false) : undefined;
+  }
+
+  async reconcile(rawObservation: Observation): Promise<ReconcileResult> {
+    const observation = parseObservation(rawObservation);
+    const { runId, taskId } = observation.ref;
+
+    return this.#store.transact(tx => {
+      tx.assertFresh(runId);
+      const run = tx.runs.get(runId);
+      if (!run) throw new ScheduleError('run-not-found');
+
+      const unit = run.plan.units.find(item => item.unitId === taskId);
+      if (!unit) throw new ScheduleError('task-not-found');
+
+      const taskRecord = ownGet(run.tasks, taskId);
+      const currentAttempt =
+        taskRecord?.currentAttemptId !== undefined
+          ? ownGet(run.attempts, taskRecord.currentAttemptId)
+          : undefined;
+      if (!currentAttempt) {
+        const decision: Decision = {
+          kind: 'reject',
+          reasonCode: 'attempt-mismatch',
+          releaseLease: false,
+          advanceSeq: false,
+        };
+        return deepFreeze({ decision, view: buildRunView(run, tx.runs) });
+      }
+
+      const currentClaim = buildClaimFromAttempt(run, currentAttempt, false);
+      const decision = decideReconcile(currentClaim, observation);
+
+      if (decision.kind === 'reject' || decision.kind === 'ignore') {
+        return deepFreeze({ decision, view: buildRunView(run, tx.runs) });
+      }
+
+      const nextState = decision.nextState ?? currentAttempt.state;
+      const nextSeq = decision.advanceSeq ? observation.seq : currentAttempt.lastSeq;
+      const executionInstanceId =
+        decision.boundInstance?.instanceId ?? currentAttempt.executionInstanceId;
+      const processEpoch =
+        decision.boundInstance?.processEpoch ?? currentAttempt.processEpoch;
+      const configuredModelRef =
+        observation.configuredModelRef ?? currentAttempt.configuredModelRef;
+      const actualModelRef = observation.actualModelRef ?? currentAttempt.actualModelRef;
+      const jumpRef = observation.jumpRef ?? currentAttempt.jumpRef;
+
+      const updatedAttempt: PersistedAttempt = {
+        ref: currentAttempt.ref,
+        backend: currentAttempt.backend,
+        roleId: currentAttempt.roleId,
+        roleInstanceId: currentAttempt.roleInstanceId,
+        contextId: currentAttempt.contextId,
+        phase: currentAttempt.phase,
+        cli: currentAttempt.cli,
+        modelGroup: currentAttempt.modelGroup,
+        permissions: currentAttempt.permissions,
+        rootSafe: currentAttempt.rootSafe,
+        workspaceBindingId: currentAttempt.workspaceBindingId,
+        workspaceKey: currentAttempt.workspaceKey,
+        readScopes: currentAttempt.readScopes,
+        writeScopes: currentAttempt.writeScopes,
+        ownerEpoch: currentAttempt.ownerEpoch,
+        requestId: currentAttempt.requestId,
+        claimedAt: currentAttempt.claimedAt,
+        state: nextState,
+        lastSeq: nextSeq,
+        lastSource: observation.source,
+        lastObservedAt: observation.observedAt,
+        ...(observation.reasonCode !== undefined ? { reasonCode: observation.reasonCode } : {}),
+        ...(configuredModelRef !== undefined ? { configuredModelRef } : {}),
+        ...(actualModelRef !== undefined ? { actualModelRef } : {}),
+        ...(jumpRef !== undefined ? { jumpRef } : {}),
+        ...(executionInstanceId !== undefined ? { executionInstanceId } : {}),
+        ...(processEpoch !== undefined ? { processEpoch } : {}),
+        ...(currentAttempt.retriedFromAttemptId !== undefined
+          ? { retriedFromAttemptId: currentAttempt.retriedFromAttemptId }
+          : {}),
+      };
+
+      const view = commitAttemptUpdate(tx, run, taskId, updatedAttempt, decision.releaseLease);
+      return deepFreeze({ decision, view });
+    });
+  }
+
+  async cancel(rawRequest: CancelRequest): Promise<ReconcileResult> {
+    const parsedReq = cancelRequestSchema.safeParse(rawRequest);
+    if (!parsedReq.success) {
+      throw new ScheduleError('invalid-claim-request');
+    }
+    const request = parsedReq.data;
+    const observation =
+      request.observation !== undefined ? parseObservation(request.observation) : undefined;
+    const { projectId, runId, taskId, attemptId } = request.ref;
+
+    return this.#store.transact(tx => {
+      tx.assertFresh(runId);
+      const run = tx.runs.get(runId);
+      if (!run) throw new ScheduleError('run-not-found');
+
+      const unit = run.plan.units.find(item => item.unitId === taskId);
+      if (!unit) throw new ScheduleError('task-not-found');
+
+      if (
+        projectId !== run.plan.project.projectId ||
+        request.backend !== run.plan.backend ||
+        request.roleId !== unit.roleId ||
+        request.phase !== unit.phase
+      ) {
+        return deepFreeze({
+          decision: {
+            kind: 'reject',
+            reasonCode: 'identity-mismatch',
+            releaseLease: false,
+            advanceSeq: false,
+          },
+          view: buildRunView(run, tx.runs),
+        });
+      }
+
+      if (!request.actorPermissions.includes('coordinate')) {
+        return deepFreeze({
+          decision: {
+            kind: 'reject',
+            reasonCode: 'permission-denied',
+            releaseLease: false,
+            advanceSeq: false,
+          },
+          view: buildRunView(run, tx.runs),
+        });
+      }
+
+      const taskRecord = ownGet(run.tasks, taskId);
+      const currentAttempt =
+        taskRecord?.currentAttemptId !== undefined
+          ? ownGet(run.attempts, taskRecord.currentAttemptId)
+          : undefined;
+      if (!currentAttempt || currentAttempt.ref.attemptId !== attemptId) {
+        return deepFreeze({
+          decision: {
+            kind: 'reject',
+            reasonCode: 'attempt-mismatch',
+            releaseLease: false,
+            advanceSeq: false,
+          },
+          view: buildRunView(run, tx.runs),
+        });
+      }
+
+      if (request.ownerEpoch !== currentAttempt.ownerEpoch) {
+        return deepFreeze({
+          decision: {
+            kind: 'reject',
+            reasonCode: 'epoch-mismatch',
+            releaseLease: false,
+            advanceSeq: false,
+          },
+          view: buildRunView(run, tx.runs),
+        });
+      }
+
+      if (TERMINAL_FRAME_STATES.has(currentAttempt.state)) {
+        if (currentAttempt.state === 'cancelled') {
+          return deepFreeze({
+            decision: {
+              kind: 'ignore',
+              reasonCode: 'duplicate-terminal',
+              releaseLease: false,
+              advanceSeq: false,
+            },
+            view: buildRunView(run, tx.runs),
+          });
+        }
+        return deepFreeze({
+          decision: {
+            kind: 'reject',
+            reasonCode: 'attempt-already-settled',
+            releaseLease: false,
+            advanceSeq: false,
+          },
+          view: buildRunView(run, tx.runs),
+        });
+      }
+
+      // 缺少停止观测：转为 unknown 且保留写占用、绝不推进 lastSeq。
+      if (observation === undefined) {
+        const decision: Decision = {
+          kind: 'verify',
+          reasonCode: 'stop-unproven',
+          nextState: 'unknown',
+          releaseLease: false,
+          advanceSeq: false,
+        };
+        const updatedAttempt: PersistedAttempt = {
+          ...currentAttempt,
+          state: 'unknown',
+        };
+        const view = commitAttemptUpdate(tx, run, taskId, updatedAttempt, false);
+        return deepFreeze({ decision, view });
+      }
+
+      const currentClaim = buildClaimFromAttempt(run, currentAttempt, false);
+      const rawDecision = decideReconcile(currentClaim, observation);
+
+      if (rawDecision.kind === 'reject') {
+        return deepFreeze({ decision: rawDecision, view: buildRunView(run, tx.runs) });
+      }
+
+      if (
+        rawDecision.kind === 'accept' &&
+        rawDecision.reasonCode === 'cancelled-confirmed' &&
+        rawDecision.nextState === 'cancelled' &&
+        rawDecision.releaseLease
+      ) {
+        const executionInstanceId =
+          rawDecision.boundInstance?.instanceId ?? currentAttempt.executionInstanceId;
+        const processEpoch =
+          rawDecision.boundInstance?.processEpoch ?? currentAttempt.processEpoch;
+        const configuredModelRef =
+          observation.configuredModelRef ?? currentAttempt.configuredModelRef;
+        const actualModelRef = observation.actualModelRef ?? currentAttempt.actualModelRef;
+        const jumpRef = observation.jumpRef ?? currentAttempt.jumpRef;
+
+        const updatedAttempt: PersistedAttempt = {
+          ref: currentAttempt.ref,
+          backend: currentAttempt.backend,
+          roleId: currentAttempt.roleId,
+          roleInstanceId: currentAttempt.roleInstanceId,
+          contextId: currentAttempt.contextId,
+          phase: currentAttempt.phase,
+          cli: currentAttempt.cli,
+          modelGroup: currentAttempt.modelGroup,
+          permissions: currentAttempt.permissions,
+          rootSafe: currentAttempt.rootSafe,
+          workspaceBindingId: currentAttempt.workspaceBindingId,
+          workspaceKey: currentAttempt.workspaceKey,
+          readScopes: currentAttempt.readScopes,
+          writeScopes: currentAttempt.writeScopes,
+          ownerEpoch: currentAttempt.ownerEpoch,
+          requestId: currentAttempt.requestId,
+          claimedAt: currentAttempt.claimedAt,
+          state: 'cancelled',
+          lastSeq: observation.seq,
+          lastSource: observation.source,
+          lastObservedAt: observation.observedAt,
+          ...(observation.reasonCode !== undefined ? { reasonCode: observation.reasonCode } : {}),
+          ...(configuredModelRef !== undefined ? { configuredModelRef } : {}),
+          ...(actualModelRef !== undefined ? { actualModelRef } : {}),
+          ...(jumpRef !== undefined ? { jumpRef } : {}),
+          ...(executionInstanceId !== undefined ? { executionInstanceId } : {}),
+          ...(processEpoch !== undefined ? { processEpoch } : {}),
+          ...(currentAttempt.retriedFromAttemptId !== undefined
+            ? { retriedFromAttemptId: currentAttempt.retriedFromAttemptId }
+            : {}),
+        };
+        const view = commitAttemptUpdate(tx, run, taskId, updatedAttempt, true);
+        return deepFreeze({ decision: rawDecision, view });
+      }
+
+      // 其他非受确认停止结果一律按 stop-unproven 保守转 unknown、保留写占用且不推进 lastSeq。
+      const unprovenDecision: Decision = {
+        kind: 'verify',
+        reasonCode: 'stop-unproven',
+        nextState: 'unknown',
+        releaseLease: false,
+        advanceSeq: false,
+      };
+      const updatedAttempt: PersistedAttempt = {
+        ref: currentAttempt.ref,
+        backend: currentAttempt.backend,
+        roleId: currentAttempt.roleId,
+        roleInstanceId: currentAttempt.roleInstanceId,
+        contextId: currentAttempt.contextId,
+        phase: currentAttempt.phase,
+        cli: currentAttempt.cli,
+        modelGroup: currentAttempt.modelGroup,
+        permissions: currentAttempt.permissions,
+        rootSafe: currentAttempt.rootSafe,
+        workspaceBindingId: currentAttempt.workspaceBindingId,
+        workspaceKey: currentAttempt.workspaceKey,
+        readScopes: currentAttempt.readScopes,
+        writeScopes: currentAttempt.writeScopes,
+        ownerEpoch: currentAttempt.ownerEpoch,
+        requestId: currentAttempt.requestId,
+        claimedAt: currentAttempt.claimedAt,
+        state: 'unknown',
+        lastSeq: currentAttempt.lastSeq,
+        lastSource: observation.source,
+        lastObservedAt: observation.observedAt,
+        ...(observation.reasonCode !== undefined ? { reasonCode: observation.reasonCode } : {}),
+        ...(currentAttempt.configuredModelRef !== undefined
+          ? { configuredModelRef: currentAttempt.configuredModelRef }
+          : {}),
+        ...(currentAttempt.actualModelRef !== undefined
+          ? { actualModelRef: currentAttempt.actualModelRef }
+          : {}),
+        ...(currentAttempt.jumpRef !== undefined ? { jumpRef: currentAttempt.jumpRef } : {}),
+        ...(currentAttempt.executionInstanceId !== undefined
+          ? { executionInstanceId: currentAttempt.executionInstanceId }
+          : {}),
+        ...(currentAttempt.processEpoch !== undefined
+          ? { processEpoch: currentAttempt.processEpoch }
+          : {}),
+        ...(currentAttempt.retriedFromAttemptId !== undefined
+          ? { retriedFromAttemptId: currentAttempt.retriedFromAttemptId }
+          : {}),
+      };
+      const view = commitAttemptUpdate(tx, run, taskId, updatedAttempt, false);
+      return deepFreeze({ decision: unprovenDecision, view });
+    });
+  }
+
+  async retry(rawRequest: RetryRequest): Promise<Claim> {
+    const parsedReq = retryRequestSchema.safeParse(rawRequest);
+    if (!parsedReq.success) {
+      throw new ScheduleError('invalid-claim-request');
+    }
+    const request = parsedReq.data;
+    const { projectId, runId, taskId, previousAttemptId, requestId } = request;
+
+    return this.#store.transact(tx => {
+      const run = tx.runs.get(runId);
+      if (!run) throw new ScheduleError('run-not-found');
+
+      const unit = run.plan.units.find(item => item.unitId === taskId);
+      if (!unit) throw new ScheduleError('task-not-found');
+
+      // 1. 归属与协调权限校验（先于请求去重复用，避免无权限方凭已知 requestId 读取 Claim）
+      if (
+        projectId !== run.plan.project.projectId ||
+        request.backend !== run.plan.backend ||
+        request.roleId !== unit.roleId ||
+        request.phase !== unit.phase
+      ) {
+        throw new ScheduleError('identity-mismatch');
+      }
+      if (!request.actorPermissions.includes('coordinate')) {
+        throw new ScheduleError('permission-denied');
+      }
+
+      // 2. 跨运行自有请求去重：严禁重放旧请求，同一次重试并发请求（含多实例）幂等复用（fresh=false）
+      for (const existingRun of tx.runs.values()) {
+        const binding = ownGet(existingRun.requests, requestId);
+        if (!binding) continue;
+        if (existingRun.runId !== runId || binding.taskId !== taskId) {
+          throw new ScheduleError('request-conflict');
+        }
+        if (binding.attemptId === previousAttemptId) {
+          throw new ScheduleError('request-conflict');
+        }
+        const existingAttempt = ownGet(existingRun.attempts, binding.attemptId);
+        if (!existingAttempt) {
+          throw new ScheduleError('invalid-run-snapshot');
+        }
+        if (existingAttempt.retriedFromAttemptId !== previousAttemptId) {
+          throw new ScheduleError('request-conflict');
+        }
+        return buildClaimFromAttempt(existingRun, existingAttempt, false);
+      }
+
+      // 保护过期实例不基于陈旧观测新建重试尝试。
+      tx.assertFresh(runId);
+
+      // 3. 原尝试必须已结算为 failed 或 cancelled，且必须是该任务当前尝试（禁止从未知/运行/成功态或历史旧尝试重试）
+      const previousAttempt = ownGet(run.attempts, previousAttemptId);
+      if (!previousAttempt || previousAttempt.ref.taskId !== taskId) {
+        throw new ScheduleError('attempt-mismatch');
+      }
+      const taskRecord = ownGet(run.tasks, taskId);
+      if (!taskRecord || taskRecord.currentAttemptId !== previousAttemptId) {
+        throw new ScheduleError('stale-attempt');
+      }
+      if (
+        hasActiveAttempt(run, taskId) ||
+        (previousAttempt.state !== 'failed' && previousAttempt.state !== 'cancelled')
+      ) {
+        throw new ScheduleError('retry-not-allowed');
+      }
+
+      // 4. 在同一持久化锁内复核前置依赖、人工门禁与跨运行活跃写互斥，绝不绕过任务 6 边界
+      const unitStates = extractUnitStates(run);
+      const retryProbeStates: Record<string, UnitScheduleState> = Object.assign(
         Object.create(null),
-        extractUnitStates(run),
-        { [taskId]: nextUnitScheduleState },
+        unitStates,
+        { [taskId]: 'pending' },
       );
       const manualApprovals = new Set<string>(run.manualApprovals);
+
+      const withoutExternalWrites = promoteReadyTasks(run.plan, retryProbeStates, {
+        manualApprovals,
+      });
+      const localState = ownGet(withoutExternalWrites.states, taskId);
+      if (localState === 'waiting-manual') {
+        throw new ScheduleError('manual-gate-blocked');
+      }
+      if (localState !== 'ready') {
+        if (unit.writeScopes.length > 0) {
+          const allDepsDone = unit.dependsOn.every(
+            depId => ownGet(retryProbeStates, depId) === 'succeeded',
+          );
+          if (allDepsDone) {
+            throw new ScheduleError('workspace-write-conflict');
+          }
+        }
+        throw new ScheduleError('task-not-ready');
+      }
+
       const externalActiveWrites = collectActiveWriteWorkspaces(tx.runs, { runId });
-      const promoted = promoteReadyTasks(run.plan, baseStates, {
+      const withAllWriteLeases = promoteReadyTasks(run.plan, retryProbeStates, {
+        manualApprovals,
+        activeWriteWorkspaces: externalActiveWrites,
+      });
+      if (ownGet(withAllWriteLeases.states, taskId) !== 'ready') {
+        throw new ScheduleError('workspace-write-conflict');
+      }
+
+      // 5. 分配全新尝试 ID，保留已终结历史尝试，先原子落盘再返回 fresh=true
+      let attemptId = `att-${randomUUID()}`;
+      while (ownGet(run.attempts, attemptId) !== undefined) {
+        attemptId = `att-${randomUUID()}`;
+      }
+      const claimedAt = this.#now();
+      if (!Number.isSafeInteger(claimedAt) || claimedAt < 0) {
+        throw new ScheduleError('invalid-claim-request');
+      }
+      const activeEpoch = Math.max(run.ownerEpoch, this.#ownerEpoch);
+
+      const newAttempt: PersistedAttempt = {
+        ref: {
+          projectId: run.plan.project.projectId,
+          runId: run.runId,
+          taskId: unit.unitId,
+          attemptId,
+        },
+        backend: run.plan.backend,
+        roleId: unit.roleId,
+        roleInstanceId: unit.roleInstanceId,
+        contextId: unit.contextId,
+        phase: unit.phase,
+        cli: unit.cli,
+        modelGroup: unit.modelGroup,
+        permissions: [...unit.permissions],
+        rootSafe: unit.rootSafe,
+        workspaceBindingId: unit.workspaceBindingId,
+        workspaceKey: unit.workspaceKey,
+        readScopes: [...unit.readScopes],
+        writeScopes: [...unit.writeScopes],
+        ownerEpoch: activeEpoch,
+        requestId,
+        claimedAt,
+        state: 'starting',
+        lastSeq: 0,
+        retriedFromAttemptId: previousAttemptId,
+      };
+
+      const updatedStates: Record<string, UnitScheduleState> = Object.assign(
+        Object.create(null),
+        retryProbeStates,
+        { [taskId]: 'running' },
+      );
+      const promotedAfterRetry = promoteReadyTasks(run.plan, updatedStates, {
         manualApprovals,
         activeWriteWorkspaces: externalActiveWrites,
       });
 
       const nextTasks: Record<string, PersistedTaskState> = {};
       for (const item of run.plan.units) {
-        const prev = ownGet(run.tasks, item.unitId);
-        nextTasks[item.unitId] = {
-          state: ownGet(promoted.states, item.unitId) ?? 'pending',
-          ...(prev?.currentAttemptId !== undefined
-            ? { currentAttemptId: prev.currentAttemptId }
-            : {}),
-        };
+        if (item.unitId === taskId) {
+          nextTasks[item.unitId] = { state: 'running', currentAttemptId: attemptId };
+        } else {
+          const prev = ownGet(run.tasks, item.unitId);
+          nextTasks[item.unitId] = {
+            state: ownGet(promotedAfterRetry.states, item.unitId) ?? 'pending',
+            ...(prev?.currentAttemptId !== undefined
+              ? { currentAttemptId: prev.currentAttemptId }
+              : {}),
+          };
+        }
       }
-
-      const nextJoinTriggers = computeNextJoinTriggers(run, promoted.states);
 
       tx.putRun({
         ...run,
+        ownerEpoch: activeEpoch,
         tasks: nextTasks,
         attempts: {
           ...run.attempts,
-          [attemptId]: updatedAttempt,
+          [attemptId]: newAttempt,
         },
-        joinTriggers: nextJoinTriggers,
+        requests: {
+          ...run.requests,
+          [requestId]: { taskId, attemptId },
+        },
       });
-      return buildRunView(tx.runs.get(runId)!, tx.runs);
+      return buildClaimFromAttempt(tx.runs.get(runId)!, newAttempt, true);
     });
   }
 }

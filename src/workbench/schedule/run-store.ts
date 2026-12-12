@@ -135,6 +135,9 @@ const persistedAttemptSchema = z.strictObject({
   configuredModelRef: idSchema.optional(),
   actualModelRef: idSchema.optional(),
   jumpRef: idSchema.optional(),
+  executionInstanceId: idSchema.optional(),
+  processEpoch: positiveCounter.optional(),
+  retriedFromAttemptId: idSchema.optional(),
 });
 
 const persistedTaskStateSchema = z.strictObject({
@@ -249,14 +252,39 @@ function validateSnapshotObject(raw: unknown, expectedRunId?: string): Persisted
   for (const [attemptId, attempt] of Object.entries(snapshot.attempts)) {
     const isTerminal = TERMINAL_ATTEMPT_STATES.has(attempt.state);
     const isActive = ACTIVE_ATTEMPT_STATES.has(attempt.state);
+    const hasInstanceId = attempt.executionInstanceId !== undefined;
+    const hasProcessEpoch = attempt.processEpoch !== undefined;
     if (
       (!isTerminal && !isActive) ||
+      hasInstanceId !== hasProcessEpoch ||
       attempt.ref.attemptId !== attemptId ||
       attempt.ref.runId !== snapshot.runId ||
       attempt.ref.projectId !== snapshot.plan.project.projectId ||
       !unitIds.has(attempt.ref.taskId)
     ) {
       throw new ScheduleError('invalid-run-snapshot');
+    }
+    if (attempt.retriedFromAttemptId !== undefined) {
+      if (attempt.retriedFromAttemptId === attemptId) {
+        throw new ScheduleError('invalid-run-snapshot');
+      }
+      const prevAttempt = ownGet(snapshot.attempts, attempt.retriedFromAttemptId);
+      if (
+        !prevAttempt ||
+        prevAttempt.ref.taskId !== attempt.ref.taskId ||
+        (prevAttempt.state !== 'failed' && prevAttempt.state !== 'cancelled')
+      ) {
+        throw new ScheduleError('invalid-run-snapshot');
+      }
+      const visited = new Set<string>([attemptId]);
+      let cursor: string | undefined = attempt.retriedFromAttemptId;
+      while (cursor !== undefined) {
+        if (visited.has(cursor)) {
+          throw new ScheduleError('invalid-run-snapshot');
+        }
+        visited.add(cursor);
+        cursor = ownGet(snapshot.attempts, cursor)?.retriedFromAttemptId;
+      }
     }
   }
 

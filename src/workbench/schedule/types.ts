@@ -227,17 +227,22 @@ export const SCHEDULE_ERROR_CODES = Object.freeze([
   'run-not-found',
   'task-not-found',
   'invalid-claim-request',
+  'invalid-observation',
   'request-conflict',
   'task-already-claimed',
   'task-not-ready',
   'manual-gate-blocked',
   'workspace-write-conflict',
   'identity-mismatch',
+  'permission-denied',
   'attempt-mismatch',
   'stale-attempt',
   'epoch-mismatch',
+  'instance-mismatch',
+  'process-epoch-mismatch',
   'invalid-frame-state',
   'attempt-already-settled',
+  'retry-not-allowed',
   'conflicting-sequence',
   'store-write-failed',
   'unsafe-store',
@@ -280,6 +285,12 @@ export interface Claim {
   readonly requestId: string;
   readonly claimedAt: number;
   readonly fresh: boolean;
+  readonly attemptState?: FrameState;
+  readonly lastSeq?: number;
+  readonly executionInstanceId?: string;
+  readonly processEpoch?: number;
+  readonly retriedFromAttemptId?: string;
+  readonly retiredInstances?: readonly Readonly<ExecutionInstance>[];
 }
 
 export interface PersistedAttempt {
@@ -308,6 +319,9 @@ export interface PersistedAttempt {
   readonly configuredModelRef?: string;
   readonly actualModelRef?: string;
   readonly jumpRef?: string;
+  readonly executionInstanceId?: string;
+  readonly processEpoch?: number;
+  readonly retriedFromAttemptId?: string;
 }
 
 export interface PersistedTaskState {
@@ -354,6 +368,9 @@ export interface RunTaskView {
   readonly configuredModelRef?: string;
   readonly actualModelRef?: string;
   readonly jumpRef?: string;
+  readonly executionInstanceId?: string;
+  readonly processEpoch?: number;
+  readonly retriedFromAttemptId?: string;
 }
 
 export interface RunView {
@@ -376,3 +393,103 @@ export interface SchedulerOptions {
 }
 
 export type SettlementFrame = StatusFrame;
+
+export const DECISION_KINDS = Object.freeze(['accept', 'ignore', 'verify', 'reject'] as const);
+export type DecisionKind = (typeof DECISION_KINDS)[number];
+
+export const DECISION_REASON_CODES = Object.freeze([
+  'state-accepted',
+  'cancelled-confirmed',
+  'duplicate-terminal',
+  'stale-sequence',
+  'duplicate-sequence',
+  'evidence-missing',
+  'stop-unproven',
+  'invalid-input',
+  'identity-mismatch',
+  'permission-denied',
+  'attempt-mismatch',
+  'epoch-mismatch',
+  'instance-mismatch',
+  'process-epoch-mismatch',
+  'invalid-frame-state',
+  'attempt-already-settled',
+  'conflicting-sequence',
+] as const);
+export type DecisionReasonCode = (typeof DECISION_REASON_CODES)[number];
+
+export const OBSERVATION_EVIDENCE_KINDS = Object.freeze([
+  'verified',
+  'stop-proven',
+  'unverified',
+] as const);
+export type ObservationEvidence = (typeof OBSERVATION_EVIDENCE_KINDS)[number];
+
+/**
+ * 受确认的执行实例绑定：用不透明 instanceId 与正整数 processEpoch 标识，
+ * 与快照 generation 和运行 ownerEpoch 严格区分，不含显示名或本机路径。
+ */
+export interface ExecutionInstance {
+  readonly instanceId: string;
+  readonly processEpoch: number;
+}
+
+/**
+ * 受控观测记录：仅承载尝试身份、来源、角色、阶段、运行代次、执行实例、受限状态、序号与证据等级；
+ * 严禁携带会话正文、报告正文、显示名、终端流或自由文本错误。
+ */
+export interface Observation {
+  readonly ref: Readonly<Ref>;
+  readonly source: FrameSource;
+  readonly roleId: string;
+  readonly phase: string;
+  readonly ownerEpoch: number;
+  readonly instance?: Readonly<ExecutionInstance>;
+  readonly state: FrameState;
+  readonly seq: number;
+  readonly observedAt: number;
+  readonly evidence: ObservationEvidence;
+  readonly reasonCode?: FrameReasonCode;
+  readonly configuredModelRef?: string;
+  readonly actualModelRef?: string;
+  readonly jumpRef?: string;
+}
+
+/**
+ * 对账恢复与结果接纳的统一受限决策：限定 accept / ignore / verify / reject 四类。
+ */
+export interface Decision {
+  readonly kind: DecisionKind;
+  readonly reasonCode: DecisionReasonCode;
+  readonly nextState?: FrameState;
+  readonly releaseLease: boolean;
+  readonly advanceSeq: boolean;
+  readonly boundInstance?: Readonly<ExecutionInstance>;
+}
+
+export interface ReconcileResult {
+  readonly decision: Readonly<Decision>;
+  readonly view: Readonly<RunView>;
+}
+
+export interface CancelRequest {
+  readonly ref: Readonly<Ref>;
+  readonly backend: Backend;
+  readonly roleId: string;
+  readonly phase: string;
+  readonly ownerEpoch: number;
+  readonly actorPermissions: readonly Permission[];
+  readonly observation?: Readonly<Observation>;
+}
+
+export interface RetryRequest {
+  readonly projectId: string;
+  readonly runId: string;
+  readonly taskId: string;
+  readonly previousAttemptId: string;
+  readonly requestId: string;
+  readonly backend: Backend;
+  readonly roleId: string;
+  readonly phase: string;
+  readonly actorPermissions: readonly Permission[];
+}
