@@ -9,7 +9,7 @@ export const PRIVATE_FILE_MODE = 0o600;
 const PRIVATE_DIR_MODE = 0o700;
 const SNAPSHOT_VERSION = 1;
 
-async function checkPrivateDirectory(path: string): Promise<void> {
+export async function checkPrivateDirectory(path: string): Promise<void> {
   const info = await fs.lstat(path);
   if (!info.isDirectory() || info.uid !== process.getuid!() || (info.mode & 0o777) !== PRIVATE_DIR_MODE) {
     throw new Error('unsafe-directory');
@@ -68,19 +68,12 @@ export async function readSnapshot(path: string): Promise<Snapshot> {
   }
 }
 
-async function commitSnapshot(path: string, snapshot: Snapshot): Promise<void> {
+export async function writePrivateFileAtomic(path: string, data: string | Buffer): Promise<void> {
   const directory = dirname(path);
-  await ensurePrivateDirectory(directory);
-  const current = await readSnapshot(path).catch((error: NodeJS.ErrnoException) => {
-    if (error.code !== 'ENOENT') throw error;
-  });
-  if (current && (current.runId !== snapshot.runId || current.generation >= snapshot.generation)) {
-    throw new Error('snapshot-conflict');
-  }
   const temporary = join(directory, `.${randomUUID()}.tmp`);
   const file = await fs.open(temporary, 'wx', PRIVATE_FILE_MODE);
   try {
-    await file.writeFile(JSON.stringify({ ...snapshot, checksum: checksum(snapshot) }));
+    await file.writeFile(data);
     await file.sync();
   } finally {
     await file.close();
@@ -92,6 +85,18 @@ async function commitSnapshot(path: string, snapshot: Snapshot): Promise<void> {
   } finally {
     await parent.close();
   }
+}
+
+async function commitSnapshot(path: string, snapshot: Snapshot): Promise<void> {
+  const directory = dirname(path);
+  await ensurePrivateDirectory(directory);
+  const current = await readSnapshot(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  if (current && (current.runId !== snapshot.runId || current.generation >= snapshot.generation)) {
+    throw new Error('snapshot-conflict');
+  }
+  await writePrivateFileAtomic(path, JSON.stringify({ ...snapshot, checksum: checksum(snapshot) }));
 }
 
 // 单实例服务内，同一文件的代次校验和替换不能互相穿插。

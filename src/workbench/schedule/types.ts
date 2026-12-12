@@ -1,4 +1,11 @@
-import type { ProjectRef } from '../contracts.js';
+import type {
+  FRAME_REASON_CODES,
+  FRAME_SOURCES,
+  FRAME_STATES,
+  ProjectRef,
+  Ref,
+  StatusFrame,
+} from '../contracts.js';
 
 export const RUN_PLAN_SCHEMA_VERSION = 1;
 
@@ -205,3 +212,167 @@ export interface PromoteReadyResult {
   readonly readyUnitIds: readonly string[];
   readonly blockedManualUnitIds: readonly string[];
 }
+
+export const RUN_SNAPSHOT_VERSION = 1;
+
+export type FrameSource = (typeof FRAME_SOURCES)[number];
+export type FrameState = (typeof FRAME_STATES)[number];
+export type FrameReasonCode = (typeof FRAME_REASON_CODES)[number];
+
+export const SCHEDULE_ERROR_CODES = Object.freeze([
+  'invalid-run-plan',
+  'invalid-run-snapshot',
+  'snapshot-conflict',
+  'run-already-exists',
+  'run-not-found',
+  'task-not-found',
+  'invalid-claim-request',
+  'request-conflict',
+  'task-already-claimed',
+  'task-not-ready',
+  'manual-gate-blocked',
+  'workspace-write-conflict',
+  'identity-mismatch',
+  'attempt-mismatch',
+  'stale-attempt',
+  'epoch-mismatch',
+  'invalid-frame-state',
+  'attempt-already-settled',
+  'conflicting-sequence',
+  'store-write-failed',
+  'unsafe-store',
+] as const);
+export type ScheduleErrorCode = (typeof SCHEDULE_ERROR_CODES)[number];
+
+// 调度与持久化错误仅携带固定原因码，不回显自由文本、未知字段名或业务正文。
+export class ScheduleError extends Error {
+  readonly code: ScheduleErrorCode;
+
+  constructor(code: ScheduleErrorCode) {
+    super(code);
+    this.name = 'ScheduleError';
+    this.code = code;
+  }
+}
+
+/**
+ * 持久化认领记录：绑定尝试 ID、执行方、不可变运行版本、角色、工作区范围与去重请求；
+ * 不含提示词、用户输入、报告正文或本机绝对路径。
+ * fresh=true 表示本次调用新获得派发权；幂等重放复用同尝试时 fresh=false。
+ */
+export interface Claim {
+  readonly ref: Readonly<Ref>;
+  readonly backend: Backend;
+  readonly versions: Readonly<RunPlanVersions>;
+  readonly roleId: string;
+  readonly roleInstanceId: string;
+  readonly contextId: string;
+  readonly phase: string;
+  readonly cli: CliId;
+  readonly modelGroup: string;
+  readonly permissions: readonly Permission[];
+  readonly rootSafe: boolean;
+  readonly workspaceBindingId: string;
+  readonly workspaceKey: string;
+  readonly readScopes: readonly string[];
+  readonly writeScopes: readonly string[];
+  readonly ownerEpoch: number;
+  readonly requestId: string;
+  readonly claimedAt: number;
+  readonly fresh: boolean;
+}
+
+export interface PersistedAttempt {
+  readonly ref: Readonly<Ref>;
+  readonly backend: Backend;
+  readonly roleId: string;
+  readonly roleInstanceId: string;
+  readonly contextId: string;
+  readonly phase: string;
+  readonly cli: CliId;
+  readonly modelGroup: string;
+  readonly permissions: readonly Permission[];
+  readonly rootSafe: boolean;
+  readonly workspaceBindingId: string;
+  readonly workspaceKey: string;
+  readonly readScopes: readonly string[];
+  readonly writeScopes: readonly string[];
+  readonly ownerEpoch: number;
+  readonly requestId: string;
+  readonly claimedAt: number;
+  readonly state: FrameState;
+  readonly lastSeq: number;
+  readonly lastSource?: FrameSource;
+  readonly lastObservedAt?: number;
+  readonly reasonCode?: FrameReasonCode;
+  readonly configuredModelRef?: string;
+  readonly actualModelRef?: string;
+  readonly jumpRef?: string;
+}
+
+export interface PersistedTaskState {
+  readonly state: UnitScheduleState;
+  readonly currentAttemptId?: string;
+}
+
+export interface PersistedRequestBinding {
+  readonly taskId: string;
+  readonly attemptId: string;
+}
+
+export interface PersistedRunSnapshot {
+  readonly version: typeof RUN_SNAPSHOT_VERSION;
+  readonly generation: number;
+  readonly ownerEpoch: number;
+  readonly runId: string;
+  readonly plan: RunPlan;
+  readonly tasks: Readonly<Record<string, PersistedTaskState>>;
+  readonly attempts: Readonly<Record<string, PersistedAttempt>>;
+  readonly requests: Readonly<Record<string, PersistedRequestBinding>>;
+  readonly joinTriggers: readonly string[];
+  readonly manualApprovals: readonly string[];
+}
+
+export interface RunTaskView {
+  readonly unitId: string;
+  readonly stepId: string;
+  readonly phase: string;
+  readonly roleId: string;
+  readonly roleInstanceId: string;
+  readonly contextId: string;
+  readonly entry: StepEntry;
+  readonly state: UnitScheduleState;
+  readonly ready: boolean;
+  readonly waitingManual: boolean;
+  readonly currentAttemptId?: string;
+  readonly currentAttemptState?: FrameState;
+  readonly ownerEpoch?: number;
+  readonly lastSeq?: number;
+  readonly lastSource?: FrameSource;
+  readonly lastObservedAt?: number;
+  readonly reasonCode?: FrameReasonCode;
+  readonly configuredModelRef?: string;
+  readonly actualModelRef?: string;
+  readonly jumpRef?: string;
+}
+
+export interface RunView {
+  readonly runId: string;
+  readonly project: Readonly<ProjectRef>;
+  readonly backend: Backend;
+  readonly versions: Readonly<RunPlanVersions>;
+  readonly ownerEpoch: number;
+  readonly generation: number;
+  readonly tasks: Readonly<Record<string, RunTaskView>>;
+  readonly readyUnitIds: readonly string[];
+  readonly blockedManualUnitIds: readonly string[];
+  readonly activeWriteWorkspaces: readonly string[];
+  readonly joinTriggers: readonly string[];
+}
+
+export interface SchedulerOptions {
+  readonly ownerEpoch?: number;
+  readonly now?: () => number;
+}
+
+export type SettlementFrame = StatusFrame;
