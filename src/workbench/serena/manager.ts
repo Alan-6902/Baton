@@ -946,11 +946,12 @@ export class SerenaManager {
       return Object.freeze({ ok: false, status: 'rejected', reasonCode: 'permission-denied' });
     }
 
-    const ack = new Set(Array.isArray(decision.acknowledgedChecks) ? decision.acknowledgedChecks : []);
-    for (const requiredId of record.requiredCheckIds) {
-      if (!ack.has(requiredId)) {
-        return Object.freeze({ ok: false, status: 'rejected', reasonCode: 'permission-denied' });
-      }
+    const required = record.requiredCheckIds;
+    const checks = decision.acknowledgedChecks;
+    // 先比较原始长度，再逐项匹配，避免去重后把重复勾选当成有效确认。
+    if (!Array.isArray(checks) || required.length === 0 || checks.length !== required.length
+      || new Set(required).size !== required.length || !required.every(id => checks.includes(id))) {
+      return Object.freeze({ ok: false, status: 'rejected', reasonCode: 'permission-denied' });
     }
 
     // 签发前再次复核物理根与当前事实是否已漂移
@@ -1374,7 +1375,7 @@ export function createSerenaDesktopHandlers(
       }
 
       const issued = await binding.manager.confirm(preview, {
-        approved: true,
+        approved: params.decision === 'approve',
         acknowledgedChecks: params.acknowledgedChecks,
       });
       if (!issued.ok) {

@@ -196,12 +196,11 @@ export function validateDemoSerenaConfirm(preview, decision, acknowledgedChecks)
       notice: '隔离演练样例：已取消确认，未发生任何变更。',
     };
   }
-  const reqIds = Array.isArray(preview.requiredChecks) ? preview.requiredChecks.map((/** @type {any} */ c) => c.id) : [];
-  const ackSet = new Set(Array.isArray(acknowledgedChecks) ? acknowledgedChecks : []);
-  const exactMatch = preview.confirmable === true
-    && reqIds.length > 0
-    && ackSet.size === reqIds.length
-    && reqIds.every((/** @type {string} */ id) => ackSet.has(id));
+  const reqIds = Array.isArray(preview.requiredChecks) ? preview.requiredChecks.map((/** @type {any} */ c) => c?.id) : [];
+  const exactMatch = decision === 'approve' && preview.confirmable === true
+    && Array.isArray(acknowledgedChecks) && reqIds.length > 0
+    && acknowledgedChecks.length === reqIds.length && new Set(reqIds).size === reqIds.length
+    && reqIds.every((/** @type {string} */ id) => typeof id === 'string' && id.length > 0 && acknowledgedChecks.includes(id));
   if (!exactMatch) {
     return {
       previewId: preview.previewId,

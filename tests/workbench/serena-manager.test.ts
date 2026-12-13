@@ -8,6 +8,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 import { mount } from '../../desktop/ui/app.js';
+import { evaluateDemoSerenaPreview, validateDemoSerenaConfirm } from '../../desktop/ui/serena.js';
 import type { Approval, ProjectRef } from '../../src/workbench/contracts.js';
 import { IPC_VERSION } from '../../src/workbench/ipc.js';
 import { runNative } from '../../src/workbench/serena/cli.js';
@@ -332,6 +333,62 @@ async function createSocketBridge(home: string, socketPath: string): Promise<{
     },
   };
 }
+
+describe('Serena 逐项确认一致性', () => {
+  const required = ['loopback-trust', 'isolated-drill', 'host-boundary', 'java-memory-cost'];
+
+  it.each([
+    { name: '完整', checks: required, expected: 'drill-validated' },
+    { name: '乱序', checks: [...required].reverse(), expected: 'drill-validated' },
+    { name: '缺项', checks: required.slice(1), expected: 'rejected' },
+    { name: '重复', checks: [...required, 'host-boundary'], expected: 'rejected' },
+    { name: '等长但重复', checks: [...required.slice(1), 'host-boundary'], expected: 'rejected' },
+    { name: '额外项', checks: [...required, 'unknown'], expected: 'rejected' },
+    { name: '未知项替换必选项', checks: [...required.slice(1), 'unknown'], expected: 'rejected' },
+    { name: '非法元素', checks: [...required, null], expected: 'rejected' },
+    { name: '非数组', checks: required.join(','), expected: 'rejected' },
+    { name: '取消', decision: 'cancel', checks: [], expected: 'cancelled' },
+    { name: '未知决策', decision: 'defer', checks: required, expected: 'rejected' },
+  ])('$name：仅显式批准且每项恰好一次才通过，消费后不可重放', async row => {
+    const sandboxRoot = await scratchDir('baton-t20-checks-');
+    const root = await createFakeProject(sandboxRoot, 'sample');
+    const stateDir = join(sandboxRoot, 'state');
+    await fs.mkdir(stateDir, { mode: 0o700 });
+    const registryFile = join(stateDir, 'registry.json');
+    await writePrivateJson(registryFile, { schemaVersion: 1, services: [] });
+    const before = await snapshotTree(sandboxRoot);
+    const project = { projectId: 'sample', rootBindingId: `root-${createHash('sha256').update(root).digest('hex')}` };
+    const manager = new SerenaManager({
+      serena: { selectedRoot: root, projectId: project.projectId, stateDir, registryFile, sandboxRoot },
+      async inspectProjectMeta() { return { root, files: 42, languages: ['typescript', 'java'] }; },
+    });
+    // 直接在交付入口注入畸形运行时值，不能让外层 IPC 类型校验掩盖下层误批。
+    const decision = (row.decision ?? 'approve') as 'approve' | 'cancel';
+    const acknowledgedChecks = row.checks as string[];
+    const desktop = createSerenaDesktopHandlers([{ ...project, root, manager }]);
+    const params = { ...project, operation: 'register' as const };
+    const preview = await desktop.previewSerena!(params);
+    if (!preview.ok || !preview.data.confirmable) throw new Error('隔离项目应可预览');
+    const { previewId, previewFingerprint } = preview.data;
+    const confirm = { ...params, previewId, previewFingerprint, decision, acknowledgedChecks };
+    const result = await desktop.confirmSerena!(confirm);
+    const demo = evaluateDemoSerenaPreview({ project }, 'register', 1);
+    const simulated = validateDemoSerenaConfirm(demo, decision, acknowledgedChecks);
+    const cliExit = await runNative(['register', '--root', root], {
+      manager,
+      confirm: async () => ({ approved: decision === 'approve', cancelled: decision === 'cancel', acknowledgedChecks }),
+    });
+
+    expect(await snapshotTree(sandboxRoot)).toEqual(before);
+    expect(await desktop.confirmSerena!({ ...confirm, decision: 'approve', acknowledgedChecks: required }))
+      .toMatchObject({ ok: false, code: 'stale-preview' });
+    expect.soft(cliExit).toBe(row.expected === 'drill-validated' ? 0 : 3);
+    expect.soft(simulated).toMatchObject({ outcome: row.expected, mutations: 0, realEffectApplied: false });
+    expect(result).toMatchObject(row.expected === 'rejected'
+      ? { ok: false, code: 'permission-denied' }
+      : { ok: true, data: { outcome: row.expected, mutations: 0, realEffectApplied: false } });
+  });
+});
 
 describe('confirmedRoot', () => {
   it('真实 Go 子进程执行 TestStalePreview 全部子测试均通过', () => {
