@@ -345,7 +345,7 @@ describe('scopedVault', () => {
     await expect(
       collectSelection({
         selectedSources: ['obsidian'],
-        obsidian: [{ binding, mode: 'subpaths', subpaths: ['/etc/passwd'] }],
+        obsidian: [{ binding, mode: 'subpaths', subpaths: [join(root, 'outside-abs.md')] }],
       }),
     ).rejects.toMatchObject({ code: 'absolute-path' });
 
@@ -654,11 +654,14 @@ describe('附件校验、精确字节与冲突检测', () => {
 });
 
 describe('noteLink 官方 URI 构造与边界防护', () => {
-  it('正确编码中文、空格与特殊字符且不含本机路径', () => {
+  it('正确编码中文、空格与特殊字符且不含本机路径', async () => {
+    const root = await makeTempRoot('bt-uri-');
+    const localVault = join(root, 'should-not-leak');
+    await mkdir(localVault, { recursive: true });
     const binding: Binding = {
       vaultId: 'work-vault',
       vaultName: '研发 笔记 #1 & A+B (100%)',
-      rootPath: '/synthetic/local/should-not-leak',
+      rootPath: localVault,
       trigger: 'user-action',
     };
     const rel = '模块 目录/设计 #2 & 方案+A (50%) [终稿].md';
@@ -667,7 +670,7 @@ describe('noteLink 官方 URI 构造与边界防护', () => {
     expect(url).toBeInstanceOf(URL);
     expect(url.protocol).toBe('obsidian:');
     expect(url.hostname).toBe('open');
-    expect(url.href).not.toContain('/synthetic/local');
+    expect(url.href).not.toContain(root);
     expect(url.href).not.toContain('should-not-leak');
     // 空格必须编码为 %20 而非 +
     expect(url.href).toContain('%20');
@@ -675,21 +678,30 @@ describe('noteLink 官方 URI 构造与边界防护', () => {
     expect(url.searchParams.get('file')).toBe(rel);
   });
 
-  it('拒绝非用户动作触发、双同步冲突、越界路径与插件路径', async () => {
+  it('拒绝缺失或非用户动作触发、双同步冲突、越界路径与插件路径', async () => {
     const root = await makeTempRoot();
     const syncedVault = join(root, 'synced');
     await mkdir(join(syncedVault, '.obsidian'), { recursive: true });
     await writeFile(join(syncedVault, '.obsidian', 'sync.json'), '{}', 'utf8');
 
-    const base: Binding = { vaultId: 'v', vaultName: 'Vault' };
+    const baseWithoutTrigger: Binding = { vaultId: 'v', vaultName: 'Vault' };
+    const base: Binding = { vaultId: 'v', vaultName: 'Vault', trigger: 'user-action' };
 
-    expect(() => noteLink({ ...base, trigger: 'background' }, 'a.md')).toThrow(ObsidianLinkError);
+    // 省略 trigger 或非显式 user-action 均必须拒绝
+    expect(() => noteLink(baseWithoutTrigger, 'a.md')).toThrow(
+      expect.objectContaining({ name: 'ObsidianLinkError', code: 'user-action-required' }),
+    );
+    expect(() => noteLink({ ...baseWithoutTrigger, trigger: 'background' }, 'a.md')).toThrow(
+      ObsidianLinkError,
+    );
     try {
-      noteLink({ ...base, trigger: 'auto' }, 'a.md');
+      noteLink({ ...baseWithoutTrigger, trigger: 'auto' }, 'a.md');
+      expect.unreachable('auto trigger 必须拒绝');
     } catch (err) {
       expect(err).toMatchObject({ code: 'user-action-required' });
     }
 
+    // 其余拒绝用例均提供完整无关前提（trigger: 'user-action'），防止因更早拒绝产生假绿
     expect(() => noteLink({ ...base, existingSync: 'icloud' }, 'a.md')).toThrow(
       expect.objectContaining({ code: 'duplicate-sync-conflict' }),
     );
@@ -700,7 +712,7 @@ describe('noteLink 官方 URI 构造与边界防护', () => {
       expect.objectContaining({ code: 'duplicate-sync-conflict' }),
     );
 
-    expect(() => noteLink(base, '/etc/passwd')).toThrow(
+    expect(() => noteLink(base, join(root, 'abs-note.md'))).toThrow(
       expect.objectContaining({ code: 'absolute-path' }),
     );
     expect(() => noteLink(base, '../escape.md')).toThrow(
@@ -1115,5 +1127,489 @@ describe('安全加固与对抗边界', () => {
         ],
       }),
     ).rejects.toMatchObject({ code: 'invalid-scope' });
+  });
+});
+
+describe('D3 返工缺口与同类分支回归', () => {
+  it('D2-1/2：拒绝私密父目录或插件父目录下的普通叶目录作为根（全来源与 noteLink 一致且读取前拦截）', async () => {
+    const root = await makeTempRoot();
+    const privateLeaf = join(root, 'nested', '.private', 'notes');
+    const pluginLeaf = join(root, 'plug', '.obsidian', 'plugins', 'demo');
+    const cacheLeaf = join(root, 'nested', '.cache', 'docs');
+    await mkdir(privateLeaf, { recursive: true });
+    await mkdir(pluginLeaf, { recursive: true });
+    await mkdir(cacheLeaf, { recursive: true });
+    await writeFile(join(privateLeaf, 'a.md'), 'SECRET_PRIVATE_ANCESTOR', 'utf8');
+    await writeFile(join(pluginLeaf, 'a.md'), 'SECRET_PLUGIN_ANCESTOR', 'utf8');
+    await writeFile(join(cacheLeaf, 'a.md'), 'SECRET_CACHE_ANCESTOR', 'utf8');
+    const cfgUnderPrivate = join(privateLeaf, 'team.json');
+    await writeFile(cfgUnderPrivate, JSON.stringify(makePortableDeclaration()), {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    await chmod(cfgUnderPrivate, 0o600);
+
+    // 锁死叶目录，证明拒绝发生在读取目录内容之前
+    await lockDir(privateLeaf);
+    await lockDir(pluginLeaf);
+    await lockDir(cacheLeaf);
+
+    await expect(
+      collectSelection({
+        selectedSources: ['obsidian'],
+        obsidian: [
+          {
+            binding: { vaultId: 'priv-anc', vaultName: 'Priv', rootPath: privateLeaf },
+            mode: 'vault',
+          },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: 'forbidden-directory' });
+
+    await expect(
+      collectSelection({
+        selectedSources: ['obsidian'],
+        obsidian: [
+          {
+            binding: { vaultId: 'plug-anc', vaultName: 'Plug', rootPath: pluginLeaf },
+            mode: 'vault',
+          },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: 'forbidden-directory' });
+
+    await expect(
+      collectSelection({
+        selectedSources: ['personal-memory'],
+        personalMemory: [{ logicalId: 'p-anc', rootPath: privateLeaf }],
+      }),
+    ).rejects.toMatchObject({ code: 'forbidden-directory' });
+
+    await expect(
+      collectSelection({
+        selectedSources: ['project-memory'],
+        projectMemory: [{ logicalId: 'proj-anc', rootPath: cacheLeaf }],
+      }),
+    ).rejects.toMatchObject({ code: 'forbidden-directory' });
+
+    await expect(
+      collectSelection({
+        selectedSources: ['portable-config'],
+        portableConfig: [{ logicalId: 'cfg-anc', filePath: cfgUnderPrivate }],
+      }),
+    ).rejects.toMatchObject({ code: 'forbidden-directory' });
+
+    expect(() =>
+      noteLink(
+        { vaultId: 'n-anc', vaultName: 'N', rootPath: pluginLeaf, trigger: 'user-action' },
+        'a.md',
+      ),
+    ).toThrow(expect.objectContaining({ code: 'forbidden-path' }));
+  });
+
+  it('D2-3：选中目录链上存在同步标记时单文件选择与 noteLink 均拒绝，且不触碰未选兄弟或穿越软链', async () => {
+    const root = await makeTempRoot();
+    const vault = join(root, 'markers');
+    const sub = join(vault, 'sub');
+    const unselectedSibling = join(vault, 'unselected-sibling');
+    await mkdir(sub, { recursive: true });
+    await mkdir(unselectedSibling, { recursive: true });
+    await writeFile(join(sub, '.stfolder'), '', 'utf8');
+    await writeFile(join(sub, 'a.md'), '# blocked note\n', 'utf8');
+    await writeFile(join(unselectedSibling, 'secret.md'), 'SIBLING_SECRET', 'utf8');
+    await lockDir(unselectedSibling);
+
+    await expect(
+      collectSelection({
+        selectedSources: ['obsidian'],
+        obsidian: [
+          {
+            binding: { vaultId: 'mk', vaultName: 'MK', rootPath: vault },
+            mode: 'subpaths',
+            subpaths: ['sub/a.md'],
+          },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: 'duplicate-sync-conflict' });
+
+    await expect(
+      collectSelection({
+        selectedSources: ['project-memory'],
+        projectMemory: [{ logicalId: 'mk-proj', rootPath: vault, subpaths: ['sub/a.md'] }],
+      }),
+    ).rejects.toMatchObject({ code: 'duplicate-sync-conflict' });
+
+    expect(() =>
+      noteLink(
+        { vaultId: 'mk', vaultName: 'MK', rootPath: vault, trigger: 'user-action' },
+        'sub/a.md',
+      ),
+    ).toThrow(expect.objectContaining({ code: 'duplicate-sync-conflict' }));
+
+    // 中间目录为软链指向带同步标记的外部目录时，先按软链越界拒绝而不穿越检查标记
+    const vaultLink = join(root, 'markers-link');
+    const outsideSynced = join(root, 'outside-synced');
+    await mkdir(vaultLink, { recursive: true });
+    await mkdir(outsideSynced, { recursive: true });
+    await writeFile(join(outsideSynced, '.stfolder'), '', 'utf8');
+    await writeFile(join(outsideSynced, 'a.md'), '# outside\n', 'utf8');
+    await symlink(outsideSynced, join(vaultLink, 'sub'));
+    await lockDir(outsideSynced);
+
+    await expect(
+      collectSelection({
+        selectedSources: ['obsidian'],
+        obsidian: [
+          {
+            binding: { vaultId: 'mk-link', vaultName: 'MKL', rootPath: vaultLink },
+            mode: 'subpaths',
+            subpaths: ['sub/a.md'],
+          },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: 'symlink-escape' });
+  });
+
+  it('D2-4：整库及子目录遍历发现含反斜线的不可移植文件名时一致拒绝', async () => {
+    const root = await makeTempRoot();
+    const vault = join(root, 'paths');
+    await mkdir(vault, { recursive: true });
+    await writeFile(join(vault, 'a\\b.md'), '# non-portable\n', 'utf8');
+
+    await expect(
+      collectSelection({
+        selectedSources: ['obsidian'],
+        obsidian: [
+          {
+            binding: { vaultId: 'bad-sep', vaultName: 'BadSep', rootPath: vault },
+            mode: 'vault',
+          },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: 'path-traversal' });
+
+    await expect(
+      collectSelection({
+        selectedSources: ['personal-memory'],
+        personalMemory: [{ logicalId: 'bad-sep-p', rootPath: vault }],
+      }),
+    ).rejects.toMatchObject({ code: 'path-traversal' });
+  });
+
+  it('D2-5：附件实际内容与后缀不匹配时拒收并列出原因；便携配置文件超限不无限读取', async () => {
+    const root = await makeTempRoot();
+    const vault = join(root, 'types');
+    await mkdir(vault, { recursive: true });
+    // 文本内容伪装成 PNG 和 PDF，二进制内容伪装成 MD
+    await writeFile(join(vault, 'fake.png'), '# not a real png\n', 'utf8');
+    await writeFile(join(vault, 'fake.pdf'), 'plain text not pdf\n', 'utf8');
+    await writeFile(join(vault, 'binary.md'), Uint8Array.from([0x00, 0xff, 0xfe, 0x01]));
+    // 合法 PNG、PDF 与 Markdown 保留正常往返
+    const validPng = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02]);
+    const validPdf = Buffer.from('%PDF-1.7\n%%EOF\n', 'utf8');
+    await writeFile(join(vault, 'real.png'), validPng);
+    await writeFile(join(vault, 'real.pdf'), validPdf);
+    await writeFile(join(vault, 'real.md'), '# 正常笔记\n', 'utf8');
+
+    const result = await collectSelection({
+      selectedSources: ['obsidian'],
+      obsidian: [
+        {
+          binding: { vaultId: 'mime-v', vaultName: 'Mime', rootPath: vault },
+          mode: 'vault',
+        },
+      ],
+    });
+
+    expect(result.status).toBe('ready');
+    expect(result.entries.map(e => e.relativePath)).toEqual(['real.md', 'real.pdf', 'real.png']);
+    expect(result.excluded).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ relativePath: 'fake.png', reason: 'attachment-type-mismatch' }),
+        expect.objectContaining({ relativePath: 'fake.pdf', reason: 'attachment-type-mismatch' }),
+        expect.objectContaining({ relativePath: 'binary.md', reason: 'attachment-type-mismatch' }),
+      ]),
+    );
+
+    // 同类核查：512 MiB 稀疏私有便携配置文件在 stat 预检即拒绝，绝不读入内存
+    const cfgDir = join(root, 'cfg-huge');
+    await mkdir(cfgDir, { mode: 0o700 });
+    const hugeCfg = join(cfgDir, 'giant-team.json');
+    await writeFile(hugeCfg, Buffer.alloc(0), { mode: 0o600 });
+    await chmod(hugeCfg, 0o600);
+    await truncate(hugeCfg, 512 * 1024 * 1024);
+
+    await expect(
+      collectSelection({
+        selectedSources: ['portable-config'],
+        portableConfig: [{ logicalId: 'huge-cfg', filePath: hugeCfg }],
+      }),
+    ).rejects.toMatchObject({ code: 'invalid-portable-config' });
+  });
+
+  it('D2-7：Magpie 合成 JSON 仅接受白名单安全偏好结构，嵌套 accessToken/refreshToken 或未知键双入口均阻断', async () => {
+    const safeAdapter = makeIsolatedMagpieAdapter([
+      {
+        relativePath: 'facts/prefs.json',
+        content: JSON.stringify({
+          lang: 'zh-CN',
+          preferences: { style: '简洁', tone: 'direct' },
+          tags: ['isolated'],
+        }),
+        mediaType: 'application/json',
+      },
+    ]);
+    const okMem = await memoryExport({
+      selectedSources: ['magpie-memory'],
+      magpie: { logicalId: 'safe-wl', adapter: safeAdapter.adapter },
+    });
+    expect(okMem.status).toBe('ready');
+    expect(okMem.entries).toHaveLength(1);
+
+    const tokenPlaceholders = makeIsolatedMagpieAdapter([
+      {
+        relativePath: 'facts/demo.json',
+        content: JSON.stringify({ nested: { accessToken: false, refreshToken: false } }),
+        mediaType: 'application/json',
+      },
+    ]);
+    const scope1: Scope = {
+      selectedSources: ['magpie-memory'],
+      magpie: { logicalId: 'bad-tokens', adapter: tokenPlaceholders.adapter },
+    };
+    const resMem = await memoryExport(scope1);
+    const resCol = await collectSelection(scope1);
+    expect(resMem.status).toBe('blocked');
+    expect(resMem.entries).toEqual([]);
+    expect(resMem.blockedSources[0]?.reason).toBe('magpie-payload-forbidden-fields');
+    expect(resCol.status).toBe('blocked');
+    expect(resCol.entries).toEqual([]);
+    expect(resCol.blockedSources[0]?.reason).toBe('magpie-payload-forbidden-fields');
+
+    // 合法偏好字段与未授权敏感字段混合时仍整体阻断，不猜测脱敏
+    const mixed = makeIsolatedMagpieAdapter([
+      {
+        relativePath: 'facts/mixed.json',
+        content: JSON.stringify({ lang: 'zh-CN', preferences: { refreshToken: false } }),
+        mediaType: 'application/json',
+      },
+    ]);
+    const resMixed = await memoryExport({
+      selectedSources: ['magpie-memory'],
+      magpie: { logicalId: 'bad-mixed', adapter: mixed.adapter },
+    });
+    expect(resMixed.status).toBe('blocked');
+    expect(resMixed.entries).toEqual([]);
+    expect(resMixed.blockedSources[0]?.reason).toBe('magpie-payload-forbidden-fields');
+  });
+
+  it('D2-8：requestedScopes 未获能力支持时导出前阻断；支持时严格核对返回条目归属', async () => {
+    // 1. 能力未声明支持 requestedScopes -> 导出前阻断，exportMemories 0 次调用
+    const unproved = makeIsolatedMagpieAdapter([
+      { relativePath: 'notes/a.md', content: '# outside scope\n', mediaType: 'text/markdown' },
+    ]);
+    const scopeUnproved: Scope = {
+      selectedSources: ['magpie-memory'],
+      magpie: { logicalId: 'sc-1', adapter: unproved.adapter, requestedScopes: ['facts'] },
+    };
+    const r1Mem = await memoryExport(scopeUnproved);
+    const r1Col = await collectSelection(scopeUnproved);
+    expect(unproved.exportMemories).not.toHaveBeenCalled();
+    expect(r1Mem.status).toBe('blocked');
+    expect(r1Mem.entries).toEqual([]);
+    expect(r1Mem.blockedSources[0]?.reason).toBe('magpie-scope-unsupported');
+    expect(r1Col.status).toBe('blocked');
+    expect(r1Col.entries).toEqual([]);
+    expect(r1Col.blockedSources[0]?.reason).toBe('magpie-scope-unsupported');
+
+    // 2. 能力声明支持 facts，但替身返回越出范围的 notes/a.md -> 归属核对失败阻断
+    const outOfScope = makeIsolatedMagpieAdapter(
+      [{ relativePath: 'notes/a.md', content: '# wrong scope\n', mediaType: 'text/markdown' }],
+      { supportedScopes: ['facts', 'preferences'] },
+    );
+    const r2 = await memoryExport({
+      selectedSources: ['magpie-memory'],
+      magpie: { logicalId: 'sc-2', adapter: outOfScope.adapter, requestedScopes: ['facts'] },
+    });
+    expect(r2.status).toBe('blocked');
+    expect(r2.entries).toEqual([]);
+    expect(r2.blockedSources[0]?.reason).toBe('magpie-payload-scope-violation');
+
+    // 3. 能力支持 facts 且返回条目均归属 facts -> 正常通过
+    const inScope = makeIsolatedMagpieAdapter(
+      [{ relativePath: 'facts/team.json', content: JSON.stringify({ lang: 'zh-CN' }), mediaType: 'application/json' }],
+      { supportedScopes: ['facts', 'preferences'] },
+    );
+    const r3 = await collectSelection({
+      selectedSources: ['magpie-memory'],
+      magpie: { logicalId: 'sc-3', adapter: inScope.adapter, requestedScopes: ['facts'] },
+    });
+    expect(r3.status).toBe('ready');
+    expect(r3.entries.map(e => e.relativePath)).toEqual(['facts/team.json']);
+  });
+
+  it('D2-9：describeCapabilities 期间替换适配器、方法或扩大选区时双入口均阻断且未核验导出调用为 0', async () => {
+    let swappedCalled = 0;
+    const base = makeIsolatedMagpieAdapter([
+      { relativePath: 'facts/a.md', content: '# a\n', mediaType: 'text/markdown' },
+    ], { supportedScopes: ['facts', 'notes'] });
+
+    // 场景 A：中途替换 selection.adapter
+    const reqSwapAdapter: {
+      selectedSources: ['magpie-memory'];
+      magpie: { logicalId: string; adapter: unknown; requestedScopes?: string[] };
+    } = {
+      selectedSources: ['magpie-memory'],
+      magpie: { logicalId: 'swap-a', adapter: base.adapter },
+    };
+    base.describeCapabilities.mockImplementationOnce(async () => {
+      reqSwapAdapter.magpie.adapter = {
+        describeCapabilities: base.describeCapabilities,
+        exportMemories: async () => {
+          swappedCalled++;
+          return {
+            schemaVersion: 1,
+            logicalId: 'swap-a',
+            mergeSemantics: 'scoped-non-destructive',
+            items: [],
+          };
+        },
+      };
+      return {
+        isolated: true,
+        exportWithoutSecrets: true,
+        exportWithoutUsage: true,
+        exportWithoutSessionAuth: true,
+        splittableFromPublicLibrary: true,
+        importMergeSemantics: 'scoped-non-destructive',
+      };
+    });
+    const rA = await memoryExport(reqSwapAdapter as Scope);
+    expect(rA.status).toBe('blocked');
+    expect(rA.entries).toEqual([]);
+    expect(rA.blockedSources[0]?.reason).toBe('magpie-adapter-mutated');
+    expect(swappedCalled).toBe(0);
+    expect(base.exportMemories).not.toHaveBeenCalled();
+
+    // 场景 B：中途篡改 adapter.exportMemories 方法或扩大 requestedScopes（覆盖 collectSelection 入口）
+    let mutMethodCalled = 0;
+    const base2 = makeIsolatedMagpieAdapter(
+      [{ relativePath: 'facts/a.md', content: '# a\n', mediaType: 'text/markdown' }],
+      { supportedScopes: ['facts', 'notes'] },
+    );
+    const mutableScopes = ['facts'];
+    const reqMutScope: Scope = {
+      selectedSources: ['magpie-memory'],
+      magpie: { logicalId: 'swap-b', adapter: base2.adapter, requestedScopes: mutableScopes },
+    };
+    base2.describeCapabilities.mockImplementationOnce(async () => {
+      mutableScopes.push('notes');
+      base2.adapter.exportMemories = async () => {
+        mutMethodCalled++;
+        return {
+          schemaVersion: 1,
+          logicalId: 'swap-b',
+          mergeSemantics: 'scoped-non-destructive',
+          items: [],
+        };
+      };
+      return {
+        isolated: true,
+        exportWithoutSecrets: true,
+        exportWithoutUsage: true,
+        exportWithoutSessionAuth: true,
+        splittableFromPublicLibrary: true,
+        importMergeSemantics: 'scoped-non-destructive',
+        supportedScopes: ['facts', 'notes'],
+      };
+    });
+    const rB = await collectSelection(reqMutScope);
+    expect(rB.status).toBe('blocked');
+    expect(rB.entries).toEqual([]);
+    expect(rB.blockedSources[0]?.reason).toBe('magpie-adapter-mutated');
+    expect(mutMethodCalled).toBe(0);
+  });
+
+  it('D2-10：缺失或非字符串 logicalId 与多余键在双入口均在导出前阻断且导出调用为 0', async () => {
+    const a1 = makeIsolatedMagpieAdapter([
+      { relativePath: 'notes/a.md', content: '# a\n', mediaType: 'text/markdown' },
+    ]);
+    const missingIdScope = {
+      selectedSources: ['magpie-memory'],
+      magpie: { adapter: a1.adapter },
+    } as unknown as Scope;
+
+    const rMem = await memoryExport(missingIdScope);
+    const rCol = await collectSelection(missingIdScope);
+    expect(a1.describeCapabilities).not.toHaveBeenCalled();
+    expect(a1.exportMemories).not.toHaveBeenCalled();
+    expect(rMem.status).toBe('blocked');
+    expect(rMem.entries).toEqual([]);
+    expect(rMem.blockedSources[0]?.reason).toBe('magpie-payload-invalid');
+    expect(rCol.status).toBe('blocked');
+    expect(rCol.entries).toEqual([]);
+    expect(rCol.blockedSources[0]?.reason).toBe('magpie-payload-invalid');
+
+    // memoryExport 对 magpie 块多余未声明字段同样拒绝
+    const extraKeyScope = {
+      selectedSources: ['magpie-memory'],
+      magpie: { logicalId: 'mg-extra', adapter: a1.adapter, apiKey: 'SECRET' },
+    } as unknown as Scope;
+    await expect(memoryExport(extraKeyScope)).rejects.toMatchObject({ code: 'invalid-scope' });
+    expect(a1.exportMemories).not.toHaveBeenCalled();
+  });
+
+  it('Magpie 合成合并语义行为验证：仅声明文字但合并行为破坏本地数据时在导出前阻断，合规替身通过并标已证实', async () => {
+    // 1. 口头声明非破坏性合并，但探针暴露试图覆写双改冲突 -> 导出前阻断
+    const dishonest = makeIsolatedMagpieAdapter([
+      { relativePath: 'notes/a.md', content: '# a\n', mediaType: 'text/markdown' },
+    ]);
+    const dishonestAdapter = {
+      ...dishonest.adapter,
+      verifyMergeSemantics: vi.fn(async () => ({
+        unchanged: 'update-from-remote',
+        localOnly: 'preserve-local',
+        bothModified: 'overwrite-local',
+        remoteDeleted: 'preserve-local-mark-deleted',
+      })),
+    };
+    const rBad = await memoryExport({
+      selectedSources: ['magpie-memory'],
+      magpie: { logicalId: 'bad-merge', adapter: dishonestAdapter },
+    });
+    expect(dishonestAdapter.verifyMergeSemantics).toHaveBeenCalledOnce();
+    expect(dishonest.exportMemories).not.toHaveBeenCalled();
+    expect(rBad.status).toBe('blocked');
+    expect(rBad.entries).toEqual([]);
+    expect(rBad.blockedSources[0]?.reason).toBe('magpie-merge-semantics-unverified');
+
+    // 2. 探针行为完全满足非破坏性按来源合并约束 -> 导出通过并记录 mergeContractVerified: true
+    const honest = makeIsolatedMagpieAdapter([
+      { relativePath: 'notes/a.md', content: '# ok\n', mediaType: 'text/markdown' },
+    ]);
+    const honestAdapter = {
+      ...honest.adapter,
+      verifyMergeSemantics: vi.fn(async () => ({
+        unchanged: 'update-from-remote',
+        localOnly: 'preserve-local',
+        bothModified: 'preserve-both-mark-conflict',
+        remoteDeleted: 'preserve-local-mark-deleted',
+      })),
+    };
+    const rOk = await collectSelection({
+      selectedSources: ['magpie-memory'],
+      magpie: { logicalId: 'good-merge', adapter: honestAdapter },
+    });
+    expect(honestAdapter.verifyMergeSemantics).toHaveBeenCalledOnce();
+    expect(honest.exportMemories).toHaveBeenCalledOnce();
+    expect(rOk.status).toBe('ready');
+    expect(rOk.manifest.sourceSummaries).toEqual([
+      expect.objectContaining({
+        source: 'magpie-memory',
+        logicalId: 'good-merge',
+        mergeSemantics: 'scoped-non-destructive',
+        mergeContractVerified: true,
+      }),
+    ]);
   });
 });

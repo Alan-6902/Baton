@@ -2,13 +2,18 @@ import type { PortableSet, Scope } from './sources.js';
 
 import { createHash } from 'node:crypto';
 import { extname } from 'node:path';
-import { assertSafeRelativePath, LOGICAL_ID_PATTERN } from './obsidian.js';
+import { assertSafeRelativePath, isValidLogicalId } from './obsidian.js';
 export const MAGPIE_MERGE_SEMANTICS = [
   'scoped-non-destructive',
   'preserve-local-mark-conflict',
 ] as const;
 
 export type MagpieMergeSemantics = (typeof MAGPIE_MERGE_SEMANTICS)[number];
+
+export interface MagpieMergeProbe {
+  readonly logicalId: string;
+  readonly scenarios: readonly ['unchanged', 'localOnly', 'bothModified', 'remoteDeleted'];
+}
 
 export interface MagpieMemoryCapabilities {
   readonly isolated: boolean;
@@ -17,6 +22,7 @@ export interface MagpieMemoryCapabilities {
   readonly exportWithoutSessionAuth: boolean;
   readonly splittableFromPublicLibrary: boolean;
   readonly importMergeSemantics: string;
+  readonly supportedScopes?: readonly string[];
 }
 
 export interface MagpieMemoryExportRequest {
@@ -27,6 +33,7 @@ export interface MagpieMemoryExportRequest {
 export interface MagpieMemoryAdapter {
   describeCapabilities: () => Promise<unknown> | unknown;
   exportMemories: (request: MagpieMemoryExportRequest) => Promise<unknown> | unknown;
+  verifyMergeSemantics?: (probe: MagpieMergeProbe) => Promise<unknown> | unknown;
 }
 
 export interface MagpieMemorySelection {
@@ -35,8 +42,18 @@ export interface MagpieMemorySelection {
   readonly adapter?: unknown;
 }
 
+export class MagpieScopeError extends Error {
+  readonly code: 'invalid-scope' | 'forbidden-source';
+
+  constructor(code: 'invalid-scope' | 'forbidden-source') {
+    super(code);
+    this.name = 'KnowledgeSelectionError';
+    this.code = code;
+  }
+}
+
 export const DEFAULT_MAGPIE_MAX_ITEM_BYTES = 2 * 1024 * 1024;
-const MAX_JSON_INSPECT_DEPTH = 32;
+const MAX_JSON_INSPECT_DEPTH = 8;
 
 const ALLOWED_CAPABILITY_KEYS = new Set<string>([
   'isolated',
@@ -45,6 +62,7 @@ const ALLOWED_CAPABILITY_KEYS = new Set<string>([
   'exportWithoutSessionAuth',
   'splittableFromPublicLibrary',
   'importMergeSemantics',
+  'supportedScopes',
 ]);
 
 const ALLOWED_PAYLOAD_KEYS = new Set<string>([
@@ -56,42 +74,62 @@ const ALLOWED_PAYLOAD_KEYS = new Set<string>([
 
 const ALLOWED_ITEM_KEYS = new Set<string>(['relativePath', 'content', 'mediaType']);
 
-const FORBIDDEN_FIELD_KEYS = new Set<string>([
-  'apikey',
-  'token',
-  'secret',
-  'cookie',
-  'password',
-  'passwd',
-  'credential',
-  'credentials',
-  'session',
-  'sessiontoken',
-  'auth',
-  'authorization',
-  'usage',
-  'tokensused',
-  'cost',
-  'account',
-  'email',
-  'localpath',
-  'rootpath',
-  'rootbindingid',
-  'deviceid',
-  'port',
-  'trust',
-  'trusted',
-  'mcpservers',
-  'skills',
-  'hostconfig',
-  'oauth',
-  'privatekey',
-  'keychain',
-  'accesskey',
+const ALLOWED_MAGPIE_SELECTION_KEYS = new Set<string>([
+  'logicalId',
+  'requestedScopes',
+  'adapter',
 ]);
 
+const ALLOWED_STANDALONE_SCOPE_KEYS = new Set<string>([
+  'selectedSources',
+  'personalMemory',
+  'projectMemory',
+  'obsidian',
+  'magpie',
+  'portableConfig',
+  'limits',
+]);
+
+// 可证明安全的合成记忆 JSON 字段白名单（非黑名单；任何未知或混合敏感键整体拒收，不猜测脱敏）
+export const ALLOWED_SAFE_MEMORY_JSON_KEYS = new Set<string>([
+  'lang',
+  'locale',
+  'style',
+  'tone',
+  'format',
+  'theme',
+  'timezone',
+  'preferences',
+  'title',
+  'summary',
+  'topic',
+  'category',
+  'tags',
+  'notes',
+  'facts',
+  'entries',
+  'items',
+  'content',
+  'description',
+  'kind',
+  'version',
+  'schemaVersion',
+  'createdAt',
+  'updatedAt',
+]);
+
+const EXPECTED_MERGE_BEHAVIOR: Readonly<Record<string, string>> = Object.freeze({
+  unchanged: 'update-from-remote',
+  localOnly: 'preserve-local',
+  bothModified: 'preserve-both-mark-conflict',
+  remoteDeleted: 'preserve-local-mark-deleted',
+});
+
 const ABSOLUTE_PATH_VALUE_PATTERN =
-  /^(\/Users\/|\/home\/|\/private\/|\/var\/|\/etc\/|\/opt\/|\/Applications\/|[A-Za-z]:\\)/;
+  /^(\/Users\/|\/home\/|\/private\/|\/var\/|\/etc\/|\/opt\/|\/Applications\/|~\/|[A-Za-z]:\\)/;
+
+const SECRET_VALUE_PREFIX_PATTERN =
+  /^(sk-|ghp_|gho_|github_pat_|Bearer\s+|eyJ[A-Za-z0-9_-]+\.|-----BEGIN\s)/;
 
 export interface MagpieCandidateRecord {
   readonly source: 'magpie-memory';
@@ -109,6 +147,7 @@ export type MagpieExportOutcome =
       readonly ok: true;
       readonly logicalId: string;
       readonly mergeSemantics: MagpieMergeSemantics;
+      readonly mergeContractVerified: boolean;
       readonly candidates: readonly MagpieCandidateRecord[];
     }
   | {
@@ -124,6 +163,9 @@ export type MagpieExportOutcome =
           | 'magpie-capability-unclean'
           | 'magpie-unsplittable'
           | 'magpie-merge-semantics-unverified'
+          | 'magpie-scope-unsupported'
+          | 'magpie-payload-scope-violation'
+          | 'magpie-adapter-mutated'
           | 'magpie-payload-invalid'
           | 'magpie-payload-forbidden-fields'
           | 'magpie-payload-mismatch'
@@ -139,31 +181,41 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function normalizedKeyName(key: string): string {
-  return key.replace(/[-_]/g, '').toLowerCase();
+function isSafeWhitelistedMemoryJson(value: unknown, depth = 0): boolean {
+  if (depth > MAX_JSON_INSPECT_DEPTH) {
+    return false;
+  }
+  if (value === null || typeof value === 'boolean') {
+    return true;
+  }
+  if (typeof value === 'number') {
+    return Number.isFinite(value);
+  }
+  if (typeof value === 'string') {
+    if (ABSOLUTE_PATH_VALUE_PATTERN.test(value) || SECRET_VALUE_PREFIX_PATTERN.test(value)) {
+      return false;
+    }
+    return true;
+  }
+  if (Array.isArray(value)) {
+    return value.every(item => isSafeWhitelistedMemoryJson(item, depth + 1));
+  }
+  if (isPlainObject(value)) {
+    for (const key of Object.keys(value)) {
+      if (!ALLOWED_SAFE_MEMORY_JSON_KEYS.has(key)) {
+        return false;
+      }
+      if (!isSafeWhitelistedMemoryJson(value[key], depth + 1)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
 }
 
 export function containsForbiddenJsonData(value: unknown, depth = 0): boolean {
-  if (depth > MAX_JSON_INSPECT_DEPTH) {
-    return true;
-  }
-  if (typeof value === 'string') {
-    return ABSOLUTE_PATH_VALUE_PATTERN.test(value);
-  }
-  if (Array.isArray(value)) {
-    return value.some(item => containsForbiddenJsonData(item, depth + 1));
-  }
-  if (typeof value === 'object' && value !== null) {
-    for (const key of Object.keys(value)) {
-      if (FORBIDDEN_FIELD_KEYS.has(normalizedKeyName(key))) {
-        return true;
-      }
-      if (containsForbiddenJsonData((value as Record<string, unknown>)[key], depth + 1)) {
-        return true;
-      }
-    }
-  }
-  return false;
+  return !isSafeWhitelistedMemoryJson(value, depth);
 }
 
 function isValidMergeSemantics(value: unknown): value is MagpieMergeSemantics {
@@ -173,10 +225,47 @@ function isValidMergeSemantics(value: unknown): value is MagpieMergeSemantics {
   );
 }
 
+function parseScopePrefixList(raw: unknown): readonly string[] | null {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return null;
+  }
+  const normalized: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string' || item.length === 0) {
+      return null;
+    }
+    try {
+      const safe = assertSafeRelativePath(item, {
+        requireMarkdown: false,
+        rejectForbiddenSegments: true,
+      });
+      normalized.push(safe);
+    } catch {
+      return null;
+    }
+  }
+  return Object.freeze(normalized);
+}
+
+function scopeMatchesPrefix(relativePath: string, prefix: string): boolean {
+  return relativePath === prefix || relativePath.startsWith(`${prefix}/`);
+}
+
+function requestedScopesCoveredBy(
+  requested: readonly string[],
+  supported: readonly string[],
+): boolean {
+  return requested.every(req => supported.some(sup => scopeMatchesPrefix(req, sup)));
+}
+
 function validateCapabilities(
   raw: unknown,
 ):
-  | { readonly ok: true; readonly mergeSemantics: MagpieMergeSemantics }
+  | {
+      readonly ok: true;
+      readonly mergeSemantics: MagpieMergeSemantics;
+      readonly supportedScopes?: readonly string[];
+    }
   | {
       readonly ok: false;
       readonly reason:
@@ -210,7 +299,28 @@ function validateCapabilities(
   if (!isValidMergeSemantics(raw.importMergeSemantics)) {
     return { ok: false, reason: 'magpie-merge-semantics-unverified' };
   }
-  return { ok: true, mergeSemantics: raw.importMergeSemantics };
+  let supportedScopes: readonly string[] | undefined;
+  if (raw.supportedScopes !== undefined) {
+    const parsedScopes = parseScopePrefixList(raw.supportedScopes);
+    if (parsedScopes === null) {
+      return { ok: false, reason: 'magpie-capability-unclean' };
+    }
+    supportedScopes = parsedScopes;
+  }
+  return { ok: true, mergeSemantics: raw.importMergeSemantics, supportedScopes };
+}
+
+function isValidMergeProbeOutcome(raw: unknown): boolean {
+  if (!isPlainObject(raw)) return false;
+  const keys = Object.keys(raw);
+  const expectedKeys = Object.keys(EXPECTED_MERGE_BEHAVIOR);
+  if (keys.length !== expectedKeys.length) return false;
+  for (const key of expectedKeys) {
+    if (raw[key] !== EXPECTED_MERGE_BEHAVIOR[key]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function isIsolatedMemoryAdapter(adapter: unknown): adapter is MagpieMemoryAdapter {
@@ -235,13 +345,14 @@ function digestBytes(bytes: Uint8Array): string {
 export async function exportMagpieCandidates(
   selection: MagpieMemorySelection | undefined,
   maxItemBytes = DEFAULT_MAGPIE_MAX_ITEM_BYTES,
+  getCurrentSelection?: () => unknown,
 ): Promise<MagpieExportOutcome> {
   const safeLogicalId =
-    selection && typeof selection.logicalId === 'string' && LOGICAL_ID_PATTERN.test(selection.logicalId)
+    selection && isValidLogicalId(selection.logicalId)
       ? selection.logicalId
       : 'magpie-unconfigured';
 
-  if (!selection || selection.adapter === undefined || selection.adapter === null) {
+  if (!selection || !isPlainObject(selection) || selection.adapter === undefined || selection.adapter === null) {
     return {
       ok: false,
       blocked: {
@@ -252,7 +363,8 @@ export async function exportMagpieCandidates(
     };
   }
 
-  if (!LOGICAL_ID_PATTERN.test(selection.logicalId)) {
+  // 显式核验字符串类型与格式，避免 RegExp.test(undefined) 隐式转换放行
+  if (!isValidLogicalId(selection.logicalId)) {
     return {
       ok: false,
       blocked: {
@@ -263,27 +375,95 @@ export async function exportMagpieCandidates(
     };
   }
 
-  if (!isIsolatedMemoryAdapter(selection.adapter)) {
+  // 固定选择身份、适配器与方法句柄快照，防止异步检查前后篡改或替换未核验对象
+  const logicalId = selection.logicalId;
+  const rawAdapter = selection.adapter;
+  if (!isIsolatedMemoryAdapter(rawAdapter)) {
     return {
       ok: false,
       blocked: {
         source: 'magpie-memory',
-        logicalId: selection.logicalId,
+        logicalId,
         reason: 'magpie-invalid-adapter',
       },
     };
   }
 
+  let frozenRequestedScopes: readonly string[] | undefined;
+  const hadRequestedScopes = selection.requestedScopes !== undefined;
+  if (hadRequestedScopes) {
+    const parsedReqScopes = parseScopePrefixList(selection.requestedScopes);
+    if (parsedReqScopes === null) {
+      return {
+        ok: false,
+        blocked: {
+          source: 'magpie-memory',
+          logicalId,
+          reason: 'magpie-scope-unsupported',
+        },
+      };
+    }
+    frozenRequestedScopes = parsedReqScopes;
+  }
+
+  const describeFn = rawAdapter.describeCapabilities;
+  const exportFn = rawAdapter.exportMemories;
+  const verifyMergeFn =
+    typeof rawAdapter.verifyMergeSemantics === 'function'
+      ? rawAdapter.verifyMergeSemantics
+      : undefined;
+
+  const isSnapshotIntact = (): boolean => {
+    if (getCurrentSelection && getCurrentSelection() !== selection) return false;
+    if (selection.adapter !== rawAdapter) return false;
+    if (selection.logicalId !== logicalId) return false;
+    if (rawAdapter.describeCapabilities !== describeFn) return false;
+    if (rawAdapter.exportMemories !== exportFn) return false;
+    if (
+      (verifyMergeFn === undefined && rawAdapter.verifyMergeSemantics !== undefined) ||
+      (verifyMergeFn !== undefined && rawAdapter.verifyMergeSemantics !== verifyMergeFn)
+    ) {
+      return false;
+    }
+    if (!hadRequestedScopes) {
+      if (selection.requestedScopes !== undefined) return false;
+    } else {
+      const currentScopes = selection.requestedScopes;
+      if (
+        !Array.isArray(currentScopes) ||
+        !frozenRequestedScopes ||
+        currentScopes.length !== frozenRequestedScopes.length
+      ) {
+        return false;
+      }
+      for (let i = 0; i < frozenRequestedScopes.length; i++) {
+        if (currentScopes[i] !== frozenRequestedScopes[i]) return false;
+      }
+    }
+    return true;
+  };
+
   let rawCapabilities: unknown;
   try {
-    rawCapabilities = await selection.adapter.describeCapabilities();
+    rawCapabilities = await describeFn.call(rawAdapter);
   } catch {
     return {
       ok: false,
       blocked: {
         source: 'magpie-memory',
-        logicalId: selection.logicalId,
+        logicalId,
         reason: 'magpie-export-failed',
+      },
+    };
+  }
+
+  if (!isSnapshotIntact()) {
+    return {
+      ok: false,
+      blocked: {
+        source: 'magpie-memory',
+        logicalId,
+        reason: 'magpie-adapter-mutated',
       },
     };
   }
@@ -294,25 +474,104 @@ export async function exportMagpieCandidates(
       ok: false,
       blocked: {
         source: 'magpie-memory',
-        logicalId: selection.logicalId,
+        logicalId,
         reason: capCheck.reason,
       },
     };
   }
 
+  // 若请求了子范围，能力契约必须明确声明支持且覆盖所选子范围，否则在导出前阻断
+  if (frozenRequestedScopes !== undefined) {
+    if (
+      !capCheck.supportedScopes ||
+      !requestedScopesCoveredBy(frozenRequestedScopes, capCheck.supportedScopes)
+    ) {
+      return {
+        ok: false,
+        blocked: {
+          source: 'magpie-memory',
+          logicalId,
+          reason: 'magpie-scope-unsupported',
+        },
+      };
+    }
+  }
+
+  // 若受控替身提供合成合并行为探针，在导出前实证非破坏性合并语义
+  let mergeContractVerified = false;
+  if (verifyMergeFn !== undefined) {
+    let probeResult: unknown;
+    try {
+      const probe: MagpieMergeProbe = Object.freeze({
+        logicalId,
+        scenarios: Object.freeze([
+          'unchanged',
+          'localOnly',
+          'bothModified',
+          'remoteDeleted',
+        ] as const),
+      });
+      probeResult = await verifyMergeFn.call(rawAdapter, probe);
+    } catch {
+      return {
+        ok: false,
+        blocked: {
+          source: 'magpie-memory',
+          logicalId,
+          reason: 'magpie-merge-semantics-unverified',
+        },
+      };
+    }
+    if (!isSnapshotIntact()) {
+      return {
+        ok: false,
+        blocked: {
+          source: 'magpie-memory',
+          logicalId,
+          reason: 'magpie-adapter-mutated',
+        },
+      };
+    }
+    if (!isValidMergeProbeOutcome(probeResult)) {
+      return {
+        ok: false,
+        blocked: {
+          source: 'magpie-memory',
+          logicalId,
+          reason: 'magpie-merge-semantics-unverified',
+        },
+      };
+    }
+    mergeContractVerified = true;
+  }
+
   let rawPayload: unknown;
   try {
-    rawPayload = await selection.adapter.exportMemories({
-      logicalId: selection.logicalId,
-      requestedScopes: selection.requestedScopes,
-    });
+    rawPayload = await exportFn.call(
+      rawAdapter,
+      Object.freeze({
+        logicalId,
+        requestedScopes: frozenRequestedScopes,
+      }),
+    );
   } catch {
     return {
       ok: false,
       blocked: {
         source: 'magpie-memory',
-        logicalId: selection.logicalId,
+        logicalId,
         reason: 'magpie-export-failed',
+      },
+    };
+  }
+
+  if (!isSnapshotIntact()) {
+    return {
+      ok: false,
+      blocked: {
+        source: 'magpie-memory',
+        logicalId,
+        reason: 'magpie-adapter-mutated',
       },
     };
   }
@@ -322,7 +581,7 @@ export async function exportMagpieCandidates(
       ok: false,
       blocked: {
         source: 'magpie-memory',
-        logicalId: selection.logicalId,
+        logicalId,
         reason: 'magpie-payload-invalid',
       },
     };
@@ -334,7 +593,7 @@ export async function exportMagpieCandidates(
         ok: false,
         blocked: {
           source: 'magpie-memory',
-          logicalId: selection.logicalId,
+          logicalId,
           reason: 'magpie-payload-forbidden-fields',
         },
       };
@@ -346,26 +605,27 @@ export async function exportMagpieCandidates(
       ok: false,
       blocked: {
         source: 'magpie-memory',
-        logicalId: selection.logicalId,
+        logicalId,
         reason: 'magpie-payload-invalid',
       },
     };
   }
 
   if (
-    rawPayload.logicalId !== selection.logicalId ||
+    rawPayload.logicalId !== logicalId ||
     rawPayload.mergeSemantics !== capCheck.mergeSemantics
   ) {
     return {
       ok: false,
       blocked: {
         source: 'magpie-memory',
-        logicalId: selection.logicalId,
+        logicalId,
         reason: 'magpie-payload-mismatch',
       },
     };
   }
 
+  const enforcedScopes = frozenRequestedScopes ?? capCheck.supportedScopes;
   const candidates: MagpieCandidateRecord[] = [];
   for (const item of rawPayload.items) {
     if (!isPlainObject(item)) {
@@ -373,7 +633,7 @@ export async function exportMagpieCandidates(
         ok: false,
         blocked: {
           source: 'magpie-memory',
-          logicalId: selection.logicalId,
+          logicalId,
           reason: 'magpie-payload-invalid',
         },
       };
@@ -384,7 +644,7 @@ export async function exportMagpieCandidates(
           ok: false,
           blocked: {
             source: 'magpie-memory',
-            logicalId: selection.logicalId,
+            logicalId,
             reason: 'magpie-payload-forbidden-fields',
           },
         };
@@ -399,7 +659,7 @@ export async function exportMagpieCandidates(
         ok: false,
         blocked: {
           source: 'magpie-memory',
-          logicalId: selection.logicalId,
+          logicalId,
           reason: 'magpie-payload-invalid',
         },
       };
@@ -416,8 +676,22 @@ export async function exportMagpieCandidates(
         ok: false,
         blocked: {
           source: 'magpie-memory',
-          logicalId: selection.logicalId,
+          logicalId,
           reason: 'magpie-payload-invalid',
+        },
+      };
+    }
+
+    if (
+      enforcedScopes !== undefined &&
+      !enforcedScopes.some(prefix => scopeMatchesPrefix(safePath, prefix))
+    ) {
+      return {
+        ok: false,
+        blocked: {
+          source: 'magpie-memory',
+          logicalId,
+          reason: 'magpie-payload-scope-violation',
         },
       };
     }
@@ -431,7 +705,7 @@ export async function exportMagpieCandidates(
         ok: false,
         blocked: {
           source: 'magpie-memory',
-          logicalId: selection.logicalId,
+          logicalId,
           reason: 'magpie-payload-invalid',
         },
       };
@@ -446,17 +720,17 @@ export async function exportMagpieCandidates(
           ok: false,
           blocked: {
             source: 'magpie-memory',
-            logicalId: selection.logicalId,
+            logicalId,
             reason: 'magpie-payload-invalid',
           },
         };
       }
-      if (containsForbiddenJsonData(parsedJson)) {
+      if (!isSafeWhitelistedMemoryJson(parsedJson)) {
         return {
           ok: false,
           blocked: {
             source: 'magpie-memory',
-            logicalId: selection.logicalId,
+            logicalId,
             reason: 'magpie-payload-forbidden-fields',
           },
         };
@@ -469,7 +743,7 @@ export async function exportMagpieCandidates(
         ok: false,
         blocked: {
           source: 'magpie-memory',
-          logicalId: selection.logicalId,
+          logicalId,
           reason: 'magpie-payload-invalid',
         },
       };
@@ -477,7 +751,7 @@ export async function exportMagpieCandidates(
 
     candidates.push({
       source: 'magpie-memory',
-      logicalId: selection.logicalId,
+      logicalId,
       relativePath: safePath,
       kind: 'memory-record',
       mediaType: item.mediaType,
@@ -489,8 +763,9 @@ export async function exportMagpieCandidates(
 
   return {
     ok: true,
-    logicalId: selection.logicalId,
+    logicalId,
     mergeSemantics: capCheck.mergeSemantics,
+    mergeContractVerified,
     candidates,
   };
 }
@@ -711,6 +986,7 @@ function buildStandaloneMagpieSet(outcome: MagpieExportOutcome): PortableSet {
       entryCount: reconciled.entries.length,
       totalBytes: reconciled.totalBytes,
       mergeSemantics: outcome.mergeSemantics,
+      mergeContractVerified: outcome.mergeContractVerified,
     }),
   ]);
   const frozenConflicts = Object.freeze(reconciled.conflicts);
@@ -740,12 +1016,15 @@ function buildStandaloneMagpieSet(outcome: MagpieExportOutcome): PortableSet {
 }
 
 export async function memoryExport(scope: Scope): Promise<PortableSet> {
-  if (
-    typeof scope !== 'object' ||
-    scope === null ||
-    !Array.isArray(scope.selectedSources) ||
-    !scope.selectedSources.includes('magpie-memory')
-  ) {
+  if (!isPlainObject(scope)) {
+    throw new MagpieScopeError('invalid-scope');
+  }
+  for (const key of Object.keys(scope)) {
+    if (!ALLOWED_STANDALONE_SCOPE_KEYS.has(key)) {
+      throw new MagpieScopeError('forbidden-source');
+    }
+  }
+  if (!Array.isArray(scope.selectedSources) || !scope.selectedSources.includes('magpie-memory')) {
     return buildStandaloneMagpieSet({
       ok: false,
       blocked: {
@@ -755,12 +1034,22 @@ export async function memoryExport(scope: Scope): Promise<PortableSet> {
       },
     });
   }
+  if (scope.magpie !== undefined) {
+    if (!isPlainObject(scope.magpie)) {
+      throw new MagpieScopeError('invalid-scope');
+    }
+    for (const key of Object.keys(scope.magpie)) {
+      if (!ALLOWED_MAGPIE_SELECTION_KEYS.has(key)) {
+        throw new MagpieScopeError('invalid-scope');
+      }
+    }
+  }
   const maxBytes =
     typeof scope.limits?.maxMarkdownBytes === 'number' &&
     Number.isInteger(scope.limits.maxMarkdownBytes) &&
     scope.limits.maxMarkdownBytes > 0
       ? scope.limits.maxMarkdownBytes
       : DEFAULT_MAGPIE_MAX_ITEM_BYTES;
-  const outcome = await exportMagpieCandidates(scope.magpie, maxBytes);
+  const outcome = await exportMagpieCandidates(scope.magpie, maxBytes, () => scope.magpie);
   return buildStandaloneMagpieSet(outcome);
 }

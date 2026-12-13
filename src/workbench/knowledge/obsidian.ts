@@ -244,12 +244,157 @@ function isErrnoCode(error: unknown, ...codes: string[]): boolean {
   );
 }
 
+export function isValidLogicalId(value: unknown): value is string {
+  return typeof value === 'string' && LOGICAL_ID_PATTERN.test(value);
+}
+
+const ROOT_CLI_PRIVATE_SEGMENTS = new Set<string>([
+  '.claude',
+  '.codex',
+  '.cursor',
+  '.kiro',
+  '.pi',
+  '.gemini',
+  '.agents',
+  '.serena',
+  '.baton',
+  '.superpowers',
+]);
+
+const ROOT_CLI_MULTI_SEGMENTS: readonly (readonly string[])[] = [
+  ['.local', 'state', 'baton'],
+  ['.config', 'baton'],
+  ['.config', 'magpie'],
+  ['.local', 'share', 'serena-native'],
+];
+
+const ROOT_FORBIDDEN_ANCESTOR_SEGMENTS = new Set<string>([
+  '.obsidian',
+  '.trash',
+  '.git',
+  '.hg',
+  '.svn',
+  '.private',
+  '.secrets',
+  '.ssh',
+  '.gnupg',
+  '.aws',
+  '.kube',
+  '.keychain',
+  '.cache',
+  'cache',
+  'caches',
+  '.tmp',
+  'plugins',
+  '.plugins',
+  'node_modules',
+  '__pycache__',
+]);
+
+export function findForbiddenAncestorKind(
+  absPath: string,
+): 'cli-private-history' | 'forbidden-directory' | null {
+  const segments = absPath
+    .split('/')
+    .filter(Boolean)
+    .map(s => s.toLowerCase());
+
+  for (const pattern of ROOT_CLI_MULTI_SEGMENTS) {
+    for (let i = 0; i <= segments.length - pattern.length; i++) {
+      let matched = true;
+      for (let j = 0; j < pattern.length; j++) {
+        if (segments[i + j] !== pattern[j]) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) return 'cli-private-history';
+    }
+  }
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
+    if (ROOT_CLI_PRIVATE_SEGMENTS.has(seg)) {
+      return 'cli-private-history';
+    }
+    if (ROOT_FORBIDDEN_ANCESTOR_SEGMENTS.has(seg)) {
+      return 'forbidden-directory';
+    }
+    // 放行合法系统临时根目录前缀 /tmp 与 /private/tmp，拒绝用户路径下名为 tmp 的缓存目录
+    if (seg === 'tmp') {
+      const isSystemTmpPrefix = i === 0 || (i === 1 && segments[0] === 'private');
+      if (!isSystemTmpPrefix) {
+        return 'forbidden-directory';
+      }
+    }
+  }
+  return null;
+}
+
+export function hasDirectorySyncMarkerSync(dirPath: string): boolean {
+  for (const marker of SYNC_MARKER_RELATIVE_PATHS) {
+    try {
+      lstatSync(join(dirPath, marker));
+      return true;
+    } catch (error) {
+      if (isErrnoCode(error, 'ENOENT', 'ENOTDIR')) {
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+function detectRelativeChainSyncOverlapSync(canonicalRoot: string, safeRelative: string): void {
+  const segments = safeRelative.split('/');
+  let cursor = canonicalRoot;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i]!;
+    const isLast = i === segments.length - 1;
+    cursor = join(cursor, seg);
+    let info;
+    try {
+      info = lstatSync(cursor);
+    } catch (error) {
+      if (isErrnoCode(error, 'ENOENT', 'ENOTDIR')) {
+        // 笔记或其父目录尚未落盘时，停止向下探测但不穿越任何未核验软链
+        return;
+      }
+      throw new ObsidianLinkError('invalid-binding');
+    }
+    if (info.isSymbolicLink()) {
+      throw new ObsidianLinkError('symlink-escape');
+    }
+    if (info.isDirectory()) {
+      if (hasDirectorySyncMarkerSync(cursor)) {
+        throw new ObsidianLinkError('duplicate-sync-conflict');
+      }
+    } else if (isLast) {
+      // 检查目标单文件同目录下的 iCloud 占位标记（单文件 lstat，不扫描兄弟目录）
+      const parentDir = join(cursor, '..');
+      try {
+        lstatSync(join(parentDir, `.${seg}.icloud`));
+        throw new ObsidianLinkError('duplicate-sync-conflict');
+      } catch (error) {
+        if (error instanceof ObsidianLinkError) throw error;
+        if (!isErrnoCode(error, 'ENOENT', 'ENOTDIR')) {
+          throw new ObsidianLinkError('duplicate-sync-conflict');
+        }
+      }
+    }
+  }
+}
+
 function validateOptionalRootPathSync(rootPath: string): string | undefined {
-  if (CONTROL_CHAR_PATTERN.test(rootPath) || !isAbsolute(rootPath)) {
+  if (CONTROL_CHAR_PATTERN.test(rootPath) || !isAbsolute(rootPath) || rootPath.includes('\\')) {
     throw new ObsidianLinkError('invalid-binding');
   }
   if (rootPath.split('/').some(seg => seg === '.' || seg === '..')) {
     throw new ObsidianLinkError('path-traversal');
+  }
+  if (findForbiddenAncestorKind(rootPath) !== null) {
+    throw new ObsidianLinkError('forbidden-path');
   }
   try {
     const info = lstatSync(rootPath);
@@ -262,6 +407,9 @@ function validateOptionalRootPathSync(rootPath: string): string | undefined {
     const real = realpathSync(rootPath);
     if (stripMacSystemPrivatePrefix(rootPath) !== stripMacSystemPrivatePrefix(real)) {
       throw new ObsidianLinkError('directory-alias');
+    }
+    if (findForbiddenAncestorKind(real) !== null) {
+      throw new ObsidianLinkError('forbidden-path');
     }
     return real;
   } catch (error) {
@@ -293,16 +441,8 @@ export function detectExistingSyncOverlapSync(
         }
       }
     }
-    for (const marker of SYNC_MARKER_RELATIVE_PATHS) {
-      try {
-        lstatSync(join(rootPath, marker));
-        return 'marker';
-      } catch (error) {
-        if (isErrnoCode(error, 'ENOENT', 'ENOTDIR')) {
-          continue;
-        }
-        return 'marker';
-      }
+    if (hasDirectorySyncMarkerSync(rootPath)) {
+      return 'marker';
     }
   }
   return null;
@@ -314,10 +454,11 @@ export function noteLink(binding: Binding, relative: string): URL {
     throw new ObsidianLinkError('invalid-binding');
   }
   const data = parsed.data;
-  if (!LOGICAL_ID_PATTERN.test(data.vaultId) || !isValidVaultName(data.vaultName)) {
+  if (!isValidLogicalId(data.vaultId) || !isValidVaultName(data.vaultName)) {
     throw new ObsidianLinkError('invalid-binding');
   }
-  if (data.trigger !== undefined && data.trigger !== 'user-action') {
+  // 仅允许显式用户动作构造笔记链接，省略或其他触发源均拒绝
+  if (data.trigger !== 'user-action') {
     throw new ObsidianLinkError('user-action-required');
   }
 
@@ -327,7 +468,7 @@ export function noteLink(binding: Binding, relative: string): URL {
   }
   if (data.existingSyncRoots) {
     for (const syncRoot of data.existingSyncRoots) {
-      if (CONTROL_CHAR_PATTERN.test(syncRoot) || !isAbsolute(syncRoot)) {
+      if (CONTROL_CHAR_PATTERN.test(syncRoot) || !isAbsolute(syncRoot) || syncRoot.includes('\\')) {
         throw new ObsidianLinkError('invalid-binding');
       }
     }
@@ -346,6 +487,10 @@ export function noteLink(binding: Binding, relative: string): URL {
     requireMarkdown: true,
     rejectForbiddenSegments: true,
   });
+
+  if (verifiedRoot !== undefined) {
+    detectRelativeChainSyncOverlapSync(verifiedRoot, safeRelative);
+  }
 
   const href = `${OBSIDIAN_URI_SCHEME}//${OBSIDIAN_URI_ACTION}?vault=${encodeURIComponent(data.vaultName)}&file=${encodeURIComponent(safeRelative)}`;
   const url = new URL(href);

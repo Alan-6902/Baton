@@ -4,9 +4,8 @@ import type { MagpieMemorySelection, MagpieMergeSemantics } from './magpie.js';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, readdir, realpath } from 'node:fs/promises';
-import { dirname, extname, isAbsolute, join } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join } from 'node:path';
 import { declaration as portableDeclarationSchema } from '../config/discover.js';
-import { readPrivateFile } from '../storage.js';
 import {
   DEFAULT_MAGPIE_MAX_ITEM_BYTES,
   exportMagpieCandidates,
@@ -17,8 +16,10 @@ import {
   bindingSchema,
   detectExistingSyncOverlapSync,
   EXISTING_SYNC_PROVIDERS,
+  findForbiddenAncestorKind,
+  hasDirectorySyncMarkerSync,
+  isValidLogicalId,
   isValidVaultName,
-  LOGICAL_ID_PATTERN,
   ObsidianLinkError,
   stripMacSystemPrivatePrefix,
 } from './obsidian.js';
@@ -69,6 +70,7 @@ export const EXCLUSION_REASONS = [
   'cli-private-history',
   'vcs-directory',
   'unsupported-attachment-type',
+  'attachment-type-mismatch',
   'attachment-too-large',
   'markdown-too-large',
   'hidden-machine-file',
@@ -92,6 +94,9 @@ export const BLOCKED_SOURCE_REASONS = [
   'magpie-capability-unclean',
   'magpie-unsplittable',
   'magpie-merge-semantics-unverified',
+  'magpie-scope-unsupported',
+  'magpie-payload-scope-violation',
+  'magpie-adapter-mutated',
   'magpie-payload-invalid',
   'magpie-payload-forbidden-fields',
   'magpie-payload-mismatch',
@@ -186,6 +191,7 @@ export interface SourceSummary {
   readonly entryCount: number;
   readonly totalBytes: number;
   readonly mergeSemantics?: MagpieMergeSemantics;
+  readonly mergeContractVerified?: boolean;
 }
 
 export interface Manifest {
@@ -314,12 +320,6 @@ const CLI_PRIVATE_DIRS = new Set<string>([
   '.superpowers',
 ]);
 
-const CLI_PRIVATE_MULTI_SEGMENTS: readonly (readonly string[])[] = [
-  ['.local', 'state', 'baton'],
-  ['.config', 'baton'],
-  ['.config', 'magpie'],
-  ['.local', 'share', 'serena-native'],
-];
 
 const HIDDEN_MACHINE_FILES = new Set<string>([
   '.ds_store',
@@ -388,29 +388,6 @@ function isHiddenMachineFile(name: string): boolean {
   return HIDDEN_MACHINE_EXTENSIONS.has(extname(lower));
 }
 
-function isCliPrivateHistoryPath(absPath: string): boolean {
-  const segments = absPath
-    .split('/')
-    .filter(Boolean)
-    .map(s => s.toLowerCase());
-  for (const seg of segments) {
-    if (CLI_PRIVATE_DIRS.has(seg)) return true;
-  }
-  for (const pattern of CLI_PRIVATE_MULTI_SEGMENTS) {
-    for (let i = 0; i <= segments.length - pattern.length; i++) {
-      let matched = true;
-      for (let j = 0; j < pattern.length; j++) {
-        if (segments[i + j] !== pattern[j]) {
-          matched = false;
-          break;
-        }
-      }
-      if (matched) return true;
-    }
-  }
-  return false;
-}
-
 function resolveLimits(limits: SelectionLimits | undefined): ResolvedLimits {
   if (limits === undefined) {
     return {
@@ -449,20 +426,17 @@ async function validateRootDirectory(
   if (!isAbsolute(rootPath)) {
     throw new KnowledgeSelectionError('invalid-scope', { source, logicalId });
   }
+  if (rootPath.includes('\\')) {
+    throw new KnowledgeSelectionError('path-traversal', { source, logicalId });
+  }
   const rawSegments = rootPath.split('/').filter(Boolean);
   if (rawSegments.some(s => s === '.' || s === '..')) {
     throw new KnowledgeSelectionError('path-traversal', { source, logicalId });
   }
-  if (isCliPrivateHistoryPath(rootPath)) {
-    throw new KnowledgeSelectionError('cli-private-history', { source, logicalId });
-  }
-  const leaf = rawSegments[rawSegments.length - 1];
-  if (leaf && classifyExcludedDirectory(leaf) !== null) {
-    const reason = classifyExcludedDirectory(leaf);
-    throw new KnowledgeSelectionError(
-      reason === 'cli-private-history' ? 'cli-private-history' : 'forbidden-directory',
-      { source, logicalId },
-    );
+  // 读取目录或 lstat 之前，先沿全祖先链检查禁区与 CLI 私有历史目录
+  const ancestorKind = findForbiddenAncestorKind(rootPath);
+  if (ancestorKind !== null) {
+    throw new KnowledgeSelectionError(ancestorKind, { source, logicalId });
   }
 
   let info;
@@ -482,8 +456,9 @@ async function validateRootDirectory(
   if (stripMacSystemPrivatePrefix(rootPath) !== stripMacSystemPrivatePrefix(canonical)) {
     throw new KnowledgeSelectionError('directory-alias', { source, logicalId });
   }
-  if (isCliPrivateHistoryPath(canonical)) {
-    throw new KnowledgeSelectionError('cli-private-history', { source, logicalId });
+  const canonicalAncestorKind = findForbiddenAncestorKind(canonical);
+  if (canonicalAncestorKind !== null) {
+    throw new KnowledgeSelectionError(canonicalAncestorKind, { source, logicalId });
   }
   return canonical;
 }
@@ -646,12 +621,7 @@ async function collectMarkdownMemories(
     throw new KnowledgeSelectionError('invalid-scope', { source });
   }
   for (const sel of selections) {
-    if (
-      !isPlainRecord(sel) ||
-      typeof sel.logicalId !== 'string' ||
-      !LOGICAL_ID_PATTERN.test(sel.logicalId) ||
-      typeof sel.rootPath !== 'string'
-    ) {
+    if (!isPlainRecord(sel) || !isValidLogicalId(sel.logicalId) || typeof sel.rootPath !== 'string') {
       throw new KnowledgeSelectionError('invalid-scope', { source });
     }
     assertOnlyAllowedKeys(sel, ALLOWED_MARKDOWN_SEL_KEYS, source);
@@ -733,6 +703,87 @@ interface CollectContext {
   readonly oversized: OversizedAttachment[];
 }
 
+const PRIVATE_FILE_REQUIRED_MODE = 0o600;
+const DEFAULT_MAX_PORTABLE_CONFIG_BYTES = 256 * 1024;
+const UTF8_STRICT_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+function hasPrefixBytes(bytes: Uint8Array, prefix: readonly number[]): boolean {
+  if (bytes.byteLength < prefix.length) return false;
+  for (let i = 0; i < prefix.length; i++) {
+    if (bytes[i] !== prefix[i]) return false;
+  }
+  return true;
+}
+
+function hasAsciiAt(bytes: Uint8Array, offset: number, ascii: string): boolean {
+  if (bytes.byteLength < offset + ascii.length) return false;
+  for (let i = 0; i < ascii.length; i++) {
+    if (bytes[offset + i] !== ascii.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function isValidUtf8TextWithoutNul(bytes: Uint8Array): boolean {
+  for (let i = 0; i < bytes.byteLength; i++) {
+    if (bytes[i] === 0x00) return false;
+  }
+  try {
+    UTF8_STRICT_DECODER.decode(bytes);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function matchesDeclaredMediaType(mediaType: string, bytes: Uint8Array): boolean {
+  switch (mediaType) {
+    case 'image/png':
+      return hasPrefixBytes(bytes, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    case 'image/jpeg':
+      return hasPrefixBytes(bytes, [0xff, 0xd8, 0xff]);
+    case 'image/gif':
+      return hasAsciiAt(bytes, 0, 'GIF87a') || hasAsciiAt(bytes, 0, 'GIF89a');
+    case 'image/webp':
+      return bytes.byteLength >= 12 && hasAsciiAt(bytes, 0, 'RIFF') && hasAsciiAt(bytes, 8, 'WEBP');
+    case 'application/pdf':
+      return hasAsciiAt(bytes, 0, '%PDF-');
+    case 'audio/mpeg':
+      return (
+        hasAsciiAt(bytes, 0, 'ID3') ||
+        (bytes.byteLength >= 2 && bytes[0] === 0xff && (bytes[1]! & 0xe0) === 0xe0)
+      );
+    case 'audio/mp4':
+      return bytes.byteLength >= 12 && hasAsciiAt(bytes, 4, 'ftyp');
+    case 'audio/wav':
+      return bytes.byteLength >= 12 && hasAsciiAt(bytes, 0, 'RIFF') && hasAsciiAt(bytes, 8, 'WAVE');
+    case 'text/markdown':
+    case 'text/plain':
+    case 'text/csv':
+      return isValidUtf8TextWithoutNul(bytes);
+    default:
+      return false;
+  }
+}
+
+function assertPortableEntryName(
+  name: string,
+  source: 'personal-memory' | 'project-memory' | 'obsidian',
+  logicalId: string,
+  relativePath: string,
+): void {
+  if (
+    name.length === 0 ||
+    name === '.' ||
+    name === '..' ||
+    name.includes('\\') ||
+    name.includes('/') ||
+    CONTROL_CHAR_PATTERN.test(name) ||
+    WINDOWS_DRIVE_PATTERN.test(name)
+  ) {
+    throw new KnowledgeSelectionError('path-traversal', { source, logicalId, relativePath });
+  }
+}
+
 async function collectRegularFile(
   absPath: string,
   relPath: string,
@@ -741,6 +792,7 @@ async function collectRegularFile(
   ctx: CollectContext,
 ): Promise<void> {
   const fileName = relPath.split('/').pop() ?? relPath;
+  assertPortableEntryName(fileName, source, logicalId, relPath);
   if (isInlineSyncMarkerName(fileName)) {
     throw new KnowledgeSelectionError('duplicate-sync-conflict', {
       source,
@@ -817,6 +869,16 @@ async function collectRegularFile(
     return;
   }
 
+  if (!matchesDeclaredMediaType(mediaType, readResult.bytes)) {
+    ctx.excluded.push({
+      source,
+      logicalId,
+      relativePath: relPath,
+      reason: 'attachment-type-mismatch',
+    });
+    return;
+  }
+
   ctx.candidates.push({
     source,
     logicalId,
@@ -851,6 +913,8 @@ async function walkDirectoryTree(
       });
     }
 
+    assertPortableEntryName(entry.name, source, logicalId, childRel);
+
     if (isInlineSyncMarkerName(entry.name)) {
       throw new KnowledgeSelectionError('duplicate-sync-conflict', {
         source,
@@ -880,6 +944,13 @@ async function walkDirectoryTree(
         });
       }
       if (!info.isDirectory()) continue;
+      if (hasDirectorySyncMarkerSync(childAbs)) {
+        throw new KnowledgeSelectionError('duplicate-sync-conflict', {
+          source,
+          logicalId,
+          relativePath: childRel,
+        });
+      }
       await walkDirectoryTree(childAbs, childRel, source, logicalId, ctx);
       continue;
     }
@@ -909,6 +980,13 @@ async function walkDirectoryTree(
         });
         continue;
       }
+      if (hasDirectorySyncMarkerSync(childAbs)) {
+        throw new KnowledgeSelectionError('duplicate-sync-conflict', {
+          source,
+          logicalId,
+          relativePath: childRel,
+        });
+      }
       await walkDirectoryTree(childAbs, childRel, source, logicalId, ctx);
     } else if (info.isFile()) {
       await collectRegularFile(childAbs, childRel, source, logicalId, ctx);
@@ -931,12 +1009,14 @@ async function collectScopedFilesystem(
   const validatedSubpaths = subpaths.map(sub => validateExplicitSubpath(sub, source, logicalId));
 
   for (const subpath of validatedSubpaths) {
-    // 逐级 lstat 深入目标子路径，绝不 readdir 未选同级目录，拦截任何中间或末段软链
+    // 逐级 lstat 深入目标子路径：绝不 readdir 未选同级目录，先拒软链再查该目录级固定同步标记
     const segments = subpath.split('/');
     let cursorAbs = canonicalRoot;
     let cursorRel = '';
     let leafInfo;
-    for (const seg of segments) {
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i]!;
+      const isLast = i === segments.length - 1;
       cursorAbs = join(cursorAbs, seg);
       cursorRel = cursorRel ? `${cursorRel}/${seg}` : seg;
       try {
@@ -954,6 +1034,38 @@ async function collectScopedFilesystem(
           logicalId,
           relativePath: cursorRel,
         });
+      }
+      if (leafInfo.isDirectory()) {
+        if (hasDirectorySyncMarkerSync(cursorAbs)) {
+          throw new KnowledgeSelectionError('duplicate-sync-conflict', {
+            source,
+            logicalId,
+            relativePath: cursorRel,
+          });
+        }
+      } else if (isLast && leafInfo.isFile()) {
+        // 检查选中单文件同目录下对应的 iCloud 占位标记（仅单文件 lstat，绝不扫描兄弟）
+        try {
+          await lstat(join(dirname(cursorAbs), `.${seg}.icloud`));
+          throw new KnowledgeSelectionError('duplicate-sync-conflict', {
+            source,
+            logicalId,
+            relativePath: cursorRel,
+          });
+        } catch (error) {
+          if (error instanceof KnowledgeSelectionError) throw error;
+          const code =
+            typeof error === 'object' && error !== null && 'code' in error
+              ? String((error as { code?: unknown }).code)
+              : '';
+          if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+            throw new KnowledgeSelectionError('duplicate-sync-conflict', {
+              source,
+              logicalId,
+              relativePath: cursorRel,
+            });
+          }
+        }
       }
     }
     if (!leafInfo) continue;
@@ -985,11 +1097,49 @@ function canonicalJsonValue(value: unknown): unknown {
   return value;
 }
 
+async function readBoundedPrivateConfigFile(
+  filePath: string,
+  maxBytes: number,
+): Promise<Buffer> {
+  const fh = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await fh.stat();
+    if (
+      !info.isFile() ||
+      info.nlink !== 1 ||
+      info.uid !== process.getuid!() ||
+      (info.mode & 0o777) !== PRIVATE_FILE_REQUIRED_MODE
+    ) {
+      throw new Error('unsafe-file');
+    }
+    if (info.size > maxBytes) {
+      throw new Error('config-too-large');
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkSize = Math.min(65536, maxBytes + 1);
+    while (true) {
+      const remaining = maxBytes + 1 - total;
+      const buf = Buffer.allocUnsafe(Math.min(chunkSize, remaining));
+      const { bytesRead } = await fh.read(buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) {
+        throw new Error('config-too-large');
+      }
+      chunks.push(buf.subarray(0, bytesRead));
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    await fh.close();
+  }
+}
+
 async function collectPortableConfigItem(
   item: PortableConfigSelection,
   ctx: CollectContext,
 ): Promise<void> {
-  if (!isPlainRecord(item) || typeof item.logicalId !== 'string' || !LOGICAL_ID_PATTERN.test(item.logicalId)) {
+  if (!isPlainRecord(item) || !isValidLogicalId(item.logicalId)) {
     throw new KnowledgeSelectionError('invalid-portable-config', { source: 'portable-config' });
   }
   assertOnlyAllowedKeys(item, ALLOWED_PORTABLE_CFG_KEYS, 'portable-config');
@@ -1043,22 +1193,32 @@ async function collectPortableConfigItem(
         logicalId: item.logicalId,
       });
     }
-    if (filePath.split('/').some(seg => seg === '.' || seg === '..')) {
+    if (filePath.includes('\\') || filePath.split('/').some(seg => seg === '.' || seg === '..')) {
       throw new KnowledgeSelectionError('path-traversal', {
         source: 'portable-config',
         logicalId: item.logicalId,
       });
     }
-    if (isCliPrivateHistoryPath(filePath)) {
-      throw new KnowledgeSelectionError('cli-private-history', {
+    const ancestorKind = findForbiddenAncestorKind(filePath);
+    if (ancestorKind !== null) {
+      throw new KnowledgeSelectionError(ancestorKind, {
         source: 'portable-config',
         logicalId: item.logicalId,
       });
     }
-    // 校验父目录非软链且无用户自建目录别名
+    if (isHiddenMachineFile(basename(filePath))) {
+      throw new KnowledgeSelectionError('forbidden-directory', {
+        source: 'portable-config',
+        logicalId: item.logicalId,
+      });
+    }
+    // 校验父目录非软链、无禁区祖先且无用户自建目录别名
     await validateRootDirectory(dirname(filePath), 'portable-config', item.logicalId);
     try {
-      const fileBytes = await readPrivateFile(filePath);
+      const fileBytes = await readBoundedPrivateConfigFile(
+        filePath,
+        Math.min(ctx.limits.maxMarkdownBytes, DEFAULT_MAX_PORTABLE_CONFIG_BYTES),
+      );
       rawDeclaration = JSON.parse(fileBytes.toString('utf8'));
     } catch {
       throw new KnowledgeSelectionError('invalid-portable-config', {
@@ -1141,7 +1301,10 @@ function assemblePortableSet(
   excluded: readonly ExcludedItem[],
   oversized: readonly OversizedAttachment[],
   blockedSources: readonly BlockedSource[],
-  mergeSemanticsByGroup: ReadonlyMap<string, MagpieMergeSemantics>,
+  magpieMetaByGroup: ReadonlyMap<
+    string,
+    { readonly mergeSemantics: MagpieMergeSemantics; readonly mergeContractVerified: boolean }
+  >,
 ): PortableSet {
   const groups = new Map<string, CandidateEntry[]>();
   for (const candidate of candidates) {
@@ -1164,16 +1327,17 @@ function assemblePortableSet(
     deduplicated.push(...reconciled.deduplicated);
     conflicts.push(...reconciled.conflicts);
 
-    const mergeSemantics = mergeSemanticsByGroup.get(groupKey);
+    const magpieMeta = magpieMetaByGroup.get(groupKey);
     summaries.push(
       Object.freeze(
-        mergeSemantics
+        magpieMeta
           ? {
               source,
               logicalId,
               entryCount: reconciled.entries.length,
               totalBytes: reconciled.totalBytes,
-              mergeSemantics,
+              mergeSemantics: magpieMeta.mergeSemantics,
+              mergeContractVerified: magpieMeta.mergeContractVerified,
             }
           : {
               source,
@@ -1295,7 +1459,10 @@ export async function collectSelection(scope: Scope): Promise<PortableSet> {
     oversized: [],
   };
   const blockedSources: BlockedSource[] = [];
-  const mergeSemanticsByGroup = new Map<string, MagpieMergeSemantics>();
+  const magpieMetaByGroup = new Map<
+    string,
+    { readonly mergeSemantics: MagpieMergeSemantics; readonly mergeContractVerified: boolean }
+  >();
 
   // 1. 个人 Markdown 记忆
   if (selectedSet.has('personal-memory')) {
@@ -1320,7 +1487,7 @@ export async function collectSelection(scope: Scope): Promise<PortableSet> {
       const parsedBinding = bindingSchema.safeParse(vaultSel.binding);
       if (
         !parsedBinding.success ||
-        !LOGICAL_ID_PATTERN.test(parsedBinding.data.vaultId) ||
+        !isValidLogicalId(parsedBinding.data.vaultId) ||
         !isValidVaultName(parsedBinding.data.vaultName) ||
         !parsedBinding.data.rootPath
       ) {
@@ -1381,11 +1548,15 @@ export async function collectSelection(scope: Scope): Promise<PortableSet> {
     const outcome = await exportMagpieCandidates(
       scope.magpie,
       Math.min(limits.maxMarkdownBytes, DEFAULT_MAGPIE_MAX_ITEM_BYTES),
+      () => scope.magpie,
     );
     if (!outcome.ok) {
       blockedSources.push(outcome.blocked);
     } else {
-      mergeSemanticsByGroup.set(`magpie-memory\0${outcome.logicalId}`, outcome.mergeSemantics);
+      magpieMetaByGroup.set(`magpie-memory\0${outcome.logicalId}`, {
+        mergeSemantics: outcome.mergeSemantics,
+        mergeContractVerified: outcome.mergeContractVerified,
+      });
       for (const item of outcome.candidates) {
         ctx.candidates.push(item);
       }
@@ -1407,6 +1578,6 @@ export async function collectSelection(scope: Scope): Promise<PortableSet> {
     ctx.excluded,
     ctx.oversized,
     blockedSources,
-    mergeSemanticsByGroup,
+    magpieMetaByGroup,
   );
 }
