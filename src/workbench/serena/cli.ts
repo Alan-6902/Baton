@@ -26,6 +26,11 @@ export interface NativeCliTakeoverContext {
   readonly inspectFacts: () => Promise<SerenaFacts>;
   readonly inspectOwner: () => Promise<OwnerFacts>;
   readonly receipt?: TakeoverReceipt;
+  readonly inspectRollbackCurrent?: () => Promise<{
+    readonly activeOwner?: OwnerFacts['activeOwner'];
+    readonly ownerEpoch?: number;
+    readonly dualResumeDetected?: boolean;
+  }>;
 }
 
 export interface NativeCliContext {
@@ -203,10 +208,17 @@ export async function runNative(argv: string[], context?: NativeCliContext): Pro
       stderr('invalid-root: 交接命令的 --root 必须是规范绝对路径。');
       return 2;
     }
-    const [facts, owner] = await Promise.all([
-      context.takeover.inspectFacts(),
-      context.takeover.inspectOwner(),
-    ]);
+    let facts: SerenaFacts;
+    let owner: OwnerFacts;
+    try {
+      [facts, owner] = await Promise.all([
+        context.takeover.inspectFacts(),
+        context.takeover.inspectOwner(),
+      ]);
+    } catch {
+      stderr('source-unavailable: 读取隔离交接事实或管理方状态失败，已保守拒绝。');
+      return 3;
+    }
     const expectedBinding = `root-${createHash('sha256').update(root).digest('hex')}`;
     if (!facts.project || facts.project.rootBindingId !== expectedBinding) {
       stderr('wrong-root: 命令行 --root 与当前交接事实的项目绑定不一致，已零探测拒绝。');
@@ -237,7 +249,17 @@ export async function runNative(argv: string[], context?: NativeCliContext): Pro
       stderr(`${issued.reasonCode}: ${issued.status === 'cancelled' ? '已取消交接确认。' : '交接逐项确认未通过，已拒绝。'}`);
       return 3;
     }
-    const receipt = await applyTakeover(plan, issued.approval);
+    // 执行前及每步实时复核受信事实与管理方停写证明，绝不复用过期旧快照。
+    const takeoverCtx = context.takeover;
+    const receipt = await applyTakeover(plan, issued.approval, {
+      async inspectCurrent() {
+        const [curFacts, curOwner] = await Promise.all([
+          takeoverCtx.inspectFacts(),
+          takeoverCtx.inspectOwner(),
+        ]);
+        return { facts: curFacts, owner: curOwner };
+      },
+    });
     if (receipt.status !== 'drill-validated') {
       stderr(`${receipt.reasonCode}: ${receipt.notice}`);
       return 3;
@@ -247,8 +269,35 @@ export async function runNative(argv: string[], context?: NativeCliContext): Pro
   }
 
   if (command === 'takeover-rollback') {
+    if (!root) {
+      stderr('missing-root: takeover-rollback 必须显式指定 --root <规范绝对路径> 以核对目标绑定。');
+      return 2;
+    }
+    if (!root.startsWith('/')) {
+      stderr('invalid-root: takeover-rollback 的 --root 必须是规范绝对路径。');
+      return 2;
+    }
     if (!context?.takeover?.receipt) {
       stderr('invalid-receipt: 缺少隔离交接回执，无法执行逆序回退演练。');
+      return 3;
+    }
+    const expectedBinding = `root-${createHash('sha256').update(root).digest('hex')}`;
+    const receiptTarget = context.takeover.receipt.project;
+    if (!receiptTarget || receiptTarget.rootBindingId !== expectedBinding) {
+      stderr('wrong-root: 命令行 --root 与回执绑定的目标项目不一致，已拒绝逆序回退。');
+      return 3;
+    }
+    // 确认前实时核对目标事实与回执归属一致，防止错根或错项目回退。
+    try {
+      const liveFacts = await context.takeover.inspectFacts();
+      if (!liveFacts.project
+        || liveFacts.project.rootBindingId !== expectedBinding
+        || liveFacts.project.projectId !== receiptTarget.projectId) {
+        stderr('project-mismatch: 实时项目事实与回执绑定目标不一致，已拒绝逆序回退。');
+        return 3;
+      }
+    } catch {
+      stderr('source-unavailable: 实时核验目标项目事实时发生异常，已保守拒绝回退。');
       return 3;
     }
     if (typeof context.confirmTakeoverRollback !== 'function') {
@@ -267,7 +316,13 @@ export async function runNative(argv: string[], context?: NativeCliContext): Pro
       stderr(`${issued.reasonCode}: 回退逐项确认未通过，已拒绝。`);
       return 3;
     }
-    const rb = await rollbackTakeover(context.takeover.receipt, issued.approval);
+    const rb = await rollbackTakeover(
+      context.takeover.receipt,
+      issued.approval,
+      context.takeover.inspectRollbackCurrent
+        ? { inspectCurrent: context.takeover.inspectRollbackCurrent }
+        : undefined,
+    );
     if (!rb.ok) {
       stderr(`${rb.reasonCode}: ${rb.notice}`);
       return 3;
@@ -277,7 +332,7 @@ export async function runNative(argv: string[], context?: NativeCliContext): Pro
   }
 
   if (command === 'resume-preview' || command === 'resume') {
-    const res = await resumeDesired(context?.resumeInput);
+    const res = await resumeDesired(context?.resumeInput, { previewOnly: command === 'resume-preview' });
     if (!res.ok) {
       stderr(`${res.reasonCode}: ${res.notice}`);
       return 3;

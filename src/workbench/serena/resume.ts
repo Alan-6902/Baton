@@ -24,6 +24,10 @@ export interface ResumeDesiredInput {
   readonly realExecutionRequested?: boolean;
 }
 
+export interface ResumeDesiredOptions {
+  readonly previewOnly?: boolean;
+}
+
 export interface ResumeProjectOutcome {
   readonly projectId: string;
   readonly root: string;
@@ -125,7 +129,18 @@ function rejectResume(
   });
 }
 
-function classifyProject(item: ResumeProjectEntry): ResumeProjectOutcome {
+function classifyProject(
+  item: ResumeProjectEntry,
+  owner: OwnerFacts,
+  ownerByProjectId: ReadonlyMap<string, OwnerFacts['projectServiceLabels'][number]>,
+  ownerProjectCounts: ReadonlyMap<string, number>,
+): ResumeProjectOutcome {
+  const ownerEntry = ownerByProjectId.get(item.projectId);
+  const ownerDesired = owner.preservedState.desiredStates[item.projectId];
+  const anyStopped = item.desiredState === 'stopped'
+    || ownerEntry?.desiredState === 'stopped'
+    || ownerDesired === 'stopped';
+
   const base = {
     projectId: item.projectId,
     root: item.root,
@@ -135,14 +150,14 @@ function classifyProject(item: ResumeProjectEntry): ResumeProjectOutcome {
     unregistered: false as const,
     cleared: false as const,
     preservedPort: item.port,
-    preservedDesiredState: item.desiredState,
+    preservedDesiredState: anyStopped ? ('stopped' as const) : item.desiredState,
     preservedWhitelist: item.hasWhitelist,
     preservedIndexes: item.hasIndexes,
     preservedLocks: item.hasLocks,
   };
 
-  // 1. 主动停用项绝不唤醒，保留所有原始状态
-  if (item.desiredState === 'stopped') {
+  // 1. 主动停用意图最高优先（三源任一为 stopped 均绝不唤醒，彻底拦截过期 running）
+  if (anyStopped) {
     return Object.freeze({
       ...base,
       decision: 'skipped-stopped',
@@ -150,7 +165,7 @@ function classifyProject(item: ResumeProjectEntry): ResumeProjectOutcome {
     });
   }
 
-  // 2. 外置盘离线、临时缺失、无权限、软链或未知状态：绝不注销、不擅自启停、不清空
+  // 2. 外置盘离线、临时缺失、无权限、软链或未登记/未知状态：绝不注销、不擅自启停、不清空
   if (item.volumeState === 'offline') {
     return Object.freeze({ ...base, decision: 'preserved-without-change', reasonCode: 'offline-volume' });
   }
@@ -167,7 +182,22 @@ function classifyProject(item: ResumeProjectEntry): ResumeProjectOutcome {
     return Object.freeze({ ...base, decision: 'preserved-without-change', reasonCode: 'unknown-state' });
   }
 
-  // 3. 仅对已核实登记、在线、完整且期望为 running 的项目产出隔离演练恢复计划（零真实启动）
+  // 3. 多源交叉核对：必须与受信 owner.projectServiceLabels 及 owner.preservedState 完全一致
+  if (!ownerEntry || (ownerProjectCounts.get(item.projectId) ?? 0) > 1) {
+    return Object.freeze({ ...base, decision: 'preserved-without-change', reasonCode: 'owner-fact-mismatch' });
+  }
+  if (ownerEntry.root !== item.root
+    || ownerEntry.serviceLabel !== item.serviceLabel
+    || ownerEntry.port !== item.port
+    || ownerEntry.owner !== 'baton'
+    || !owner.preservedState.ports.includes(item.port)) {
+    return Object.freeze({ ...base, decision: 'preserved-without-change', reasonCode: 'owner-fact-mismatch' });
+  }
+  if (ownerEntry.desiredState !== 'running' || ownerDesired !== 'running') {
+    return Object.freeze({ ...base, decision: 'preserved-without-change', reasonCode: 'desired-state-mismatch' });
+  }
+
+  // 4. 仅当全部多源事实一致为已核实登记、在线、有权限且期望为 running 时，输出隔离演练拟恢复项（零真实启动）
   return Object.freeze({
     ...base,
     decision: 'drill-would-resume',
@@ -178,11 +208,15 @@ function classifyProject(item: ResumeProjectEntry): ResumeProjectOutcome {
 /**
  * RF4 隔离登录恢复模型：
  * - 无受信输入或尝试真实执行时安全拒绝，绝不扫描本机真实配置或 launchd；
- * - 强制校验全局唯一登录恢复项、无双管理权、不与逐项目服务标识冲突、不引用 Proxy RS App 包；
- * - 同一 loginSessionId 重复触发幂等拦截；
- * - 仅对已核实运行意图产出隔离恢复清单，主动停用不唤醒，离线/缺失/无权限/未知态不注销不清空。
+ * - 强制校验 Baton 单一管理权、唯一 Baton CLI（禁止旧 CLI 仍在）、全局唯一登录恢复项、不与逐项目服务标识冲突、不引用 Proxy RS App 包；
+ * - 对照项目 ID、规范根、服务标识、端口、归属及各份期望状态，过期 running 或任一错配绝不唤醒、不注销不清理；
+ * - options.previewOnly=true 时纯只读可重复，不消耗 loginSessionId 幂等记录；非预览模式首次演练后幂等拦截重复触发。
  */
-export async function resumeDesired(input?: ResumeDesiredInput): Promise<ResumeDesiredResult> {
+export async function resumeDesired(
+  input?: ResumeDesiredInput,
+  options?: ResumeDesiredOptions,
+): Promise<ResumeDesiredResult> {
+  const previewOnly = options?.previewOnly === true;
   if (input === undefined) {
     return rejectResume('no-trusted-source', '缺少受信隔离登录恢复状态，默认拒绝且不扫描本机登录项。');
   }
@@ -199,14 +233,17 @@ export async function resumeDesired(input?: ResumeDesiredInput): Promise<ResumeD
   }
 
   const owner = data.owner;
-  if (referencesLegacyAppBundle(owner.candidateBatonExecutorRef)) {
-    return rejectResume('legacy-app-bundle-dependency', '登录恢复执行器不得依赖 Proxy RS App 包，已阻断。', data.loginSessionId);
+  if (referencesLegacyAppBundle(owner.candidateBatonExecutorRef) || referencesLegacyAppBundle(owner.cliBinaryRef)) {
+    return rejectResume('legacy-app-bundle-dependency', '登录恢复执行器或 CLI 不得依赖 Proxy RS App 包，已阻断。', data.loginSessionId);
   }
   if (owner.activeOwner === 'both' || owner.cliOwner === 'both') {
     return rejectResume('dual-manager-detected', '检测到双管理权冲突，禁止触发登录恢复。', data.loginSessionId);
   }
   if (owner.activeOwner !== 'baton') {
     return rejectResume('wrong-owner', '当前并非 Baton 单一管理权，拒绝由 Baton 触发登录恢复。', data.loginSessionId);
+  }
+  if (owner.cliOwner !== 'baton') {
+    return rejectResume('legacy-cli-still-active', '旧 CLI 归属尚未完成交接，禁止触发登录恢复。', data.loginSessionId);
   }
 
   const enabledResumes = owner.loginResumeItems.filter(item => item.enabled);
@@ -230,10 +267,23 @@ export async function resumeDesired(input?: ResumeDesiredInput): Promise<ResumeD
     return rejectResume('service-label-collision', '登录恢复项标识与逐项目服务标识冲突，已阻断。', data.loginSessionId);
   }
 
-  // 检查端口重复冲突：端口重复的项目标为 preserved-without-change，绝不擅自启动或注销
+  // 统计项目级重复身份/根/服务标识/端口，防止重复实体误唤醒
+  const idCount = new Map<string, number>();
+  const rootCount = new Map<string, number>();
+  const labelCount = new Map<string, number>();
   const portCount = new Map<number, number>();
   for (const proj of data.projects) {
+    idCount.set(proj.projectId, (idCount.get(proj.projectId) ?? 0) + 1);
+    rootCount.set(proj.root, (rootCount.get(proj.root) ?? 0) + 1);
+    labelCount.set(proj.serviceLabel, (labelCount.get(proj.serviceLabel) ?? 0) + 1);
     portCount.set(proj.port, (portCount.get(proj.port) ?? 0) + 1);
+  }
+
+  const ownerByProjectId = new Map<string, OwnerFacts['projectServiceLabels'][number]>();
+  const ownerProjectCounts = new Map<string, number>();
+  for (const entry of owner.projectServiceLabels) {
+    ownerProjectCounts.set(entry.projectId, (ownerProjectCounts.get(entry.projectId) ?? 0) + 1);
+    if (!ownerByProjectId.has(entry.projectId)) ownerByProjectId.set(entry.projectId, entry);
   }
 
   const woken: ResumeProjectOutcome[] = [];
@@ -241,14 +291,18 @@ export async function resumeDesired(input?: ResumeDesiredInput): Promise<ResumeD
   const preserved: ResumeProjectOutcome[] = [];
 
   for (const proj of data.projects) {
-    if ((portCount.get(proj.port) ?? 0) > 1) {
+    const dupIdentity = (idCount.get(proj.projectId) ?? 0) > 1
+      || (rootCount.get(proj.root) ?? 0) > 1
+      || (labelCount.get(proj.serviceLabel) ?? 0) > 1;
+    const dupPort = (portCount.get(proj.port) ?? 0) > 1;
+    if (dupIdentity || dupPort) {
       preserved.push(Object.freeze({
         projectId: proj.projectId,
         root: proj.root,
         serviceLabel: proj.serviceLabel,
         port: proj.port,
         decision: 'preserved-without-change',
-        reasonCode: 'duplicate-port',
+        reasonCode: dupPort ? 'duplicate-port' : 'duplicate-identity',
         realStarted: false,
         unregistered: false,
         cleared: false,
@@ -261,13 +315,16 @@ export async function resumeDesired(input?: ResumeDesiredInput): Promise<ResumeD
       continue;
     }
 
-    const out = classifyProject(proj);
+    const out = classifyProject(proj, owner, ownerByProjectId, ownerProjectCounts);
     if (out.decision === 'drill-would-resume') woken.push(out);
     else if (out.decision === 'skipped-stopped') skipped.push(out);
     else preserved.push(out);
   }
 
-  recordLoginSession(data.loginSessionId);
+  // 仅非预览的实际演练才消费登录会话幂等记录；previewOnly 完全只读、可重复。
+  if (!previewOnly) {
+    recordLoginSession(data.loginSessionId);
+  }
 
   return Object.freeze({
     ok: true,
@@ -279,8 +336,10 @@ export async function resumeDesired(input?: ResumeDesiredInput): Promise<ResumeD
     realEffectApplied: false,
     mutations: 0,
     desiredStatePreserved: true,
-    reasonCode: 'isolated-drill-only',
-    notice: '隔离演练已完成登录恢复分类：仅对已核实运行项给出拟恢复清单，主动停用与离线/缺失/无权限/未知项目全部保留原状且零真实启动。',
+    reasonCode: previewOnly ? 'preview-only-drill' : 'isolated-drill-only',
+    notice: previewOnly
+      ? '隔离登录恢复只读预览完成（未消费登录幂等记录，零真实启动）。'
+      : '隔离演练已完成登录恢复分类：仅对已核实多源一致运行项给出拟恢复清单，主动停用与离线/缺失/无权限/错配/未知项目全部保留原状且零真实启动。',
     loginSessionId: data.loginSessionId,
     uniqueLoginResumeLabel: uniqueResume.label,
     wokenProjects: Object.freeze(woken),

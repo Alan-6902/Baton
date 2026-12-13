@@ -782,10 +782,11 @@ describe('oneManager', () => {
     expect(noSource.mutations).toBe(0);
 
     const rootRun = '/tmp/baton-t21-res-run';
-    const projRun = makeProjectRef('proj-res-run', rootRun);
+    const projRun = makeProjectRef('proj-running', rootRun);
     const batonOwner = makeValidOwnerFacts(projRun, rootRun, {
       activeOwner: 'baton',
       cliOwner: 'baton',
+      cliBinaryRef: 'isolated://baton/serena-manager-drill',
       loginResumeItems: [
         {
           id: 'baton-login-resume',
@@ -795,6 +796,29 @@ describe('oneManager', () => {
           targetExecutorRef: 'isolated://baton/serena-manager-drill',
         },
       ],
+      projectServiceLabels: [
+        { root: rootRun, projectId: 'proj-running', serviceLabel: 'com.baton.serena.project.running', port: 39311, desiredState: 'running', owner: 'baton' },
+        { root: '/tmp/baton-t21-res-stop', projectId: 'proj-stopped', serviceLabel: 'com.baton.serena.project.stopped', port: 39312, desiredState: 'stopped', owner: 'baton' },
+        { root: '/Volumes/ExtDisk/proj-offline', projectId: 'proj-offline', serviceLabel: 'com.baton.serena.project.offline', port: 39313, desiredState: 'running', owner: 'baton' },
+        { root: '/tmp/baton-t21-res-missing', projectId: 'proj-missing', serviceLabel: 'com.baton.serena.project.missing', port: 39314, desiredState: 'running', owner: 'baton' },
+        { root: '/tmp/baton-t21-res-noperm', projectId: 'proj-noperm', serviceLabel: 'com.baton.serena.project.noperm', port: 39315, desiredState: 'running', owner: 'baton' },
+        { root: '/tmp/baton-t21-res-unknown', projectId: 'proj-unknown', serviceLabel: 'com.baton.serena.project.unknown', port: 39316, desiredState: 'running', owner: 'baton' },
+      ],
+      preservedState: {
+        registryDigest: sha256Hex('registry-rf4-v1'),
+        ports: [39311, 39312, 39313, 39314, 39315, 39316],
+        desiredStates: {
+          'proj-running': 'running',
+          'proj-stopped': 'stopped',
+          'proj-offline': 'running',
+          'proj-missing': 'running',
+          'proj-noperm': 'running',
+          'proj-unknown': 'running',
+        },
+        indexDigests: [sha256Hex('index-rf4')],
+        lockDigests: [sha256Hex('lock-rf4')],
+        whitelistRoots: ['/tmp/baton-t21-res-stop'],
+      },
     });
 
     const projects: ResumeProjectEntry[] = [
@@ -926,6 +950,27 @@ describe('oneManager', () => {
     expect(dupLogin.ok).toBe(false);
     expect(dupLogin.reasonCode).toBe('duplicate-login-resume');
     expect(dupLogin.wokenProjects).toEqual([]);
+
+    // 5. 不一致前态拒绝对照：owner 登记为 proj-res-run/39301，而 projects 报 proj-running/39311 时绝不唤醒、保留不注销
+    const legacyMismatchOwner = makeValidOwnerFacts(makeProjectRef('proj-res-run', rootRun), rootRun, {
+      activeOwner: 'baton',
+      cliOwner: 'baton',
+      cliBinaryRef: 'isolated://baton/serena-manager-drill',
+      loginResumeItems: [
+        {
+          id: 'baton-login-resume',
+          label: 'local.baton.serena.resume',
+          owner: 'baton',
+          enabled: true,
+          targetExecutorRef: 'isolated://baton/serena-manager-drill',
+        },
+      ],
+    });
+    const mismatchRes = await resumeDesired({ loginSessionId: 'login-mismatch-contrast', owner: legacyMismatchOwner, projects: [projects[0]!] });
+    expect(mismatchRes.ok).toBe(true);
+    expect(mismatchRes.wokenProjects).toEqual([]);
+    expect(mismatchRes.preservedProjects.map(p => p.projectId)).toEqual(['proj-running']);
+    expect(mismatchRes.preservedProjects[0]).toMatchObject({ reasonCode: 'owner-fact-mismatch', unregistered: false, cleared: false });
   });
 
   it('CLI、交付桌面适配服务与桌面 UI 交接面板行为一致，默认服务双拒，演练 UI 零真实调用且文档齐全', async () => {
@@ -1123,13 +1168,14 @@ describe('oneManager', () => {
       await svc.close();
     }
 
-    // 4. demo 模式演练 UI 零真实调用且严格遵循精确逐项匹配 + 拒绝未知决策
-    const demoPrevBlocked = evaluateDemoTakeoverPreview({ project: { projectId: 'demo-p', rootBindingId: 'demo-r' } }, 'apply-takeover', 1);
+    // 4. demo 模式演练 UI 零真实调用且严格遵循精确逐项匹配 + 结构化合成事实核验 + 拒绝未知决策
+    const demoProj = { projectId: 'demo-p', rootBindingId: 'demo-r' };
+    const demoPrevBlocked = evaluateDemoTakeoverPreview({ project: demoProj }, 'apply-takeover', 1);
     expect(demoPrevBlocked.confirmable).toBe(false);
     expect(demoPrevBlocked.reasonCode).toBe('missing-stop-write-proof');
 
     const demoPrevReady = evaluateDemoTakeoverPreview(
-      { project: { projectId: 'demo-p', rootBindingId: 'demo-r' }, takeoverProofReady: true },
+      { project: demoProj, takeoverFacts: makeValidOwnerFacts(demoProj, '/tmp/baton-t21-demo-p') },
       'apply-takeover',
       2,
     );
@@ -1187,9 +1233,497 @@ describe('oneManager', () => {
       'TestStalePreview/30000文件可预览且30001与非法数拒绝',
       'TestStalePreview/D3返工：Bridge核验精确必勾项拒绝矛盾投影假成功与重复预览重连不复活',
       'TestTakeoverBridgeConfirm/交接预览与逐项确认阻断未停写伪成功重复额外及重放断线不复活',
+      'TestTakeoverBridgeConfirm/D3返工：Bridge拒绝非标准步骤与任意伪造必选核对列表',
     ]) {
       expect(result.stdout).toContain(`--- PASS: ${sub} (`);
     }
     expect(result.stdout).not.toMatch(/--- (FAIL|SKIP):/);
   }, 200_000);
+
+  it('D3返工组1：桌面A拒收同根B、撤回停写证明禁通过、错根CLI回退拒绝、阻断预览淘汰旧批准、服务拒伪必选与demo禁开关自证', async () => {
+    const root = '/tmp/baton-t21-d3-g1';
+    const projA = makeProjectRef('proj-d3-a', root);
+    const factsA = makeReadyFacts(projA);
+    const ownerA = makeValidOwnerFacts(projA, root);
+
+    // 1a. 桌面 A 的 inspectFacts 返回同根项目 B：绝不能返回 confirmable=true 或把项目标为 A
+    const wrongProjHandlers = createTakeoverDesktopHandlers([{
+      projectId: projA.projectId,
+      rootBindingId: projA.rootBindingId,
+      root,
+      inspectFacts: async () => makeReadyFacts({ projectId: 'proj-d3-b', rootBindingId: projA.rootBindingId }),
+      inspectOwner: async () => ownerA,
+    }]);
+    const wrongProjRes = await wrongProjHandlers.previewTakeover!({
+      projectId: projA.projectId,
+      rootBindingId: projA.rootBindingId,
+      operation: 'apply-takeover',
+    });
+    expect(wrongProjRes.ok).toBe(false);
+    if (!wrongProjRes.ok) {
+      expect(wrongProjRes.code).toBe('project-mismatch');
+    }
+
+    // 1b. 预览后撤回停写证明：confirmTakeover 必须实时复核并拒绝，绝不返回 drill-validated
+    let liveOwner: OwnerFacts = ownerA;
+    const withdrawHandlers = createTakeoverDesktopHandlers([{
+      projectId: projA.projectId,
+      rootBindingId: projA.rootBindingId,
+      root,
+      inspectFacts: async () => factsA,
+      inspectOwner: async () => liveOwner,
+    }]);
+    const prevWithdraw = await withdrawHandlers.previewTakeover!({
+      projectId: projA.projectId,
+      rootBindingId: projA.rootBindingId,
+      operation: 'apply-takeover',
+    });
+    expect(prevWithdraw.ok).toBe(true);
+    if (!prevWithdraw.ok) throw new Error('expected preview ok');
+    liveOwner = makeValidOwnerFacts(projA, root, { stopWriteProof: undefined });
+    const afterWithdraw = await withdrawHandlers.confirmTakeover!({
+      projectId: projA.projectId,
+      rootBindingId: projA.rootBindingId,
+      operation: 'apply-takeover',
+      previewId: prevWithdraw.data.previewId,
+      previewFingerprint: prevWithdraw.data.previewFingerprint,
+      decision: 'approve',
+      acknowledgedChecks: prevWithdraw.data.requiredChecks.map(c => c.id),
+    });
+    expect(afterWithdraw.ok).toBe(false);
+
+    // 1c. CLI takeover-rollback --root 指向错误项目必须返回非 0（且在确认前拒绝）
+    const pOk = planTakeover(factsA, ownerA);
+    const gOk = confirmTakeoverPlan(pOk, { approved: true, decision: 'approve', acknowledgedChecks: allPlanChecks(pOk) });
+    if (!gOk.ok) throw new Error('expected gOk');
+    const recOk = await applyTakeover(pOk, gOk.approval);
+    let rbConfirmCalled = false;
+    const wrongRbErr: string[] = [];
+    const wrongRbCode = await runNative(['takeover-rollback', '--root', '/tmp/baton-t21-d3-wrong'], {
+      takeover: { receipt: recOk, inspectFacts: async () => factsA, inspectOwner: async () => ownerA },
+      confirmTakeoverRollback: async () => {
+        rbConfirmCalled = true;
+        return { approved: true, decision: 'approve', acknowledgedChecks: ['revoke-new-owner-first', 'preserve-post-handoff-changes', 'isolated-drill-only'] };
+      },
+      stderr: l => wrongRbErr.push(l),
+    });
+    expect(wrongRbCode).not.toBe(0);
+    expect(rbConfirmCalled).toBe(false);
+
+    // 1d. 可确认预览后紧跟一次被阻断的新预览，旧可确认计划必须立即淘汰不可复活
+    const oldPlan = planTakeover(factsA, ownerA);
+    expect(oldPlan.confirmable).toBe(true);
+    const blockedNew = planTakeover(factsA, makeValidOwnerFacts(projA, root, { stopWriteProof: undefined }));
+    expect(blockedNew.confirmable).toBe(false);
+    const reviveOld = confirmTakeoverPlan(oldPlan, { approved: true, decision: 'approve', acknowledgedChecks: allPlanChecks(oldPlan) });
+    expect(reviveOld).toMatchObject({ ok: false, status: 'rejected', reasonCode: 'stale-plan' });
+
+    // 1e. 服务端必须拒绝非标准任意 requiredChecks / steps 的伪交接预览
+    const badHome = await scratchDir('baton-t21-d3-badsvc-');
+    const badSvc = await serveWorkbench(badHome, {}, {
+      desktop: {
+        async previewTakeover(params) {
+          return {
+            ok: true,
+            data: {
+              project: { projectId: params.projectId, rootBindingId: params.rootBindingId },
+              operation: params.operation,
+              previewId: 'tkp-fake-svc-1',
+              previewFingerprint: 'a'.repeat(64),
+              confirmable: true,
+              previewOnly: false,
+              isolatedDrill: true,
+              realExecutionEnabled: false,
+              mutations: 0,
+              stopWriteVerified: true,
+              singleOwnerVerified: true,
+              dualResumeDetected: false,
+              prestateSnapshotVerified: true,
+              reasonCode: 'preview-ready',
+              blockReasons: [],
+              steps: ['fake-step-only'],
+              rollbackOrder: ['fake-rb'],
+              requiredChecks: [{ id: 'fake-check', label: '伪造核对项' }],
+              missingSources: ['managementSource'],
+            },
+          };
+        },
+      },
+    });
+    const badClient = await createSocketBridge(badHome, badSvc.socketPath);
+    try {
+      const req = Buffer.from(JSON.stringify({
+        version: IPC_VERSION,
+        requestId: randomUUID(),
+        action: 'serena.takeover.preview',
+        params: { projectId: projA.projectId, rootBindingId: projA.rootBindingId, operation: 'apply-takeover' },
+      })).toString('base64');
+      const reply = JSON.parse(Buffer.from(await badClient.call(req), 'base64').toString('utf8')) as { ok: boolean; code?: string };
+      expect(reply).toMatchObject({ ok: false, code: 'invalid-response' });
+    } finally {
+      await badClient.close();
+      await badSvc.close();
+    }
+
+    // 1f. demo 模式不得通过布尔开关 takeoverProofReady 自证通过
+    const demoBoolTrick = evaluateDemoTakeoverPreview(
+      { project: projA, takeoverProofReady: true },
+      'apply-takeover',
+      1,
+    );
+    expect(demoBoolTrick.confirmable).toBe(false);
+    expect(demoBoolTrick.reasonCode).toBe('missing-stop-write-proof');
+
+    // 1g. 篡改 plan 或 receipt 字段必须分别拒绝为 forged-plan / forged-receipt
+    const pTamper = planTakeover(factsA, ownerA);
+    const tamperedPlan = { ...pTamper, fingerprint: 'f'.repeat(64) };
+    expect(confirmTakeoverPlan(tamperedPlan, {
+      approved: true,
+      decision: 'approve',
+      acknowledgedChecks: allPlanChecks(pTamper),
+    })).toMatchObject({ ok: false, status: 'rejected', reasonCode: 'forged-plan' });
+
+    const pForReceipt = planTakeover(factsA, ownerA);
+    const gForReceipt = confirmTakeoverPlan(pForReceipt, {
+      approved: true,
+      decision: 'approve',
+      acknowledgedChecks: allPlanChecks(pForReceipt),
+    });
+    if (!gForReceipt.ok) throw new Error('expected gForReceipt');
+    const origReceipt = await applyTakeover(pForReceipt, gForReceipt.approval);
+    const tamperedReceipt = { ...origReceipt, fingerprint: '0'.repeat(64) };
+    expect(confirmTakeoverRollback(tamperedReceipt, {
+      approved: true,
+      decision: 'approve',
+      acknowledgedChecks: ['revoke-new-owner-first', 'preserve-post-handoff-changes', 'isolated-drill-only'],
+    })).toMatchObject({ ok: false, status: 'rejected', reasonCode: 'forged-receipt' });
+
+    // 1h. CLI takeover 在确认回调期间撤回停写证明，执行前实时复核必须阻断且不返回 0
+    let cliOwnerState: OwnerFacts = ownerA;
+    const cliWithdrawErr: string[] = [];
+    const cliWithdrawCode = await runNative(['takeover', '--root', root], {
+      takeover: {
+        inspectFacts: async () => factsA,
+        inspectOwner: async () => cliOwnerState,
+      },
+      confirmTakeover: async p => {
+        cliOwnerState = makeValidOwnerFacts(projA, root, { stopWriteProof: undefined });
+        return { approved: true, decision: 'approve', acknowledgedChecks: allPlanChecks(p) };
+      },
+      stderr: l => cliWithdrawErr.push(l),
+    });
+    expect(cliWithdrawCode).toBe(3);
+    expect(cliWithdrawErr.join('\n')).toContain('missing-stop-write-proof');
+  });
+
+  it('D3返工组2：探针抛错安全暂停保快照、已切baton遇旧方反扑拒回退、首步撤权失败不虚报且合法停用真正合入、跨项目全局互斥', async () => {
+    const rootA = '/tmp/baton-t21-d3-g2-a';
+    const rootB = '/tmp/baton-t21-d3-g2-b';
+    const projA = makeProjectRef('proj-d3-g2-a', rootA);
+    const projB = makeProjectRef('proj-d3-g2-b', rootB);
+    const factsA = makeReadyFacts(projA);
+    const ownerA = makeValidOwnerFacts(projA, rootA);
+    const factsB = makeReadyFacts(projB);
+    const ownerB = makeValidOwnerFacts(projB, rootB);
+
+    // 2a. 第 4 次 inspectCurrent 抛异常：Promise 必须安全 resolve 为 paused-for-rollback 且保留可恢复快照并可回退
+    const pThrow = planTakeover(factsA, ownerA);
+    const gThrow = confirmTakeoverPlan(pThrow, { approved: true, decision: 'approve', acknowledgedChecks: allPlanChecks(pThrow) });
+    if (!gThrow.ok) throw new Error('expected gThrow');
+    let ticks = 0;
+    const pausedByThrow = await applyTakeover(pThrow, gThrow.approval, {
+      async inspectCurrent() {
+        ticks += 1;
+        if (ticks === 4) throw new Error('synthetic-interruption');
+        return { facts: factsA, owner: ownerA };
+      },
+    });
+    expect(pausedByThrow.status).toBe('paused-for-rollback');
+    expect(pausedByThrow.reasonCode).toBe('probe-interrupted');
+    expect(pausedByThrow.preservedState).toEqual(ownerA.preservedState);
+    expect(pausedByThrow.singleOwnerInvariantHeld).toBe(true);
+    expect(pausedByThrow.resultingCliOwner).toBe('baton');
+    expect(pausedByThrow.stepTrace.some(s => s.step === 'handover-cli' && s.beforeCliOwner === 'proxy-rs' && s.cliOwner === 'baton')).toBe(true);
+    // 验证暂停候选可按实际进度真正逆序还原 CLI 归属与旧方管理权
+    const rbPausedAuth = confirmTakeoverRollback(pausedByThrow, {
+      approved: true,
+      decision: 'approve',
+      acknowledgedChecks: ['revoke-new-owner-first', 'preserve-post-handoff-changes', 'isolated-drill-only'],
+    });
+    if (!rbPausedAuth.ok) throw new Error('expected rbPausedAuth');
+    const rbPaused = await rollbackTakeover(pausedByThrow, rbPausedAuth.approval);
+    expect(rbPaused.ok).toBe(true);
+    expect(rbPaused.rollbackStepsExecuted).toEqual(['restore-previous-cli', 'verify-single-owner-restored']);
+    expect(rbPaused.resultingState?.cliOwner).toBe('proxy-rs');
+    expect(rbPaused.restoredOwner).toBe('proxy-rs');
+    expect(rbPaused.singleOwnerInvariantHeld).toBe(true);
+
+    // 2b. 已完整交接给 baton 后，回退前观测到 proxy-rs 重新出现（旧方反扑）：绝不能当正常回退成功
+    const pReassert = planTakeover(factsA, ownerA);
+    const gReassert = confirmTakeoverPlan(pReassert, { approved: true, decision: 'approve', acknowledgedChecks: allPlanChecks(pReassert) });
+    if (!gReassert.ok) throw new Error('expected gReassert');
+    const recReassert = await applyTakeover(pReassert, gReassert.approval);
+    const rbReassertAuth = confirmTakeoverRollback(recReassert, {
+      approved: true,
+      decision: 'approve',
+      acknowledgedChecks: ['revoke-new-owner-first', 'preserve-post-handoff-changes', 'isolated-drill-only'],
+    });
+    if (!rbReassertAuth.ok) throw new Error('expected rbReassertAuth');
+    const rbReassert = await rollbackTakeover(recReassert, rbReassertAuth.approval, {
+      async inspectCurrent() {
+        return { activeOwner: 'proxy-rs' };
+      },
+    });
+    expect(rbReassert.ok).toBe(false);
+
+    // 2c. 首步 revoke-baton-owner 失败：不得声称新管理权已先撤销，restoredOwner 仍应是 baton；随后合法停用变更须真实合入 preservedState
+    const rbFirstFailAuth = confirmTakeoverRollback(recReassert, {
+      approved: true,
+      decision: 'approve',
+      acknowledgedChecks: ['revoke-new-owner-first', 'preserve-post-handoff-changes', 'isolated-drill-only'],
+    });
+    if (!rbFirstFailAuth.ok) throw new Error('expected rbFirstFailAuth');
+    const rbFirstFail = await rollbackTakeover(recReassert, rbFirstFailAuth.approval, {
+      injectRollbackFailureAtStep: 'revoke-baton-owner',
+      async inspectCurrent() {
+        return { activeOwner: 'baton' };
+      },
+    });
+    expect(rbFirstFail.ok).toBe(false);
+    expect(rbFirstFail.newOwnerRevoked).toBe(false);
+    expect(rbFirstFail.restoredOwner).toBe('baton');
+    expect(rbFirstFail.notice).not.toContain('新管理权已先撤销');
+
+    // 先在 restore-previous-login-resume 步模拟中断（同时合入合法停用变更），再从断点续跑不丢失合法停用变更且还原旧恢复项与旧 CLI
+    const postStopChange: PostHandoffChange = {
+      changeId: 'chg-stop-real',
+      projectId: projA.projectId,
+      kind: 'desired-state',
+      owner: 'baton',
+      summary: '用户交接后主动停用',
+      desiredState: 'stopped',
+    };
+    const rbMidPauseAuth = confirmTakeoverRollback(recReassert, {
+      approved: true,
+      decision: 'approve',
+      acknowledgedChecks: ['revoke-new-owner-first', 'preserve-post-handoff-changes', 'isolated-drill-only'],
+    });
+    if (!rbMidPauseAuth.ok) throw new Error('expected rbMidPauseAuth');
+    const rbMidPause = await rollbackTakeover(recReassert, rbMidPauseAuth.approval, {
+      injectRollbackFailureAtStep: 'restore-previous-login-resume',
+      async inspectCurrent() {
+        return {
+          activeOwner: 'baton',
+          postHandoffChanges: [postStopChange],
+        };
+      },
+    });
+    expect(rbMidPause.ok).toBe(false);
+    expect(rbMidPause.retryable).toBe(true);
+    expect(rbMidPause.newOwnerRevoked).toBe(true);
+    expect(rbMidPause.restoredOwner).toBe('none');
+    expect(rbMidPause.rollbackStepsExecuted).toEqual(['revoke-baton-owner']);
+
+    const rbAfterStopAuth = confirmTakeoverRollback(recReassert, {
+      approved: true,
+      decision: 'approve',
+      acknowledgedChecks: ['revoke-new-owner-first', 'preserve-post-handoff-changes', 'isolated-drill-only'],
+    });
+    if (!rbAfterStopAuth.ok) throw new Error('expected rbAfterStopAuth');
+    const rbAfterStop = await rollbackTakeover(recReassert, rbAfterStopAuth.approval, {
+      async inspectCurrent() {
+        return { activeOwner: 'none' };
+      },
+    });
+    expect(rbAfterStop.ok).toBe(true);
+    expect(rbAfterStop.rollbackStepsExecuted).toEqual([
+      'revoke-baton-owner',
+      'restore-previous-login-resume',
+      'restore-previous-cli',
+      'verify-single-owner-restored',
+    ]);
+    expect(rbAfterStop.preservedState?.desiredStates[projA.projectId]).toBe('stopped');
+    expect(rbAfterStop.resultingState?.cliOwner).toBe('proxy-rs');
+    expect(rbAfterStop.resultingState?.loginResumeItems.filter(r => r.enabled).map(r => r.owner)).toEqual(['proxy-rs']);
+    expect(rbAfterStop.rollbackStepTrace.some(s => s.step === 'restore-previous-cli' && s.beforeCliOwner === 'baton' && s.cliOwner === 'proxy-rs')).toBe(true);
+
+    // 2d. 跨项目并发争用全局唯一 CLI / 登录恢复项必须被全局互斥拒绝
+    const pGlobalA = planTakeover(factsA, ownerA);
+    const gGlobalA = confirmTakeoverPlan(pGlobalA, { approved: true, decision: 'approve', acknowledgedChecks: allPlanChecks(pGlobalA) });
+    const pGlobalB = planTakeover(factsB, ownerB);
+    const gGlobalB = confirmTakeoverPlan(pGlobalB, { approved: true, decision: 'approve', acknowledgedChecks: allPlanChecks(pGlobalB) });
+    if (!gGlobalA.ok || !gGlobalB.ok) throw new Error('expected global grants');
+
+    const gate: { entered: (() => void) | null; release: (() => void) | null } = { entered: null, release: null };
+    let holdOnce = true;
+    const entered = new Promise<void>(r => { gate.entered = r; });
+    const runningA = applyTakeover(pGlobalA, gGlobalA.approval, {
+      async inspectCurrent() {
+        if (holdOnce) {
+          holdOnce = false;
+          gate.entered?.();
+          await new Promise<void>(r => { gate.release = r; });
+        }
+        return {};
+      },
+    });
+    await entered;
+    const crossProjB = await applyTakeover(pGlobalB, gGlobalB.approval);
+    expect(crossProjB.status).toBe('rejected');
+    expect(crossProjB.reasonCode).toBe('concurrent-takeover');
+    gate.release?.();
+    expect((await runningA).status).toBe('drill-validated');
+  });
+
+  it('D3返工组3：RF4多源交叉校验阻断过期running与错配、resume-preview不消费幂等、桌面resume-desired独立核验', async () => {
+    const root = '/tmp/baton-t21-d3-g3';
+    const proj = makeProjectRef('proj-d3-g3', root);
+    const baseOwner = makeValidOwnerFacts(proj, root);
+    const batonCandidate = baseOwner.candidateBatonExecutorRef;
+    const stoppedOwner: OwnerFacts = {
+      ...baseOwner,
+      activeOwner: 'baton',
+      cliOwner: 'baton',
+      cliBinaryRef: batonCandidate,
+      loginResumeItems: [
+        { id: 'baton-resume-main', label: 'local.baton.serena.resume', owner: 'baton', enabled: true, targetExecutorRef: batonCandidate },
+      ],
+      projectServiceLabels: [
+        { root, projectId: proj.projectId, serviceLabel: 'com.baton.serena.project.alpha', port: 39301, desiredState: 'stopped', owner: 'baton' },
+      ],
+      preservedState: {
+        ...baseOwner.preservedState,
+        ports: [39301],
+        desiredStates: { [proj.projectId]: 'stopped' },
+      },
+    };
+    const staleRunningEntry: ResumeProjectEntry = {
+      projectId: proj.projectId,
+      root,
+      serviceLabel: 'com.baton.serena.project.alpha',
+      port: 39301,
+      admissionState: 'registered',
+      desiredState: 'running',
+      volumeState: 'online',
+      rootState: 'verified',
+      permissionsOk: true,
+      hasWhitelist: true,
+      hasIndexes: true,
+      hasLocks: true,
+    };
+
+    // 3a. 受信 owner 与 preservedState 已 stopped，projects 仍过期 running：绝不可唤醒
+    const resStopped = await resumeDesired({ loginSessionId: 'd3-login-stop-1', owner: stoppedOwner, projects: [staleRunningEntry] });
+    expect(resStopped.ok).toBe(true);
+    expect(resStopped.wokenProjects).toEqual([]);
+    expect(resStopped.skippedProjects.map(p => p.projectId)).toEqual([proj.projectId]);
+
+    // 3b. projects 端口/身份与 owner 登记不一致：绝不唤醒、保留不注销
+    const consistentRunningOwner: OwnerFacts = {
+      ...stoppedOwner,
+      projectServiceLabels: [
+        { root, projectId: proj.projectId, serviceLabel: 'com.baton.serena.project.alpha', port: 39301, desiredState: 'running', owner: 'baton' },
+      ],
+      preservedState: {
+        ...stoppedOwner.preservedState,
+        ports: [39301],
+        desiredStates: { [proj.projectId]: 'running' },
+      },
+    };
+    const mismatchedEntry: ResumeProjectEntry = { ...staleRunningEntry, port: 39999 };
+    const resMismatch = await resumeDesired({ loginSessionId: 'd3-login-mis-1', owner: consistentRunningOwner, projects: [mismatchedEntry] });
+    expect(resMismatch.wokenProjects).toEqual([]);
+    expect(resMismatch.preservedProjects.map(p => p.projectId)).toEqual([proj.projectId]);
+
+    // 3c. CLI resume-preview 不消费登录会话幂等记录：随后同会话 resume 返回 0，再次 resume 才被幂等拦为 3
+    const resumeInput: ResumeDesiredInput = {
+      loginSessionId: 'd3-login-prev-then-run',
+      owner: consistentRunningOwner,
+      projects: [staleRunningEntry],
+    };
+    const previewCode = await runNative(['resume-preview'], { resumeInput });
+    const firstRunCode = await runNative(['resume'], { resumeInput });
+    const secondRunCode = await runNative(['resume'], { resumeInput });
+    expect([previewCode, firstRunCode, secondRunCode]).toEqual([0, 0, 3]);
+
+    // 3d. 桌面适配器 resume-desired 不误用 planTakeover 旧方停写条件：缺受信登录恢复输入时应报 no-trusted-source
+    const deskHandlers = createTakeoverDesktopHandlers([{
+      projectId: proj.projectId,
+      rootBindingId: proj.rootBindingId,
+      root,
+      inspectFacts: async () => makeReadyFacts(proj),
+      inspectOwner: async () => makeValidOwnerFacts(proj, root, { stopWriteProof: undefined }),
+    }]);
+    const deskNoResume = await deskHandlers.previewTakeover!({
+      projectId: proj.projectId,
+      rootBindingId: proj.rootBindingId,
+      operation: 'resume-desired',
+    });
+    expect(deskNoResume.ok).toBe(true);
+    if (deskNoResume.ok) {
+      expect(deskNoResume.data.confirmable).toBe(false);
+      expect(deskNoResume.data.reasonCode).toBe('no-trusted-source');
+      expect(deskNoResume.data.steps).toEqual([
+        'verify-unique-login-resume',
+        'reconcile-owner-desired-states',
+        'classify-resume-candidates',
+      ]);
+    }
+
+    // 3e. 旧 CLI 仍在与重复项目身份均阻断不唤醒、不注销不清理
+    const legacyCliOwner: OwnerFacts = { ...consistentRunningOwner, cliOwner: 'proxy-rs' };
+    const resLegacyCli = await resumeDesired({
+      loginSessionId: 'd3-login-legacy-cli',
+      owner: legacyCliOwner,
+      projects: [staleRunningEntry],
+    });
+    expect(resLegacyCli.ok).toBe(false);
+    expect(resLegacyCli.reasonCode).toBe('legacy-cli-still-active');
+    expect(resLegacyCli.wokenProjects).toEqual([]);
+
+    const resDupIdentity = await resumeDesired({
+      loginSessionId: 'd3-login-dup-proj',
+      owner: consistentRunningOwner,
+      projects: [staleRunningEntry, { ...staleRunningEntry }],
+    });
+    expect(resDupIdentity.wokenProjects).toEqual([]);
+    expect(resDupIdentity.preservedProjects.length).toBe(2);
+    expect(resDupIdentity.preservedProjects.every(p => (p.reasonCode === 'duplicate-port' || p.reasonCode === 'duplicate-identity') && !p.unregistered)).toBe(true);
+
+    // 3f. 同一前态下 CLI resume-preview、桌面适配 resume-desired 与 demo resume-desired 结论一致（只读不矛盾）
+    const sharedResumeInput: ResumeDesiredInput = {
+      loginSessionId: 'd3-login-tri-parity',
+      owner: consistentRunningOwner,
+      projects: [staleRunningEntry],
+    };
+    const deskWithResume = createTakeoverDesktopHandlers([{
+      projectId: proj.projectId,
+      rootBindingId: proj.rootBindingId,
+      root,
+      inspectFacts: async () => makeReadyFacts(proj),
+      inspectOwner: async () => makeValidOwnerFacts(proj, root, { stopWriteProof: undefined }),
+      inspectResume: async () => sharedResumeInput,
+    }]);
+    const deskResumePrev = await deskWithResume.previewTakeover!({
+      projectId: proj.projectId,
+      rootBindingId: proj.rootBindingId,
+      operation: 'resume-desired',
+    });
+    expect(deskResumePrev.ok).toBe(true);
+    if (deskResumePrev.ok) {
+      expect(deskResumePrev.data.confirmable).toBe(false);
+      expect(deskResumePrev.data.previewOnly).toBe(true);
+      expect(deskResumePrev.data.reasonCode).toBe('preview-only-drill');
+    }
+    const demoResumePrev = evaluateDemoTakeoverPreview(
+      { project: proj, resumeInput: sharedResumeInput },
+      'resume-desired',
+      7,
+    );
+    expect(demoResumePrev.confirmable).toBe(false);
+    expect(demoResumePrev.previewOnly).toBe(true);
+    expect(demoResumePrev.reasonCode).toBe('preview-only-drill');
+    // 预览后同一会话正式 resume 仍成功（证明桌面 resume-desired 也未消费幂等记录）
+    expect(await runNative(['resume'], { resumeInput: sharedResumeInput })).toBe(0);
+  });
 });

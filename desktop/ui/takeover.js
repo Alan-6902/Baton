@@ -24,6 +24,12 @@ const ROLLBACK_STEPS = Object.freeze([
   'verify-single-owner-restored',
 ]);
 
+const RESUME_PREVIEW_STEPS = Object.freeze([
+  'verify-unique-login-resume',
+  'reconcile-owner-desired-states',
+  'classify-resume-candidates',
+]);
+
 const STEP_LABELS = Object.freeze({
   'verify-previous-stop-write': '1. 核验旧管理方已停写且重启/更新不再覆写',
   'snapshot-prestate': '2. 固化可恢复前态快照（登记/端口/期望态/索引/锁/白名单）',
@@ -34,11 +40,16 @@ const STEP_LABELS = Object.freeze({
   'restore-previous-login-resume': '逆序 2. 停用新恢复项后再恢复旧方唯一登录恢复项',
   'restore-previous-cli': '逆序 3. 释放新 CLI 后再恢复旧方唯一 CLI',
   'verify-single-owner-restored': '逆序 4. 核验旧方单管理权恢复且未覆盖后续合法改动',
+  'verify-unique-login-resume': '恢复 1. 核验全局唯一登录恢复项且当前管理权已归属 Baton',
+  'reconcile-owner-desired-states': '恢复 2. 交叉核对登记项目、服务标识、端口与三方期望状态',
+  'classify-resume-candidates': '恢复 3. 分类拟唤醒项目与主动停用/离线/异常保留项（零真实启动）',
 });
 
 const DEMO_MISSING_SOURCES = Object.freeze([
   'managementSource', 'python313', 'serena', 'certificates', 'arm64Dependencies', 'hostCompatibility',
 ]);
+
+const HEX64_RE = /^[0-9a-f]{64}$/;
 
 /**
  * 确定性 64 位十六进制指纹（仅用于隔离演练视图绑定）。
@@ -58,8 +69,103 @@ function demoTakeoverHex64(seed) {
 }
 
 /**
- * 与后端 planTakeover 同口径的本地合成演练预览：默认缺少旧方停写证明，仅预览并阻断；
- * 仅在显式合成样例标记 takeoverProofReady=true 时开放隔离演练逐项确认（零真实切换）。
+ * @param {unknown} ref
+ * @returns {boolean}
+ */
+function refsLegacyAppBundle(ref) {
+  if (typeof ref !== 'string' || ref.length === 0) return false;
+  const lower = ref.toLowerCase();
+  return lower.includes('proxy rs') || lower.includes('proxy-rs.app') || lower.includes('.app/contents/');
+}
+
+/**
+ * @param {any} owner
+ * @param {string} rootBindingId
+ * @returns {{ reasons: string[], stopWriteVerified: boolean, singleOwnerVerified: boolean, dualResumeDetected: boolean, prestateSnapshotVerified: boolean, hasLoginResume: boolean }}
+ */
+function evaluateStructuredOwnerFacts(owner, rootBindingId) {
+  const reasons = [''].slice(1);
+  if (!owner || typeof owner !== 'object') {
+    return {
+      reasons: ['missing-stop-write-proof', 'unverified-prestate-snapshot'],
+      stopWriteVerified: false,
+      singleOwnerVerified: false,
+      dualResumeDetected: false,
+      prestateSnapshotVerified: false,
+      hasLoginResume: false,
+    };
+  }
+  if (owner.realExecutionRequested === true) {
+    reasons.push('real-management-disabled');
+  }
+  if (refsLegacyAppBundle(owner.candidateBatonExecutorRef)) {
+    reasons.push('legacy-app-bundle-dependency');
+  }
+  const resumes = Array.isArray(owner.loginResumeItems) ? owner.loginResumeItems : [];
+  const enabledResumes = resumes.filter((/** @type {any} */ r) => r && r.enabled === true);
+  const dualResumeDetected = enabledResumes.length > 1;
+  if (dualResumeDetected) {
+    reasons.push('dual-resume-items-detected');
+  }
+  const projectServices = Array.isArray(owner.projectServiceLabels) ? owner.projectServiceLabels : [];
+  const svcLabels = new Set(projectServices.map((/** @type {any} */ p) => p?.serviceLabel).filter((/** @type {any} */ s) => typeof s === 'string'));
+  if (resumes.some((/** @type {any} */ r) => r && typeof r.label === 'string' && svcLabels.has(r.label))) {
+    reasons.push('service-label-collision');
+  }
+
+  let singleOwnerVerified = true;
+  if (owner.activeOwner === 'both' || owner.cliOwner === 'both') {
+    singleOwnerVerified = false;
+    reasons.push('dual-manager-detected');
+  } else if (owner.activeOwner === 'unknown' || owner.cliOwner === 'unknown') {
+    singleOwnerVerified = false;
+    reasons.push('unverified-facts');
+  } else if (owner.activeOwner !== 'proxy-rs' || owner.cliOwner !== 'proxy-rs') {
+    singleOwnerVerified = false;
+    reasons.push('wrong-owner');
+  } else if (enabledResumes.length === 1 && enabledResumes[0]?.owner !== 'proxy-rs') {
+    singleOwnerVerified = false;
+    reasons.push('dual-manager-detected');
+  }
+
+  let stopWriteVerified = false;
+  const proof = owner.stopWriteProof;
+  if (!proof || typeof proof !== 'object') {
+    reasons.push('missing-stop-write-proof');
+  } else if (proof.verifiedBy !== 'independent-audit'
+    || typeof proof.evidenceDigest !== 'string' || !HEX64_RE.test(proof.evidenceDigest)
+    || proof.issuedForRootBindingId !== rootBindingId) {
+    reasons.push('unverified-stop-write-proof');
+  } else if (proof.startupWriteDisabled !== true || proof.restartWillNotOverwrite !== true || proof.updateWillNotOverwrite !== true) {
+    reasons.push('legacy-reassert-risk');
+  } else {
+    stopWriteVerified = true;
+  }
+
+  let prestateSnapshotVerified = false;
+  const snap = owner.prestateSnapshot;
+  if (!snap || typeof snap !== 'object'
+    || snap.verified !== true || snap.preservesRegistry !== true || snap.preservesPorts !== true
+    || snap.preservesDesiredState !== true || snap.preservesIndexes !== true
+    || snap.preservesLocks !== true || snap.preservesWhitelist !== true) {
+    reasons.push('unverified-prestate-snapshot');
+  } else {
+    prestateSnapshotVerified = true;
+  }
+
+  return {
+    reasons: Array.from(new Set(reasons)),
+    stopWriteVerified,
+    singleOwnerVerified,
+    dualResumeDetected,
+    prestateSnapshotVerified,
+    hasLoginResume: resumes.length > 0,
+  };
+}
+
+/**
+ * 与后端 planTakeover / resumeDesired 严格同口径的本地合成演练预览：
+ * 禁止使用任何布尔开关（如 takeoverProofReady）自证通过；必须依据结构化合成事实（takeoverFacts / resumeInput / takeoverRollbackReceipt）逐项核验。
  * @param {any} snapshot
  * @param {string} operation
  * @param {number} seq
@@ -67,42 +173,167 @@ function demoTakeoverHex64(seed) {
  */
 export function evaluateDemoTakeoverPreview(snapshot, operation, seq) {
   const proj = snapshot?.project ?? { projectId: 'demo-project', rootBindingId: 'root-demo' };
-  const proofReady = snapshot?.takeoverProofReady === true;
-  const dualResume = snapshot?.takeoverDualResume === true;
-  const isPlanOnly = operation === 'plan-takeover' || operation === 'resume-desired';
-  const isRollback = operation === 'rollback-takeover';
+  const validOp = operation === 'plan-takeover' || operation === 'apply-takeover'
+    || operation === 'rollback-takeover' || operation === 'resume-desired';
 
-  const blockReasons = (() => {
-    if (operation !== 'plan-takeover' && operation !== 'apply-takeover'
-      && operation !== 'rollback-takeover' && operation !== 'resume-desired') {
-      return ['invalid-action'];
+  if (!validOp) {
+    const fp = demoTakeoverHex64(JSON.stringify({ proj, operation, reason: 'invalid-action' }));
+    return {
+      previewId: `demo-tkp-${seq}-${fp.slice(0, 12)}`,
+      project: proj,
+      operation,
+      previewFingerprint: fp,
+      confirmable: false,
+      previewOnly: true,
+      isolatedDrill: true,
+      realExecutionEnabled: false,
+      mutations: 0,
+      stopWriteVerified: false,
+      singleOwnerVerified: false,
+      dualResumeDetected: false,
+      prestateSnapshotVerified: false,
+      reasonCode: 'invalid-action',
+      blockReasons: ['invalid-action'],
+      steps: [...TAKEOVER_STEPS],
+      rollbackOrder: [...ROLLBACK_STEPS],
+      requiredChecks: [],
+      missingSources: [...DEMO_MISSING_SOURCES],
+    };
+  }
+
+  if (operation === 'resume-desired') {
+    const resumeInput = snapshot?.resumeInput;
+    const owner = resumeInput?.owner;
+    const rbReasons = [''].slice(1);
+    let dualResume = false;
+    let singleOK = false;
+    if (!resumeInput || typeof resumeInput !== 'object' || !owner || typeof owner !== 'object') {
+      rbReasons.push('no-trusted-source');
+    } else {
+      const resumes = Array.isArray(owner.loginResumeItems) ? owner.loginResumeItems : [];
+      const enabledResumes = resumes.filter((/** @type {any} */ r) => r && r.enabled === true);
+      dualResume = enabledResumes.length > 1;
+      const projectServices = Array.isArray(owner.projectServiceLabels) ? owner.projectServiceLabels : [];
+      const svcLabels = new Set(projectServices.map((/** @type {any} */ p) => p?.serviceLabel).filter((/** @type {any} */ s) => typeof s === 'string'));
+      if (owner.realExecutionRequested === true) rbReasons.push('real-management-disabled');
+      if (dualResume) rbReasons.push('dual-resume-items-detected');
+      if (owner.activeOwner === 'both' || owner.cliOwner === 'both') rbReasons.push('dual-manager-detected');
+      if (resumes.some((/** @type {any} */ r) => r && typeof r.label === 'string' && svcLabels.has(r.label))) {
+        rbReasons.push('service-label-collision');
+      }
+      if (refsLegacyAppBundle(owner.candidateBatonExecutorRef) || refsLegacyAppBundle(owner.cliBinaryRef)) {
+        rbReasons.push('legacy-app-bundle-dependency');
+      }
+      if (owner.cliOwner !== 'baton') rbReasons.push('legacy-cli-still-active');
+      if (owner.activeOwner !== 'baton') rbReasons.push('wrong-owner');
+      if (enabledResumes.length !== 1 || enabledResumes[0]?.owner !== 'baton') {
+        rbReasons.push('missing-unique-login-resume');
+      }
+      singleOK = rbReasons.length === 0;
     }
-    if (dualResume) return ['dual-resume-items-detected'];
-    if (isRollback && snapshot?.takeoverRollbackReady !== true) return ['no-rollback-receipt'];
-    if (!isRollback && !proofReady) return ['missing-stop-write-proof'];
-    return [];
-  })();
+    const dedup = Array.from(new Set(rbReasons));
+    const fp = demoTakeoverHex64(JSON.stringify({ proj, operation, dedup }));
+    return {
+      previewId: `demo-tkp-${seq}-${fp.slice(0, 12)}`,
+      project: proj,
+      operation,
+      previewFingerprint: fp,
+      confirmable: false,
+      previewOnly: true,
+      isolatedDrill: true,
+      realExecutionEnabled: false,
+      mutations: 0,
+      stopWriteVerified: false,
+      singleOwnerVerified: singleOK,
+      dualResumeDetected: dualResume,
+      prestateSnapshotVerified: false,
+      reasonCode: dedup.length > 0 ? dedup[0] : 'preview-only-drill',
+      blockReasons: dedup,
+      steps: [...RESUME_PREVIEW_STEPS],
+      rollbackOrder: [...ROLLBACK_STEPS],
+      requiredChecks: [],
+      missingSources: [...DEMO_MISSING_SOURCES],
+    };
+  }
 
-  const confirmable = !isPlanOnly && blockReasons.length === 0;
-  const requiredChecks = (() => {
-    if (!confirmable) return [];
-    if (isRollback) {
-      return [
-        { id: 'revoke-new-owner-first', label: '确认先撤销 Baton 新管理权与恢复项，再反向恢复旧管理方' },
-        { id: 'preserve-post-handoff-changes', label: '确认核对交接后归属，不静默覆盖后续合法更改' },
-        { id: 'isolated-drill-only', label: '确认本次仅为本地合成演练回退，零真实写入' },
-      ];
-    }
-    return [
-      { id: 'previous-stop-write-verified', label: '确认旧管理方已停写且重启/更新不再覆写 CLI 与登录恢复项' },
-      { id: 'single-owner-exclusive', label: '确认全程严格保持单一管理权，绝不出现双管理或双写入' },
-      { id: 'reverse-rollback-ready', label: '确认保留可恢复前态快照，失败按逆序先撤新权再复旧方' },
-      { id: 'isolated-drill-only', label: '确认本次仅为本地合成演练，真实切换未启用且零写入' },
-      { id: 'unique-login-resume-item', label: '确认登录恢复项全局唯一，与逐项目服务标识严格分离' },
-    ];
-  })();
+  if (operation === 'rollback-takeover') {
+    const receipt = snapshot?.takeoverRollbackReceipt;
+    const owner = snapshot?.takeoverFacts;
+    const resumes = Array.isArray(owner?.loginResumeItems) ? owner.loginResumeItems : [];
+    const dualResume = resumes.filter((/** @type {any} */ r) => r && r.enabled === true).length > 1;
+    const ownerBad = owner && (owner.activeOwner === 'both' || owner.cliOwner === 'both'
+      || owner.activeOwner === 'unknown' || owner.cliOwner === 'unknown');
+    const rbReasons = [''].slice(1);
+    if (dualResume) rbReasons.push('dual-resume-items-detected');
+    if (ownerBad) rbReasons.push('wrong-owner');
+    const validReceipt = Boolean(
+      receipt && typeof receipt === 'object'
+      && typeof receipt.receiptId === 'string' && receipt.receiptId.length > 0
+      && receipt.isolatedDrill === true
+      && receipt.realExecutionEnabled === false
+      && receipt.mutations === 0
+      && receipt.project?.projectId === proj.projectId
+      && receipt.project?.rootBindingId === proj.rootBindingId,
+    );
+    if (!validReceipt) rbReasons.push('no-rollback-receipt');
+    const confirmable = rbReasons.length === 0;
+    const requiredChecks = confirmable
+      ? [
+          { id: 'revoke-new-owner-first', label: '确认先撤销 Baton 新管理权与恢复项，再反向恢复旧管理方' },
+          { id: 'preserve-post-handoff-changes', label: '确认核对交接后归属，不静默覆盖后续合法更改' },
+          { id: 'isolated-drill-only', label: '确认本次仅为本地合成演练回退，零真实写入' },
+        ]
+      : [];
+    const fp = demoTakeoverHex64(JSON.stringify({ proj, operation, receiptId: receipt?.receiptId ?? null, rbReasons }));
+    return {
+      previewId: `demo-tkp-${seq}-${fp.slice(0, 12)}`,
+      project: proj,
+      operation,
+      previewFingerprint: fp,
+      confirmable,
+      previewOnly: !confirmable,
+      isolatedDrill: true,
+      realExecutionEnabled: false,
+      mutations: 0,
+      stopWriteVerified: confirmable,
+      singleOwnerVerified: !dualResume && !ownerBad,
+      dualResumeDetected: dualResume,
+      prestateSnapshotVerified: confirmable,
+      reasonCode: confirmable ? 'preview-ready' : rbReasons[0],
+      blockReasons: rbReasons,
+      steps: [...ROLLBACK_STEPS],
+      rollbackOrder: [...ROLLBACK_STEPS],
+      requiredChecks,
+      missingSources: [...DEMO_MISSING_SOURCES],
+    };
+  }
 
-  const fp = demoTakeoverHex64(JSON.stringify({ proj, operation, proofReady, dualResume, blockReasons }));
+  // plan-takeover / apply-takeover：严格按结构化 takeoverFacts 逐项核验（绝不接受布尔开关自证）
+  const evalRes = evaluateStructuredOwnerFacts(snapshot?.takeoverFacts, proj.rootBindingId);
+  const isPlanOnly = operation === 'plan-takeover';
+  const confirmable = !isPlanOnly && evalRes.reasons.length === 0;
+  const requiredChecks = confirmable
+    ? [
+        { id: 'previous-stop-write-verified', label: '确认旧管理方已停写且重启/更新不再覆写 CLI 与登录恢复项' },
+        { id: 'single-owner-exclusive', label: '确认全程严格保持单一管理权，绝不出现双管理或双写入' },
+        { id: 'reverse-rollback-ready', label: '确认保留可恢复前态快照，失败按逆序先撤新权再复旧方' },
+        { id: 'isolated-drill-only', label: '确认本次仅为本地合成演练，真实切换未启用且零写入' },
+        ...(evalRes.hasLoginResume
+          ? [{ id: 'unique-login-resume-item', label: '确认登录恢复项全局唯一，与逐项目服务标识严格分离' }]
+          : []),
+      ]
+    : [];
+
+  const fp = demoTakeoverHex64(JSON.stringify({
+    proj,
+    operation,
+    stopWriteVerified: evalRes.stopWriteVerified,
+    singleOwnerVerified: evalRes.singleOwnerVerified,
+    dualResumeDetected: evalRes.dualResumeDetected,
+    prestateSnapshotVerified: evalRes.prestateSnapshotVerified,
+    reasons: evalRes.reasons,
+    proofDigest: snapshot?.takeoverFacts?.stopWriteProof?.evidenceDigest ?? null,
+  }));
   return {
     previewId: `demo-tkp-${seq}-${fp.slice(0, 12)}`,
     project: proj,
@@ -113,13 +344,13 @@ export function evaluateDemoTakeoverPreview(snapshot, operation, seq) {
     isolatedDrill: true,
     realExecutionEnabled: false,
     mutations: 0,
-    stopWriteVerified: isRollback ? confirmable : proofReady,
-    singleOwnerVerified: !dualResume,
-    dualResumeDetected: dualResume,
-    prestateSnapshotVerified: isRollback ? confirmable : proofReady,
-    reasonCode: blockReasons.length > 0 ? blockReasons[0] : (isPlanOnly ? 'preview-only-drill' : 'preview-ready'),
-    blockReasons,
-    steps: isRollback ? [...ROLLBACK_STEPS] : [...TAKEOVER_STEPS],
+    stopWriteVerified: evalRes.stopWriteVerified,
+    singleOwnerVerified: evalRes.singleOwnerVerified,
+    dualResumeDetected: evalRes.dualResumeDetected,
+    prestateSnapshotVerified: evalRes.prestateSnapshotVerified,
+    reasonCode: evalRes.reasons.length > 0 ? evalRes.reasons[0] : (isPlanOnly ? 'preview-only-drill' : 'preview-ready'),
+    blockReasons: evalRes.reasons,
+    steps: [...TAKEOVER_STEPS],
     rollbackOrder: [...ROLLBACK_STEPS],
     requiredChecks,
     missingSources: [...DEMO_MISSING_SOURCES],

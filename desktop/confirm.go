@@ -540,6 +540,26 @@ func (g *ConfirmGate) RegisterBridgePreview(rec BridgePreviewRecord) error {
 	return nil
 }
 
+// EvictBridgePreviews 淘汰同作用域下尚未消费的旧 Bridge 预览并写入有界已消费环，
+// 确保失败或被阻断的新预览也不会让旧批准继续存活。
+func (g *ConfirmGate) EvictBridgePreviews(projectID, rootBindingID, operation string) {
+	if g == nil || projectID == "" || rootBindingID == "" || operation == "" {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.initLocked()
+	scopeKey := projectID + "::" + rootBindingID + "::" + operation
+	applyScope := projectID + "::" + rootBindingID + "::apply-takeover"
+	for oldID, oldEntry := range g.bridgePreviews {
+		if oldEntry.scopeKey == scopeKey || (operation == "plan-takeover" && oldEntry.scopeKey == applyScope) {
+			delete(g.bridgePreviews, oldID)
+			removeOrderID(&g.bridgeOrder, oldID)
+			appendBoundedConsumed(g.bridgeConsumedSet, &g.bridgeConsumedRing, oldID)
+		}
+	}
+}
+
 // VerifyAndConsumeBridgeConfirm 在 Bridge 转发 serena.confirm 前依据受信预览核验决策、四字段绑定与精确必勾集合，
 // 并一次性消费该 previewID；任何未预览、重放、跨项目、换动作、指纹错配、空数组或漏勾项均直接拦截，不触达服务端。
 func (g *ConfirmGate) VerifyAndConsumeBridgeConfirm(

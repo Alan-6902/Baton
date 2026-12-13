@@ -322,6 +322,8 @@ func (b *Bridge) Call(request []byte) ([]byte, error) {
 		return nil, err
 	}
 	if parsed.action == actionSerenaPreview || parsed.action == actionTakeoverPreview {
+		// 无论新预览成功、被阻断还是失败，先淘汰同作用域旧未消费预览，防止旧批准被复活。
+		b.confirmGate().EvictBridgePreviews(parsed.projectID, parsed.rootBindingID, parsed.serenaOperation)
 		var envelope struct {
 			OK   bool `json:"ok"`
 			Data struct {
@@ -1167,7 +1169,42 @@ func verifyAndProjectResponse(req parsedWindowRequest, raw json.RawMessage) (jso
 		if json.Unmarshal(data["requiredChecks"], &checks) != nil {
 			return nil, false
 		}
+		sameOrder := func(actual, expected []string) bool {
+			if len(actual) != len(expected) {
+				return false
+			}
+			for i := range actual {
+				if actual[i] != expected[i] {
+					return false
+				}
+			}
+			return true
+		}
+		takeoverApplySteps := []string{
+			"verify-previous-stop-write", "snapshot-prestate", "handover-cli",
+			"handover-login-resume", "enable-baton-owner",
+		}
+		takeoverRollbackSteps := []string{
+			"revoke-baton-owner", "restore-previous-login-resume",
+			"restore-previous-cli", "verify-single-owner-restored",
+		}
+		takeoverResumeSteps := []string{
+			"verify-unique-login-resume", "reconcile-owner-desired-states", "classify-resume-candidates",
+		}
+		if !sameOrder(rollbackOrder, takeoverRollbackSteps) {
+			return nil, false
+		}
+		expectedSteps := takeoverApplySteps
+		if req.serenaOperation == "rollback-takeover" {
+			expectedSteps = takeoverRollbackSteps
+		} else if req.serenaOperation == "resume-desired" {
+			expectedSteps = takeoverResumeSteps
+		}
+		if !sameOrder(steps, expectedSteps) {
+			return nil, false
+		}
 		seenCheck := map[string]bool{}
+		checkIDs := make([]string, 0, len(checks))
 		for _, c := range checks {
 			cid := jsonString(c["id"])
 			if !hasKeys(c, "id", "label") || !idPattern.MatchString(cid) || seenCheck[cid] ||
@@ -1175,11 +1212,39 @@ func verifyAndProjectResponse(req parsedWindowRequest, raw json.RawMessage) (jso
 				return nil, false
 			}
 			seenCheck[cid] = true
+			checkIDs = append(checkIDs, cid)
 		}
-		if confirmable {
-			isPlanOnly := req.serenaOperation == "plan-takeover" || req.serenaOperation == "resume-desired"
-			if isPlanOnly || previewOnly || !stopWriteOK || !singleOwnerOK || dualResume || !snapOK ||
-				len(blockReasons) > 0 || len(checks) == 0 {
+		isPlanOnly := req.serenaOperation == "plan-takeover" || req.serenaOperation == "resume-desired"
+		if isPlanOnly {
+			if confirmable || !previewOnly || len(checkIDs) != 0 {
+				return nil, false
+			}
+		} else if !confirmable {
+			if !previewOnly || len(checkIDs) != 0 {
+				return nil, false
+			}
+		} else {
+			if previewOnly || !stopWriteOK || !singleOwnerOK || dualResume || !snapOK || len(blockReasons) > 0 {
+				return nil, false
+			}
+			switch req.serenaOperation {
+			case "apply-takeover":
+				baseChecks := []string{
+					"previous-stop-write-verified", "single-owner-exclusive",
+					"reverse-rollback-ready", "isolated-drill-only",
+				}
+				withResumeChecks := append(append([]string(nil), baseChecks...), "unique-login-resume-item")
+				if !exactChecksMatch(baseChecks, checkIDs) && !exactChecksMatch(withResumeChecks, checkIDs) {
+					return nil, false
+				}
+			case "rollback-takeover":
+				rbChecks := []string{
+					"revoke-new-owner-first", "preserve-post-handoff-changes", "isolated-drill-only",
+				}
+				if !exactChecksMatch(rbChecks, checkIDs) {
+					return nil, false
+				}
+			default:
 				return nil, false
 			}
 		}

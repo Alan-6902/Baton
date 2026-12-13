@@ -43,6 +43,61 @@ const ALLOWED_SERENA_DECISIONS = new Set(['approve', 'cancel']);
 const ALLOWED_SERENA_OUTCOMES = new Set(['drill-validated', 'cancelled', 'rejected']);
 const ALLOWED_TAKEOVER_OPS = new Set(['plan-takeover', 'apply-takeover', 'rollback-takeover', 'resume-desired']);
 const ALLOWED_TAKEOVER_OUTCOMES = new Set(['drill-validated', 'paused-for-rollback', 'cancelled', 'rejected']);
+const TAKEOVER_APPLY_STEPS = Object.freeze([
+  'verify-previous-stop-write',
+  'snapshot-prestate',
+  'handover-cli',
+  'handover-login-resume',
+  'enable-baton-owner',
+]);
+const TAKEOVER_ROLLBACK_STEPS = Object.freeze([
+  'revoke-baton-owner',
+  'restore-previous-login-resume',
+  'restore-previous-cli',
+  'verify-single-owner-restored',
+]);
+const TAKEOVER_RESUME_STEPS = Object.freeze([
+  'verify-unique-login-resume',
+  'reconcile-owner-desired-states',
+  'classify-resume-candidates',
+]);
+const TAKEOVER_APPLY_CHECKS_BASE = Object.freeze([
+  'previous-stop-write-verified',
+  'single-owner-exclusive',
+  'reverse-rollback-ready',
+  'isolated-drill-only',
+]);
+const TAKEOVER_APPLY_CHECKS_WITH_RESUME = Object.freeze([
+  ...TAKEOVER_APPLY_CHECKS_BASE,
+  'unique-login-resume-item',
+]);
+const TAKEOVER_ROLLBACK_CHECKS = Object.freeze([
+  'revoke-new-owner-first',
+  'preserve-post-handoff-changes',
+  'isolated-drill-only',
+]);
+
+/**
+ * @param {readonly unknown[]} actual
+ * @param {readonly string[]} expected
+ * @returns {boolean}
+ */
+function sameOrderedStrings(actual, expected) {
+  return Array.isArray(actual)
+    && actual.length === expected.length
+    && actual.every((item, idx) => item === expected[idx]);
+}
+
+/**
+ * @param {readonly string[]} actual
+ * @param {readonly string[]} expected
+ * @returns {boolean}
+ */
+function sameIdSet(actual, expected) {
+  if (actual.length !== expected.length) return false;
+  const set = new Set(actual);
+  return set.size === expected.length && expected.every(id => set.has(id));
+}
 const ALLOWED_SERENA_HOSTS = new Set(['claude', 'cursor', 'codex', 'kiro', 'pi', 'agy']);
 const ALLOWED_SERENA_HOST_MANAGES = new Set(['project-file', 'external-hook']);
 const ALLOWED_SERENA_HOST_ACTIONS = new Set(['set-http', 'remove-serena', 'no-change', 'external-hook-managed', 'blocked']);
@@ -615,16 +670,32 @@ function verifyActionReplyData(action, params, data) {
         || !data.requiredChecks.every((/** @type {any} */ c) => c && typeof c === 'object' && hasOnlyKeys(c, ['id', 'label']) && validId(c.id) && typeof c.label === 'string' && c.label.length > 0 && !c.label.includes('/Users/'))) {
         return false;
       }
-      if (data.confirmable) {
-        const isPlanOnly = data.operation === 'plan-takeover' || data.operation === 'resume-desired';
-        const ids = data.requiredChecks.map((/** @type {any} */ c) => c.id);
-        if (isPlanOnly || data.previewOnly || !data.stopWriteVerified || !data.singleOwnerVerified
-          || data.dualResumeDetected || !data.prestateSnapshotVerified
-          || data.blockReasons.length > 0 || ids.length === 0 || new Set(ids).size !== ids.length) {
-          return false;
-        }
+      if (!sameOrderedStrings(data.rollbackOrder, TAKEOVER_ROLLBACK_STEPS)) return false;
+      const expectedSteps = data.operation === 'rollback-takeover'
+        ? TAKEOVER_ROLLBACK_STEPS
+        : (data.operation === 'resume-desired' ? TAKEOVER_RESUME_STEPS : TAKEOVER_APPLY_STEPS);
+      if (!sameOrderedStrings(data.steps, expectedSteps)) return false;
+
+      const ids = data.requiredChecks.map((/** @type {any} */ c) => c.id);
+      const isPlanOnly = data.operation === 'plan-takeover' || data.operation === 'resume-desired';
+      if (isPlanOnly) {
+        return data.confirmable === false && data.previewOnly === true && ids.length === 0;
       }
-      return true;
+      if (!data.confirmable) {
+        return data.previewOnly === true && ids.length === 0;
+      }
+      if (data.previewOnly || !data.stopWriteVerified || !data.singleOwnerVerified
+        || data.dualResumeDetected || !data.prestateSnapshotVerified || data.blockReasons.length > 0) {
+        return false;
+      }
+      if (data.operation === 'apply-takeover') {
+        return sameIdSet(ids, TAKEOVER_APPLY_CHECKS_BASE)
+          || sameIdSet(ids, TAKEOVER_APPLY_CHECKS_WITH_RESUME);
+      }
+      if (data.operation === 'rollback-takeover') {
+        return sameIdSet(ids, TAKEOVER_ROLLBACK_CHECKS);
+      }
+      return false;
     }
     case 'serena.takeover.confirm':
       return hasOnlyKeys(data, [

@@ -4,6 +4,7 @@ import type { Approval, ProjectRef } from '../contracts.js';
 import type { DesktopErrorCode } from '../ipc.js';
 import type { DesktopActionHandlers } from '../service.js';
 import type { SerenaFacts } from './inventory.js';
+import type { ResumeDesiredInput } from './resume.js';
 import { RUNTIME_REQUIREMENT_KEYS, type RuntimeRequirementKey } from './runtime.js';
 
 export const TAKEOVER_STEP_ORDER = Object.freeze([
@@ -19,6 +20,12 @@ export const ROLLBACK_STEP_ORDER = Object.freeze([
   'restore-previous-login-resume',
   'restore-previous-cli',
   'verify-single-owner-restored',
+] as const);
+
+export const RESUME_PREVIEW_STEP_ORDER = Object.freeze([
+  'verify-unique-login-resume',
+  'reconcile-owner-desired-states',
+  'classify-resume-candidates',
 ] as const);
 
 export type OwnerManagerKind = 'proxy-rs' | 'baton' | 'none' | 'both' | 'unknown';
@@ -125,11 +132,26 @@ export type TakeoverConfirmOutcome =
   | { readonly ok: true; readonly status: 'approved'; readonly approval: Approval }
   | { readonly ok: false; readonly status: 'cancelled' | 'rejected'; readonly reasonCode: string };
 
+export interface SimulatedOwnershipState {
+  readonly activeOwner: OwnerManagerKind;
+  readonly ownerEpoch: number;
+  readonly cliOwner: OwnerManagerKind;
+  readonly cliBinaryRef: string;
+  readonly loginResumeItems: readonly LoginResumeItemFact[];
+  readonly projectServiceLabels: readonly ProjectServiceIdentityFact[];
+  readonly preservedState: TakeoverPreservedState;
+  readonly previousWriteFrozen: boolean;
+}
+
 export interface TakeoverStepTrace {
   readonly step: string;
   readonly status: 'completed' | 'failed';
+  readonly beforeOwner: OwnerManagerKind;
+  readonly beforeCliOwner: OwnerManagerKind;
   readonly activeOwner: OwnerManagerKind;
   readonly cliOwner: OwnerManagerKind;
+  readonly cliBinaryRef: string;
+  readonly enabledResumeLabels: readonly string[];
   readonly enabledResumeCount: number;
   readonly activeWriters: number;
   readonly singleOwnerInvariantHeld: boolean;
@@ -157,6 +179,7 @@ export interface TakeoverReceipt {
   readonly resultingOwner: OwnerManagerKind;
   readonly resultingCliOwner: OwnerManagerKind;
   readonly resultingOwnerEpoch: number;
+  readonly resultingState?: SimulatedOwnershipState;
   readonly preservedState?: TakeoverPreservedState;
   readonly rollbackOrder: readonly string[];
   readonly missingSources: readonly RuntimeRequirementKey[];
@@ -168,6 +191,11 @@ export interface PostHandoffChange {
   readonly kind: 'desired-state' | 'port' | 'registration' | 'whitelist';
   readonly owner: 'baton' | 'external-unverified';
   readonly conflict?: boolean;
+  readonly desiredState?: 'running' | 'stopped';
+  readonly port?: number;
+  readonly root?: string;
+  readonly whitelistOp?: 'add' | 'remove';
+  readonly registryDigest?: string;
   readonly summary: string;
 }
 
@@ -185,6 +213,8 @@ export interface RollbackDrillContext {
   readonly injectRollbackFailureAtStep?: string;
   readonly inspectCurrent?: () => Promise<{
     readonly activeOwner?: OwnerManagerKind;
+    readonly ownerEpoch?: number;
+    readonly dualResumeDetected?: boolean;
     readonly postHandoffChanges?: readonly PostHandoffChange[];
   }>;
 }
@@ -202,11 +232,14 @@ export interface TakeoverRollbackResult {
   readonly reasonCode: string;
   readonly notice: string;
   readonly rollbackStepsExecuted: readonly string[];
+  readonly rollbackStepTrace: readonly TakeoverStepTrace[];
   readonly failedStep?: string;
   readonly retryable: boolean;
+  readonly newOwnerRevoked: boolean;
   readonly singleOwnerInvariantHeld: boolean;
   readonly dualResumeDetected: boolean;
   readonly restoredOwner: OwnerManagerKind;
+  readonly resultingState?: SimulatedOwnershipState;
   readonly preservedPostChanges: readonly PostHandoffChange[];
   readonly preservedState?: TakeoverPreservedState;
   readonly missingSources: readonly RuntimeRequirementKey[];
@@ -218,6 +251,8 @@ export interface TakeoverProjectBinding {
   readonly root: string;
   readonly inspectFacts: () => Promise<SerenaFacts>;
   readonly inspectOwner: () => Promise<OwnerFacts>;
+  readonly inspectResume?: () => Promise<ResumeDesiredInput | undefined>;
+  readonly inspectRollbackCurrent?: RollbackDrillContext['inspectCurrent'];
 }
 
 const idSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
@@ -339,8 +374,10 @@ interface RollbackCandidateEntry {
   readonly project: ProjectRef;
   readonly initialOwner: OwnerFacts;
   readonly completedSteps: readonly string[];
-  readonly preservedState: TakeoverPreservedState;
-  currentOwner: OwnerManagerKind;
+  simState: SimulatedOwnershipState;
+  remainingRollbackSteps: string[];
+  completedRollbackSteps: string[];
+  mergedPostChanges: PostHandoffChange[];
   completed: boolean;
 }
 
@@ -356,7 +393,8 @@ const completedRollbackRing: string[] = [];
 
 const planApprovalRegistry = new WeakMap<Approval, PlanApprovalGrant>();
 const rollbackApprovalRegistry = new WeakMap<Approval, RollbackApprovalGrant>();
-const activeTargetLocks = new Set<string>();
+// 全局唯一 CLI 与登录恢复项属于全局独占资源，绝不允许跨项目并发争用。
+let globalHandoffLockHolder: string | null = null;
 
 function nextId(prefix: string): string {
   return `${prefix}-${randomBytes(16).toString('hex')}`;
@@ -404,6 +442,168 @@ function clonePreservedState(state: TakeoverPreservedState): TakeoverPreservedSt
     lockDigests: Object.freeze([...state.lockDigests]),
     whitelistRoots: Object.freeze([...state.whitelistRoots]),
   });
+}
+
+function cloneSimState(sim: SimulatedOwnershipState): SimulatedOwnershipState {
+  return Object.freeze({
+    activeOwner: sim.activeOwner,
+    ownerEpoch: sim.ownerEpoch,
+    cliOwner: sim.cliOwner,
+    cliBinaryRef: sim.cliBinaryRef,
+    loginResumeItems: Object.freeze(sim.loginResumeItems.map(r => Object.freeze({ ...r }))),
+    projectServiceLabels: Object.freeze(sim.projectServiceLabels.map(p => Object.freeze({ ...p }))),
+    preservedState: clonePreservedState(sim.preservedState),
+    previousWriteFrozen: sim.previousWriteFrozen,
+  });
+}
+
+function makeInitialSimState(owner: OwnerFacts): SimulatedOwnershipState {
+  return cloneSimState({
+    activeOwner: owner.activeOwner,
+    ownerEpoch: owner.ownerEpoch,
+    cliOwner: owner.cliOwner,
+    cliBinaryRef: owner.cliBinaryRef,
+    loginResumeItems: owner.loginResumeItems,
+    projectServiceLabels: owner.projectServiceLabels,
+    preservedState: owner.preservedState,
+    previousWriteFrozen: false,
+  });
+}
+
+function computeOwnershipMetrics(sim: SimulatedOwnershipState): {
+  readonly enabledResumeLabels: readonly string[];
+  readonly enabledResumeCount: number;
+  readonly activeWriters: number;
+  readonly dualWriteDetected: boolean;
+  readonly dualResumeDetected: boolean;
+  readonly singleOwnerInvariantHeld: boolean;
+} {
+  const enabledResumes = sim.loginResumeItems.filter(r => r.enabled);
+  const enabledResumeLabels = Object.freeze(enabledResumes.map(r => r.label));
+  const enabledResumeCount = enabledResumes.length;
+  const dualResumeDetected = enabledResumeCount > 1;
+  const enabledResumeOwners = new Set(enabledResumes.map(r => r.owner));
+
+  let activeWriters: number;
+  if (sim.activeOwner === 'both' || sim.cliOwner === 'both' || enabledResumeOwners.size > 1) {
+    activeWriters = 2;
+  } else if (sim.activeOwner === 'baton' && !sim.previousWriteFrozen) {
+    activeWriters = 2;
+  } else if (sim.activeOwner === 'unknown' || sim.cliOwner === 'unknown') {
+    activeWriters = 2;
+  } else if (sim.activeOwner === 'none') {
+    activeWriters = 0;
+  } else {
+    activeWriters = 1;
+  }
+
+  const dualWriteDetected = activeWriters > 1;
+  const singleOwnerInvariantHeld = !dualWriteDetected
+    && !dualResumeDetected
+    && sim.activeOwner !== 'unknown'
+    && sim.cliOwner !== 'unknown';
+
+  return {
+    enabledResumeLabels,
+    enabledResumeCount,
+    activeWriters,
+    dualWriteDetected,
+    dualResumeDetected,
+    singleOwnerInvariantHeld,
+  };
+}
+
+function deriveRollbackSteps(completedSteps: readonly string[]): string[] {
+  const done = new Set(completedSteps);
+  const plan: string[] = [];
+  if (done.has('enable-baton-owner')) plan.push('revoke-baton-owner');
+  if (done.has('handover-login-resume')) plan.push('restore-previous-login-resume');
+  if (done.has('handover-cli')) plan.push('restore-previous-cli');
+  plan.push('verify-single-owner-restored');
+  return plan;
+}
+
+function applyPostHandoffChangesToState(
+  sim: SimulatedOwnershipState,
+  changes: readonly PostHandoffChange[],
+): { ok: true; state: SimulatedOwnershipState } | { ok: false; reasonCode: string } {
+  let registryDigest = sim.preservedState.registryDigest;
+  const ports = [...sim.preservedState.ports];
+  const desiredStates: Record<string, 'running' | 'stopped'> = { ...sim.preservedState.desiredStates };
+  const whitelistRoots = [...sim.preservedState.whitelistRoots];
+  const projectLabels = sim.projectServiceLabels.map(p => ({ ...p }));
+
+  for (const chg of changes) {
+    if (!chg || typeof chg !== 'object' || chg.conflict === true || chg.owner !== 'baton') {
+      return { ok: false, reasonCode: 'post-handoff-change-conflict' };
+    }
+    if (chg.kind === 'desired-state' && (chg.desiredState === 'running' || chg.desiredState === 'stopped')) {
+      desiredStates[chg.projectId] = chg.desiredState;
+      for (const item of projectLabels) {
+        if (item.projectId === chg.projectId) item.desiredState = chg.desiredState;
+      }
+    } else if (chg.kind === 'port' && typeof chg.port === 'number' && Number.isSafeInteger(chg.port) && chg.port >= 1 && chg.port <= 65535) {
+      if (!ports.includes(chg.port)) ports.push(chg.port);
+      for (const item of projectLabels) {
+        if (item.projectId === chg.projectId) item.port = chg.port;
+      }
+    } else if (chg.kind === 'whitelist' && typeof chg.root === 'string' && chg.root.length > 0) {
+      if (chg.whitelistOp === 'remove') {
+        const idx = whitelistRoots.indexOf(chg.root);
+        if (idx >= 0) whitelistRoots.splice(idx, 1);
+      } else if (!whitelistRoots.includes(chg.root)) {
+        whitelistRoots.push(chg.root);
+      }
+    } else if (chg.kind === 'registration' && typeof chg.registryDigest === 'string' && hex64Schema.safeParse(chg.registryDigest).success) {
+      registryDigest = chg.registryDigest;
+    }
+  }
+
+  return {
+    ok: true,
+    state: cloneSimState({
+      ...sim,
+      projectServiceLabels: projectLabels,
+      preservedState: {
+        ...sim.preservedState,
+        registryDigest,
+        ports,
+        desiredStates,
+        whitelistRoots,
+      },
+    }),
+  };
+}
+
+function isPlanUnmodified(given: TakeoverPlan, expected: TakeoverPlan): boolean {
+  return given.planId === expected.planId
+    && given.fingerprint === expected.fingerprint
+    && given.confirmable === expected.confirmable
+    && given.previewOnly === expected.previewOnly
+    && given.isolatedDrill === true
+    && given.realExecutionEnabled === false
+    && given.mutations === 0
+    && given.project?.projectId === expected.project?.projectId
+    && given.project?.rootBindingId === expected.project?.rootBindingId
+    && Array.isArray(given.steps) && given.steps.length === expected.steps.length
+    && given.steps.every((s, idx) => s === expected.steps[idx])
+    && Array.isArray(given.rollbackOrder) && given.rollbackOrder.length === expected.rollbackOrder.length
+    && given.rollbackOrder.every((s, idx) => s === expected.rollbackOrder[idx]);
+}
+
+function isReceiptUnmodified(given: TakeoverReceipt, expected: TakeoverReceipt): boolean {
+  return given.receiptId === expected.receiptId
+    && given.planId === expected.planId
+    && given.fingerprint === expected.fingerprint
+    && given.status === expected.status
+    && given.isolatedDrill === true
+    && given.realExecutionEnabled === false
+    && given.realEffectApplied === false
+    && given.mutations === 0
+    && given.project?.projectId === expected.project?.projectId
+    && given.project?.rootBindingId === expected.project?.rootBindingId
+    && Array.isArray(given.completedSteps) && given.completedSteps.length === expected.completedSteps.length
+    && given.completedSteps.every((s, idx) => s === expected.completedSteps[idx]);
 }
 
 function buildPlanRequiredChecks(hasLoginResume: boolean): readonly RequiredTakeoverCheck[] {
@@ -580,11 +780,28 @@ function evaluateTakeoverBlockReasons(
  */
 export function planTakeover(facts: SerenaFacts, previous: OwnerFacts): TakeoverPlan {
   const planId = nextId('tkp');
+  const project = facts && typeof facts === 'object' && facts.project && projectRefSchema.safeParse(facts.project).success
+    ? Object.freeze({ projectId: facts.project.projectId, rootBindingId: facts.project.rootBindingId })
+    : undefined;
+
+  // 无论本次预览通过、阻断还是输入非法，只要存在目标作用域，立即淘汰同目标旧未消费 planId，绝不让旧批准存活。
+  if (project) {
+    const scopeKey = `${project.projectId}::${project.rootBindingId}`;
+    for (const [oldId, oldEntry] of pendingPlans.entries()) {
+      if (oldEntry.scopeKey === scopeKey) {
+        pendingPlans.delete(oldId);
+        removeFromOrder(pendingPlanOrder, oldId);
+        appendBounded(consumedPlanSet, consumedPlanRing, oldId);
+      }
+    }
+  }
+
   const parsedOwner = ownerFactsSchema.safeParse(previous);
   if (!parsedOwner.success || !facts || typeof facts !== 'object') {
     return Object.freeze({
       planId,
       fingerprint: createHash('sha256').update(`invalid-plan:${planId}`).digest('hex'),
+      ...(project ? { project } : {}),
       isolatedDrill: true,
       realExecutionEnabled: false,
       mutations: 0,
@@ -607,9 +824,6 @@ export function planTakeover(facts: SerenaFacts, previous: OwnerFacts): Takeover
   const evalRes = evaluateTakeoverBlockReasons(facts, owner);
   const fingerprint = computeTakeoverFingerprint(facts, owner);
   const confirmable = evalRes.reasons.length === 0;
-  const project = facts.project && projectRefSchema.safeParse(facts.project).success
-    ? Object.freeze({ projectId: facts.project.projectId, rootBindingId: facts.project.rootBindingId })
-    : undefined;
   const requiredChecks = confirmable
     ? buildPlanRequiredChecks(owner.loginResumeItems.length > 0)
     : Object.freeze([]);
@@ -637,14 +851,6 @@ export function planTakeover(facts: SerenaFacts, previous: OwnerFacts): Takeover
 
   if (confirmable && project) {
     const scopeKey = `${project.projectId}::${project.rootBindingId}`;
-    // 同目标重复预览立即淘汰旧未消费 planId 入有界已消费环，绝不复活旧批准。
-    for (const [oldId, oldEntry] of pendingPlans.entries()) {
-      if (oldEntry.scopeKey === scopeKey) {
-        pendingPlans.delete(oldId);
-        removeFromOrder(pendingPlanOrder, oldId);
-        appendBounded(consumedPlanSet, consumedPlanRing, oldId);
-      }
-    }
     pendingPlans.set(planId, {
       plan,
       scopeKey,
@@ -681,14 +887,18 @@ export function confirmTakeoverPlan(
     return Object.freeze({ ok: false, status: 'rejected', reasonCode: 'stale-plan' });
   }
   const entry = pendingPlans.get(plan.planId);
-  if (!entry || entry.plan.fingerprint !== plan.fingerprint) {
+  if (!entry) {
     return Object.freeze({ ok: false, status: 'rejected', reasonCode: 'stale-plan' });
   }
 
-  // 立即一次性移出活跃表并入有界已消费环，无论取消、拒绝还是批准均绝不复活。
+  // 立即一次性移出活跃表并入有界已消费环，无论取消、拒绝、篡改还是批准均绝不复活。
   pendingPlans.delete(plan.planId);
   removeFromOrder(pendingPlanOrder, plan.planId);
   appendBounded(consumedPlanSet, consumedPlanRing, plan.planId);
+
+  if (!isPlanUnmodified(plan, entry.plan)) {
+    return Object.freeze({ ok: false, status: 'rejected', reasonCode: 'forged-plan' });
+  }
 
   if (!decision || typeof decision !== 'object') {
     return Object.freeze({ ok: false, status: 'rejected', reasonCode: 'permission-denied' });
@@ -752,7 +962,7 @@ export function confirmTakeoverRollback(
     return Object.freeze({ ok: false, status: 'rejected', reasonCode: 'approval-replayed' });
   }
   const candidate = rollbackCandidates.get(receipt.receiptId);
-  if (!candidate || candidate.completed || candidate.receipt.fingerprint !== receipt.fingerprint) {
+  if (!candidate || candidate.completed || !isReceiptUnmodified(receipt, candidate.receipt)) {
     return Object.freeze({ ok: false, status: 'rejected', reasonCode: 'forged-receipt' });
   }
   if (!decision || typeof decision !== 'object') {
@@ -803,31 +1013,37 @@ export async function applyTakeover(
   const rejectReceipt = (
     reasonCode: string,
     notice: string,
-    opts?: { project?: ProjectRef; ownerEpoch?: number; owner?: OwnerManagerKind; cli?: OwnerManagerKind },
-  ): TakeoverReceipt => Object.freeze({
-    receiptId,
-    planId: plan?.planId ?? 'tkp-invalid',
-    fingerprint: plan?.fingerprint ?? '0'.repeat(64),
-    ...(opts?.project ? { project: opts.project } : {}),
-    isolatedDrill: true,
-    realExecutionEnabled: false,
-    realEffectApplied: false,
-    mutations: 0,
-    desiredStatePreserved: true,
-    status: 'rejected',
-    reasonCode,
-    notice,
-    completedSteps: Object.freeze([]),
-    stepTrace: Object.freeze([]),
-    singleOwnerInvariantHeld: true,
-    dualWriteDetected: false,
-    dualResumeDetected: false,
-    resultingOwner: opts?.owner ?? 'unknown',
-    resultingCliOwner: opts?.cli ?? 'unknown',
-    resultingOwnerEpoch: opts?.ownerEpoch ?? 0,
-    rollbackOrder: ROLLBACK_STEP_ORDER,
-    missingSources: RUNTIME_REQUIREMENT_KEYS,
-  });
+    opts?: { project?: ProjectRef; ownerEpoch?: number; owner?: OwnerManagerKind; cli?: OwnerManagerKind; simState?: SimulatedOwnershipState },
+  ): TakeoverReceipt => {
+    const metrics = opts?.simState
+      ? computeOwnershipMetrics(opts.simState)
+      : { singleOwnerInvariantHeld: false, dualWriteDetected: false, dualResumeDetected: false };
+    return Object.freeze({
+      receiptId,
+      planId: plan?.planId ?? 'tkp-invalid',
+      fingerprint: plan?.fingerprint ?? '0'.repeat(64),
+      ...(opts?.project ? { project: opts.project } : {}),
+      isolatedDrill: true,
+      realExecutionEnabled: false,
+      realEffectApplied: false,
+      mutations: 0,
+      desiredStatePreserved: true,
+      status: 'rejected',
+      reasonCode,
+      notice,
+      completedSteps: Object.freeze([]),
+      stepTrace: Object.freeze([]),
+      singleOwnerInvariantHeld: opts?.simState ? metrics.singleOwnerInvariantHeld : true,
+      dualWriteDetected: metrics.dualWriteDetected,
+      dualResumeDetected: metrics.dualResumeDetected,
+      resultingOwner: opts?.simState?.activeOwner ?? opts?.owner ?? 'unknown',
+      resultingCliOwner: opts?.simState?.cliOwner ?? opts?.cli ?? 'unknown',
+      resultingOwnerEpoch: opts?.simState?.ownerEpoch ?? opts?.ownerEpoch ?? 0,
+      ...(opts?.simState ? { resultingState: opts.simState } : {}),
+      rollbackOrder: ROLLBACK_STEP_ORDER,
+      missingSources: RUNTIME_REQUIREMENT_KEYS,
+    });
+  };
 
   if (!plan || !plan.confirmable || plan.previewOnly || !plan.project) {
     return rejectReceipt(plan?.reasonCode || 'permission-denied', '交接计划未通过前置停写与安全门禁，已拒绝。');
@@ -847,44 +1063,48 @@ export async function applyTakeover(
     return rejectReceipt('action-mismatch', '批准动作与交接不匹配，已拒绝。', { project: plan.project });
   }
   if (grant.planId !== plan.planId || grant.fingerprint !== plan.fingerprint
-    || approval.fingerprint !== plan.fingerprint || approval.target !== plan.project.rootBindingId) {
+    || approval.fingerprint !== plan.fingerprint
+    || approval.target !== plan.project.rootBindingId
+    || grant.project.projectId !== plan.project.projectId
+    || grant.project.rootBindingId !== plan.project.rootBindingId) {
     grant.used = true;
     return rejectReceipt('cross-target-approval', '批准绑定目标或指纹与当前交接计划不匹配，已拒绝。', { project: plan.project });
   }
 
-  const lockKey = grant.project.rootBindingId;
-  if (activeTargetLocks.has(lockKey)) {
+  // 全局唯一交接互斥锁：绝不允许同项目或跨项目并发争用全局唯一 CLI 与登录恢复项。
+  const lockToken = `${grant.project.projectId}::${grant.project.rootBindingId}::${receiptId}`;
+  if (globalHandoffLockHolder !== null) {
     grant.used = true;
-    return rejectReceipt('concurrent-takeover', '同一目标已有在途交接操作，已按互斥锁拒绝。', {
+    return rejectReceipt('concurrent-takeover', '已有在途交接或回退操作占用全局唯一 CLI/恢复项互斥锁，已拒绝并发请求。', {
       project: grant.project,
-      owner: grant.owner.activeOwner,
-      cli: grant.owner.cliOwner,
-      ownerEpoch: grant.owner.ownerEpoch,
+      simState: makeInitialSimState(grant.owner),
     });
   }
 
   grant.used = true;
-  activeTargetLocks.add(lockKey);
+  globalHandoffLockHolder = lockToken;
   try {
-    const preserved = clonePreservedState(grant.owner.preservedState);
+    let simState = makeInitialSimState(grant.owner);
     const completedSteps: string[] = [];
     const stepTrace: TakeoverStepTrace[] = [];
 
-    let currentOwner: OwnerManagerKind = grant.owner.activeOwner;
-    let currentCli: OwnerManagerKind = grant.owner.cliOwner;
-    let enabledResumeCount = grant.owner.loginResumeItems.filter(r => r.enabled).length;
-    let ownerEpoch = grant.owner.ownerEpoch;
-
     const pauseAt = (failedStep: string, reasonCode: string, notice: string): TakeoverReceipt => {
+      const frozenSim = cloneSimState(simState);
+      const metrics = computeOwnershipMetrics(frozenSim);
       stepTrace.push(Object.freeze({
         step: failedStep,
         status: 'failed',
-        activeOwner: currentOwner,
-        cliOwner: currentCli,
-        enabledResumeCount,
-        activeWriters: currentOwner === 'both' ? 2 : (currentOwner === 'none' ? 0 : 1),
-        singleOwnerInvariantHeld: currentOwner !== 'both' && enabledResumeCount <= 1,
+        beforeOwner: frozenSim.activeOwner,
+        beforeCliOwner: frozenSim.cliOwner,
+        activeOwner: frozenSim.activeOwner,
+        cliOwner: frozenSim.cliOwner,
+        cliBinaryRef: frozenSim.cliBinaryRef,
+        enabledResumeLabels: metrics.enabledResumeLabels,
+        enabledResumeCount: metrics.enabledResumeCount,
+        activeWriters: metrics.activeWriters,
+        singleOwnerInvariantHeld: metrics.singleOwnerInvariantHeld,
       }));
+      const rollbackSteps = deriveRollbackSteps(completedSteps);
       const pausedReceipt: TakeoverReceipt = Object.freeze({
         receiptId,
         planId: plan.planId,
@@ -901,14 +1121,15 @@ export async function applyTakeover(
         completedSteps: Object.freeze([...completedSteps]),
         failedStep,
         stepTrace: Object.freeze([...stepTrace]),
-        singleOwnerInvariantHeld: currentOwner !== 'both' && enabledResumeCount <= 1,
-        dualWriteDetected: false,
-        dualResumeDetected: enabledResumeCount > 1,
-        resultingOwner: currentOwner,
-        resultingCliOwner: currentCli,
-        resultingOwnerEpoch: ownerEpoch,
-        preservedState: preserved,
-        rollbackOrder: ROLLBACK_STEP_ORDER,
+        singleOwnerInvariantHeld: metrics.singleOwnerInvariantHeld,
+        dualWriteDetected: metrics.dualWriteDetected,
+        dualResumeDetected: metrics.dualResumeDetected,
+        resultingOwner: frozenSim.activeOwner,
+        resultingCliOwner: frozenSim.cliOwner,
+        resultingOwnerEpoch: frozenSim.ownerEpoch,
+        resultingState: frozenSim,
+        preservedState: frozenSim.preservedState,
+        rollbackOrder: Object.freeze([...rollbackSteps]),
         missingSources: RUNTIME_REQUIREMENT_KEYS,
       });
       registerRollbackCandidate({
@@ -916,8 +1137,10 @@ export async function applyTakeover(
         project: grant.project,
         initialOwner: grant.owner,
         completedSteps: [...completedSteps],
-        preservedState: preserved,
-        currentOwner,
+        simState: frozenSim,
+        remainingRollbackSteps: rollbackSteps,
+        completedRollbackSteps: [],
+        mergedPostChanges: [],
         completed: false,
       });
       return pausedReceipt;
@@ -925,7 +1148,12 @@ export async function applyTakeover(
 
     for (const step of TAKEOVER_STEP_ORDER) {
       if (drillContext?.inspectCurrent) {
-        const live = await drillContext.inspectCurrent();
+        let live: Awaited<ReturnType<NonNullable<TakeoverDrillContext['inspectCurrent']>>>;
+        try {
+          live = await drillContext.inspectCurrent();
+        } catch {
+          return pauseAt(step, 'probe-interrupted', `步骤 ${step} 执行前实时探针中断，已安全暂停并保留可恢复快照。`);
+        }
         if (live.legacyReasserted) {
           return pauseAt(step, 'legacy-reassert-risk', '交接过程中检测到旧管理方重启或覆写风险，已立即暂停并保留可回退快照。');
         }
@@ -934,7 +1162,21 @@ export async function applyTakeover(
         }
         if (live.facts || live.owner) {
           const checkFacts = live.facts ?? grant.facts;
-          const checkOwner = live.owner ?? grant.owner;
+          const checkOwnerRaw = live.owner ?? grant.owner;
+          const parsedLiveOwner = ownerFactsSchema.safeParse(checkOwnerRaw);
+          if (!parsedLiveOwner.success) {
+            return pauseAt(step, 'unverified-facts', '交接期间实时管理方状态非法，已安全暂停。');
+          }
+          const checkOwner = parsedLiveOwner.data;
+          if (!checkFacts.project
+            || checkFacts.project.projectId !== grant.project.projectId
+            || checkFacts.project.rootBindingId !== grant.project.rootBindingId) {
+            return pauseAt(step, 'project-mismatch', '交接期间检测到项目身份错配，已安全暂停。');
+          }
+          const liveEval = evaluateTakeoverBlockReasons(checkFacts, checkOwner);
+          if (liveEval.reasons.length > 0) {
+            return pauseAt(step, liveEval.reasons[0]!, `交接期间前置条件失效（${liveEval.reasons[0]}），已安全暂停并保留快照。`);
+          }
           if (computeTakeoverFingerprint(checkFacts, checkOwner) !== grant.fingerprint) {
             return pauseAt(step, 'stale-plan', '交接执行前事实已发生漂移，已暂停并保留原快照。');
           }
@@ -942,46 +1184,101 @@ export async function applyTakeover(
       }
 
       if (drillContext?.injectFailureAtStep === step) {
-        return pauseAt(step, 'step-failed-paused', `步骤 ${step} 发生隔离演练中断，已立即暂停并保留可恢复版本（无双管理、无双恢复）。`);
+        return pauseAt(step, 'step-failed-paused', `步骤 ${step} 发生隔离演练中断，已立即暂停并保留可恢复版本。`);
       }
 
-      // 执行单步纯内存受控状态转换（零真实写入），每步严格维持 activeWriters <= 1 且 enabledResumeCount <= 1
+      const beforeOwner = simState.activeOwner;
+      const beforeCliOwner = simState.cliOwner;
+
+      // 在内存中逐步真实更新模拟状态，并实时按结果计算不变量（绝不使用常量代替校验）
       switch (step) {
         case 'verify-previous-stop-write':
-          // 锁定旧方进入停写态，当前活跃写者清零
-          currentOwner = 'none';
+          simState = cloneSimState({
+            ...simState,
+            previousWriteFrozen: true,
+            activeOwner: 'none',
+          });
           break;
         case 'snapshot-prestate':
-          // 固化不可变前态快照，不引入第二个写者
+          // 固化当前不可变前态快照，核验前后快照一致且零双写
+          simState = cloneSimState(simState);
           break;
-        case 'handover-cli':
-          // 先释旧 CLI，再绑定唯一 Baton CLI
-          currentCli = 'none';
-          currentCli = 'baton';
+        case 'handover-cli': {
+          // 两阶段切换：先清空旧 CLI 归属，再切到唯一 Baton 隔离执行器
+          const clearedCli = cloneSimState({ ...simState, cliOwner: 'none', cliBinaryRef: '' });
+          if (clearedCli.cliOwner !== 'none') {
+            return pauseAt(step, 'dual-manager-detected', '释放旧 CLI 失败，已安全暂停。');
+          }
+          simState = cloneSimState({
+            ...clearedCli,
+            cliOwner: 'baton',
+            cliBinaryRef: grant.owner.candidateBatonExecutorRef,
+          });
           break;
-        case 'handover-login-resume':
-          // 先停旧登录恢复项归零，再启用唯一 Baton 登录恢复项（与逐项目 serviceLabel 严格分离）
-          enabledResumeCount = 0;
-          enabledResumeCount = 1;
+        }
+        case 'handover-login-resume': {
+          // 两阶段切换：先停用所有旧恢复项确认启用数归零，再启用唯一 Baton 登录恢复项
+          const disabledLegacy = simState.loginResumeItems.map(item => Object.freeze({ ...item, enabled: false }));
+          const zeroState = cloneSimState({ ...simState, loginResumeItems: disabledLegacy });
+          if (computeOwnershipMetrics(zeroState).enabledResumeCount !== 0) {
+            return pauseAt(step, 'dual-resume-items-detected', '停用旧登录恢复项未归零，已安全暂停。');
+          }
+          const batonResumeLabel = 'local.baton.serena.resume';
+          if (simState.projectServiceLabels.some(p => p.serviceLabel === batonResumeLabel)) {
+            return pauseAt(step, 'service-label-collision', 'Baton 登录恢复项标识与逐项目服务标识冲突，已安全暂停。');
+          }
+          simState = cloneSimState({
+            ...zeroState,
+            loginResumeItems: [
+              ...disabledLegacy,
+              {
+                id: 'baton-login-resume',
+                label: batonResumeLabel,
+                owner: 'baton',
+                enabled: true,
+                targetExecutorRef: grant.owner.candidateBatonExecutorRef,
+              },
+            ],
+          });
           break;
+        }
         case 'enable-baton-owner':
-          currentOwner = 'baton';
-          ownerEpoch = grant.owner.ownerEpoch + 1;
+          simState = cloneSimState({
+            ...simState,
+            activeOwner: 'baton',
+            ownerEpoch: grant.owner.ownerEpoch + 1,
+            projectServiceLabels: simState.projectServiceLabels.map(item => ({
+              ...item,
+              owner: 'baton' as const,
+            })),
+          });
           break;
+      }
+
+      const afterMetrics = computeOwnershipMetrics(simState);
+      if (!afterMetrics.singleOwnerInvariantHeld) {
+        return pauseAt(step, 'dual-manager-detected', `步骤 ${step} 后单一管理权不变量未满足，已安全暂停。`);
       }
 
       completedSteps.push(step);
       stepTrace.push(Object.freeze({
         step,
         status: 'completed',
-        activeOwner: currentOwner,
-        cliOwner: currentCli,
-        enabledResumeCount,
-        activeWriters: currentOwner === 'none' ? 0 : 1,
-        singleOwnerInvariantHeld: currentOwner !== 'both' && enabledResumeCount <= 1,
+        beforeOwner,
+        beforeCliOwner,
+        activeOwner: simState.activeOwner,
+        cliOwner: simState.cliOwner,
+        cliBinaryRef: simState.cliBinaryRef,
+        enabledResumeLabels: afterMetrics.enabledResumeLabels,
+        enabledResumeCount: afterMetrics.enabledResumeCount,
+        activeWriters: afterMetrics.activeWriters,
+        singleOwnerInvariantHeld: afterMetrics.singleOwnerInvariantHeld,
       }));
     }
 
+    const finalSim = cloneSimState(simState);
+    const finalMetrics = computeOwnershipMetrics(finalSim);
+    const rollbackSteps = deriveRollbackSteps(completedSteps);
     const doneReceipt: TakeoverReceipt = Object.freeze({
       receiptId,
       planId: plan.planId,
@@ -994,17 +1291,18 @@ export async function applyTakeover(
       desiredStatePreserved: true,
       status: 'drill-validated',
       reasonCode: 'isolated-drill-only',
-      notice: '隔离演练已完成 5 步单管理权交接模拟；因无获准独立管理核心与真实停写执行授权，未发生任何实际切换或写入。',
+      notice: '隔离演练已完成 5 步内存单管理权交接模拟；因无获准独立管理核心与真实停写授权，未发生任何实际切换或系统写入。',
       completedSteps: Object.freeze([...completedSteps]),
       stepTrace: Object.freeze([...stepTrace]),
-      singleOwnerInvariantHeld: true,
-      dualWriteDetected: false,
-      dualResumeDetected: false,
-      resultingOwner: currentOwner,
-      resultingCliOwner: currentCli,
-      resultingOwnerEpoch: ownerEpoch,
-      preservedState: preserved,
-      rollbackOrder: ROLLBACK_STEP_ORDER,
+      singleOwnerInvariantHeld: finalMetrics.singleOwnerInvariantHeld,
+      dualWriteDetected: finalMetrics.dualWriteDetected,
+      dualResumeDetected: finalMetrics.dualResumeDetected,
+      resultingOwner: finalSim.activeOwner,
+      resultingCliOwner: finalSim.cliOwner,
+      resultingOwnerEpoch: finalSim.ownerEpoch,
+      resultingState: finalSim,
+      preservedState: finalSim.preservedState,
+      rollbackOrder: Object.freeze([...rollbackSteps]),
       missingSources: RUNTIME_REQUIREMENT_KEYS,
     });
 
@@ -1013,13 +1311,17 @@ export async function applyTakeover(
       project: grant.project,
       initialOwner: grant.owner,
       completedSteps: [...completedSteps],
-      preservedState: preserved,
-      currentOwner,
+      simState: finalSim,
+      remainingRollbackSteps: rollbackSteps,
+      completedRollbackSteps: [],
+      mergedPostChanges: [],
       completed: false,
     });
     return doneReceipt;
   } finally {
-    activeTargetLocks.delete(lockKey);
+    if (globalHandoffLockHolder === lockToken) {
+      globalHandoffLockHolder = null;
+    }
   }
 }
 
@@ -1037,34 +1339,43 @@ export async function rollbackTakeover(
     notice: string,
     opts?: {
       steps?: readonly string[];
+      trace?: readonly TakeoverStepTrace[];
       failedStep?: string;
       retryable?: boolean;
+      newOwnerRevoked?: boolean;
+      simState?: SimulatedOwnershipState;
       owner?: OwnerManagerKind;
-      preserved?: TakeoverPreservedState;
       postChanges?: readonly PostHandoffChange[];
     },
-  ): TakeoverRollbackResult => Object.freeze({
-    ok: false,
-    status: 'rejected',
-    policyApproved: false,
-    action: 'takeover-rollback',
-    isolatedDrill: true,
-    realExecutionEnabled: false,
-    realEffectApplied: false,
-    mutations: 0,
-    desiredStatePreserved: true,
-    reasonCode,
-    notice,
-    rollbackStepsExecuted: Object.freeze([...(opts?.steps ?? [])]),
-    ...(opts?.failedStep ? { failedStep: opts.failedStep } : {}),
-    retryable: opts?.retryable ?? false,
-    singleOwnerInvariantHeld: true,
-    dualResumeDetected: false,
-    restoredOwner: opts?.owner ?? 'unknown',
-    preservedPostChanges: Object.freeze([...(opts?.postChanges ?? [])]),
-    ...(opts?.preserved ? { preservedState: opts.preserved } : {}),
-    missingSources: RUNTIME_REQUIREMENT_KEYS,
-  });
+  ): TakeoverRollbackResult => {
+    const metrics = opts?.simState
+      ? computeOwnershipMetrics(opts.simState)
+      : { singleOwnerInvariantHeld: true, dualResumeDetected: false };
+    return Object.freeze({
+      ok: false,
+      status: 'rejected',
+      policyApproved: false,
+      action: 'takeover-rollback',
+      isolatedDrill: true,
+      realExecutionEnabled: false,
+      realEffectApplied: false,
+      mutations: 0,
+      desiredStatePreserved: true,
+      reasonCode,
+      notice,
+      rollbackStepsExecuted: Object.freeze([...(opts?.steps ?? [])]),
+      rollbackStepTrace: Object.freeze([...(opts?.trace ?? [])]),
+      ...(opts?.failedStep ? { failedStep: opts.failedStep } : {}),
+      retryable: opts?.retryable ?? false,
+      newOwnerRevoked: opts?.newOwnerRevoked ?? (opts?.simState ? opts.simState.activeOwner !== 'baton' : false),
+      singleOwnerInvariantHeld: metrics.singleOwnerInvariantHeld,
+      dualResumeDetected: metrics.dualResumeDetected,
+      restoredOwner: opts?.simState?.activeOwner ?? opts?.owner ?? 'unknown',
+      ...(opts?.simState ? { resultingState: opts.simState, preservedState: opts.simState.preservedState } : {}),
+      preservedPostChanges: Object.freeze([...(opts?.postChanges ?? [])]),
+      missingSources: RUNTIME_REQUIREMENT_KEYS,
+    });
+  };
 
   if (!receipt || !receipt.receiptId) {
     return rejectRollback('invalid-receipt', '缺少有效交接回执，无法执行逆序回退。');
@@ -1086,91 +1397,222 @@ export async function rollbackTakeover(
   }
 
   const candidate = rollbackCandidates.get(receipt.receiptId);
-  if (!candidate || candidate.completed) {
+  if (!candidate || candidate.completed || !isReceiptUnmodified(receipt, candidate.receipt)) {
     grant.used = true;
-    return rejectRollback('approval-replayed', '该交接回执已完成回退或不存在可恢复候选记录。');
+    return rejectRollback('forged-receipt', '交接回执已完成回退、不存在或已被篡改，已拒绝。');
   }
 
-  const lockKey = grant.project.rootBindingId;
-  if (activeTargetLocks.has(lockKey)) {
+  const lockToken = `rb::${grant.project.projectId}::${grant.project.rootBindingId}::${receipt.receiptId}`;
+  if (globalHandoffLockHolder !== null) {
     grant.used = true;
-    return rejectRollback('concurrent-takeover', '同一目标正在进行交接或回退，已按互斥锁拒绝。');
+    return rejectRollback('concurrent-takeover', '已有在途交接或回退操作占用全局唯一互斥锁，已拒绝并发回退。', {
+      simState: candidate.simState,
+    });
   }
 
   grant.used = true;
-  activeTargetLocks.add(lockKey);
+  globalHandoffLockHolder = lockToken;
   try {
-    let observedOwner: OwnerManagerKind = candidate.currentOwner;
-    let postChanges: readonly PostHandoffChange[] = Object.freeze([]);
+    let simState = cloneSimState(candidate.simState);
+    let postChanges: readonly PostHandoffChange[] = Object.freeze([...candidate.mergedPostChanges]);
+
     if (drillContext?.inspectCurrent) {
-      const live = await drillContext.inspectCurrent();
-      if (live.activeOwner !== undefined) observedOwner = live.activeOwner;
-      if (live.postHandoffChanges) postChanges = Object.freeze([...live.postHandoffChanges]);
-    }
-
-    // 核对归属：只允许从 baton 或中断暂停态（none / proxy-rs）执行回退；unknown 或 both 立即阻断。
-    if (observedOwner !== 'baton' && observedOwner !== 'none' && observedOwner !== 'proxy-rs') {
-      return rejectRollback('wrong-owner', '当前管理归属异常或未知，已阻断回退以防越权覆写。', {
-        owner: observedOwner,
-        preserved: candidate.preservedState,
-      });
-    }
-
-    // 核对交接后产生的后续变更：若存在冲突或不可信外源变更，暂停回退，绝不静默覆盖。
-    for (const chg of postChanges) {
-      if (chg.conflict === true || chg.owner !== 'baton') {
+      let live: Awaited<ReturnType<NonNullable<RollbackDrillContext['inspectCurrent']>>>;
+      try {
+        live = await drillContext.inspectCurrent();
+      } catch {
+        return rejectRollback('probe-interrupted', '回退前实时核验探针中断，已安全暂停并保留当前状态。', {
+          retryable: true,
+          simState,
+          postChanges,
+        });
+      }
+      if (live.dualResumeDetected === true) {
+        return rejectRollback('dual-resume-items-detected', '回退前检测到双登录恢复项，已阻断回退以防双恢复。', {
+          retryable: true,
+          simState,
+          postChanges,
+        });
+      }
+      if (live.ownerEpoch !== undefined && live.ownerEpoch !== simState.ownerEpoch) {
+        return rejectRollback('owner-mismatch', '当前管理代次与预期交接状态不一致，已阻断回退。', {
+          simState,
+          postChanges,
+        });
+      }
+      if (live.activeOwner !== undefined && live.activeOwner !== simState.activeOwner) {
+        // 已完整切换至 baton 或处于停写暂停态时观测到 proxy-rs 重新出现，属于旧方违背停写反扑，绝不可当作正常回退放行。
+        const code = (simState.activeOwner === 'baton' || simState.previousWriteFrozen) && live.activeOwner === 'proxy-rs'
+          ? 'legacy-reassert-risk'
+          : 'wrong-owner';
         return rejectRollback(
-          'post-handoff-change-conflict',
-          '检测到交接后的冲突或外部未验证变更，已暂停回退以避免覆盖合法改动。',
+          code,
+          code === 'legacy-reassert-risk'
+            ? '交接后检测到旧管理方反扑重现，与当前交接进度冲突，已阻断回退。'
+            : '当前观测管理归属与本次交接进度不匹配，已阻断回退以防越权覆写。',
           {
-            retryable: true,
-            owner: observedOwner,
-            preserved: candidate.preservedState,
+            simState,
+            owner: live.activeOwner,
             postChanges,
           },
         );
       }
+      if (live.postHandoffChanges && live.postHandoffChanges.length > 0) {
+        const merged = applyPostHandoffChangesToState(simState, live.postHandoffChanges);
+        if (!merged.ok) {
+          return rejectRollback(
+            merged.reasonCode,
+            '检测到交接后的冲突或外部未验证变更，已暂停回退以避免覆盖合法改动。',
+            {
+              retryable: true,
+              simState,
+              postChanges: live.postHandoffChanges,
+            },
+          );
+        }
+        simState = merged.state;
+        const existingIds = new Set(candidate.mergedPostChanges.map(c => c.changeId));
+        for (const chg of live.postHandoffChanges) {
+          if (!existingIds.has(chg.changeId)) {
+            candidate.mergedPostChanges.push(chg);
+            existingIds.add(chg.changeId);
+          }
+        }
+        candidate.simState = simState;
+        postChanges = Object.freeze([...candidate.mergedPostChanges]);
+      }
     }
 
-    const executed: string[] = [];
-    let liveOwner: OwnerManagerKind = observedOwner;
+    const executedThisCall: string[] = [];
+    const stepTrace: TakeoverStepTrace[] = [];
 
-    for (const step of ROLLBACK_STEP_ORDER) {
+    // 从上次安全暂停态的剩余逆序补偿步骤继续执行（不重复已完成的补偿步，也不丢失已合入的合法后续变更）
+    while (candidate.remainingRollbackSteps.length > 0) {
+      const step = candidate.remainingRollbackSteps[0]!;
+      const beforeOwner = simState.activeOwner;
+      const beforeCliOwner = simState.cliOwner;
+
       if (drillContext?.injectRollbackFailureAtStep === step) {
-        // 第一步 revoke-baton-owner 已先撤销新权，故障时保持零双写暂停态并允许重新确认后重试
-        candidate.currentOwner = liveOwner;
-        return rejectRollback(
-          'rollback-failed-paused',
-          `逆序回退在步骤 ${step} 中断；新管理权已先撤销，当前处于零双写安全暂停态，可重新确认后继续回退。`,
-          {
-            steps: executed,
-            failedStep: step,
-            retryable: true,
-            owner: liveOwner,
-            preserved: candidate.preservedState,
-            postChanges,
-          },
-        );
+        candidate.simState = simState;
+        const metrics = computeOwnershipMetrics(simState);
+        stepTrace.push(Object.freeze({
+          step,
+          status: 'failed',
+          beforeOwner,
+          beforeCliOwner,
+          activeOwner: simState.activeOwner,
+          cliOwner: simState.cliOwner,
+          cliBinaryRef: simState.cliBinaryRef,
+          enabledResumeLabels: metrics.enabledResumeLabels,
+          enabledResumeCount: metrics.enabledResumeCount,
+          activeWriters: metrics.activeWriters,
+          singleOwnerInvariantHeld: metrics.singleOwnerInvariantHeld,
+        }));
+        const revoked = simState.activeOwner !== 'baton';
+        const pauseNotice = step === 'revoke-baton-owner'
+          ? '逆序回退首步撤销 Baton 新管理权失败：新管理权尚未撤销，未触碰旧管理方，保持单管理权无双写，可重新确认后重试。'
+          : `逆序回退在步骤 ${step} 中断：${revoked ? '新管理权已撤销，' : ''}当前保持单管理权安全暂停态，可重新确认后从断点继续回退。`;
+        return rejectRollback('rollback-failed-paused', pauseNotice, {
+          steps: [...candidate.completedRollbackSteps],
+          trace: stepTrace,
+          failedStep: step,
+          retryable: true,
+          newOwnerRevoked: revoked,
+          simState,
+          postChanges,
+        });
       }
 
       switch (step) {
         case 'revoke-baton-owner':
-          liveOwner = 'none';
+          simState = cloneSimState({
+            ...simState,
+            activeOwner: 'none',
+            projectServiceLabels: simState.projectServiceLabels.map(item => ({
+              ...item,
+              owner: 'none' as const,
+            })),
+          });
           break;
-        case 'restore-previous-login-resume':
-          // 先确保新恢复项归零，再恢复旧方唯一登录恢复项
+        case 'restore-previous-login-resume': {
+          // 两阶段逆序：先将 Baton 登录恢复项停用并验证归零，再按前态恢复原旧方唯一登录恢复项
+          const clearedBaton = simState.loginResumeItems.map(item => Object.freeze({ ...item, enabled: false }));
+          const zeroState = cloneSimState({ ...simState, loginResumeItems: clearedBaton });
+          if (computeOwnershipMetrics(zeroState).enabledResumeCount !== 0) {
+            return rejectRollback('dual-resume-items-detected', '停用 Baton 恢复项未归零，已暂停回退。', {
+              steps: [...candidate.completedRollbackSteps],
+              trace: stepTrace,
+              failedStep: step,
+              retryable: true,
+              simState: zeroState,
+              postChanges,
+            });
+          }
+          const restoredResumes = candidate.initialOwner.loginResumeItems.map(item => Object.freeze({ ...item }));
+          simState = cloneSimState({
+            ...zeroState,
+            loginResumeItems: restoredResumes,
+          });
           break;
-        case 'restore-previous-cli':
-          // 先释放 Baton CLI，再恢复旧方唯一 CLI
+        }
+        case 'restore-previous-cli': {
+          // 两阶段逆序：先释放 Baton CLI，再恢复旧方唯一 CLI 归属与逻辑引用
+          const releasedCli = cloneSimState({ ...simState, cliOwner: 'none', cliBinaryRef: '' });
+          simState = cloneSimState({
+            ...releasedCli,
+            cliOwner: candidate.initialOwner.cliOwner,
+            cliBinaryRef: candidate.initialOwner.cliBinaryRef,
+          });
           break;
+        }
         case 'verify-single-owner-restored':
-          liveOwner = 'proxy-rs';
+          simState = cloneSimState({
+            ...simState,
+            previousWriteFrozen: false,
+            activeOwner: candidate.initialOwner.activeOwner,
+            projectServiceLabels: simState.projectServiceLabels.map(item => ({
+              ...item,
+              owner: candidate.initialOwner.activeOwner,
+            })),
+          });
           break;
       }
-      executed.push(step);
+
+      const afterMetrics = computeOwnershipMetrics(simState);
+      if (!afterMetrics.singleOwnerInvariantHeld) {
+        candidate.simState = simState;
+        return rejectRollback('dual-manager-detected', `逆序步骤 ${step} 后单一管理权不变量未满足，已暂停。`, {
+          steps: [...candidate.completedRollbackSteps],
+          trace: stepTrace,
+          failedStep: step,
+          retryable: true,
+          simState,
+          postChanges,
+        });
+      }
+
+      candidate.remainingRollbackSteps.shift();
+      candidate.completedRollbackSteps.push(step);
+      candidate.simState = simState;
+      executedThisCall.push(step);
+      stepTrace.push(Object.freeze({
+        step,
+        status: 'completed',
+        beforeOwner,
+        beforeCliOwner,
+        activeOwner: simState.activeOwner,
+        cliOwner: simState.cliOwner,
+        cliBinaryRef: simState.cliBinaryRef,
+        enabledResumeLabels: afterMetrics.enabledResumeLabels,
+        enabledResumeCount: afterMetrics.enabledResumeCount,
+        activeWriters: afterMetrics.activeWriters,
+        singleOwnerInvariantHeld: afterMetrics.singleOwnerInvariantHeld,
+      }));
     }
 
-    candidate.currentOwner = 'proxy-rs';
+    const finalSim = cloneSimState(simState);
+    const finalMetrics = computeOwnershipMetrics(finalSim);
+    const allExecuted = Object.freeze([...candidate.completedRollbackSteps]);
     candidate.completed = true;
     rollbackCandidates.delete(receipt.receiptId);
     removeFromOrder(rollbackCandidateOrder, receipt.receiptId);
@@ -1187,18 +1629,23 @@ export async function rollbackTakeover(
       mutations: 0,
       desiredStatePreserved: true,
       reasonCode: 'isolated-drill-only',
-      notice: '隔离演练已完成严格逆序回退（先撤销新管理权再恢复旧方，保留后续合法更改且零真实写入）。',
-      rollbackStepsExecuted: Object.freeze(executed),
+      notice: `隔离演练已完成严格逆序回退（本次执行 ${executedThisCall.length} 步，总计 ${allExecuted.length} 步，已恢复旧方单一管理权并完整保留后续合法更改，零真实写入）。`,
+      rollbackStepsExecuted: allExecuted,
+      rollbackStepTrace: Object.freeze(stepTrace),
       retryable: false,
-      singleOwnerInvariantHeld: true,
-      dualResumeDetected: false,
-      restoredOwner: 'proxy-rs',
+      newOwnerRevoked: finalSim.activeOwner !== 'baton',
+      singleOwnerInvariantHeld: finalMetrics.singleOwnerInvariantHeld,
+      dualResumeDetected: finalMetrics.dualResumeDetected,
+      restoredOwner: finalSim.activeOwner,
+      resultingState: finalSim,
       preservedPostChanges: postChanges,
-      preservedState: candidate.preservedState,
+      preservedState: finalSim.preservedState,
       missingSources: RUNTIME_REQUIREMENT_KEYS,
     });
   } finally {
-    activeTargetLocks.delete(lockKey);
+    if (globalHandoffLockHolder === lockToken) {
+      globalHandoffLockHolder = null;
+    }
   }
 }
 
@@ -1270,25 +1717,146 @@ export function createTakeoverDesktopHandlers(
     appendBounded(consumedSet, consumedRing, id);
   };
 
+  const evictScopeOp = (scopeKey: string, operation: TakeoverOperationKind) => {
+    for (const [oldId, rec] of pending.entries()) {
+      if (rec.scopeKey !== scopeKey) continue;
+      if (rec.operation === operation || (operation === 'plan-takeover' && rec.operation === 'apply-takeover')) {
+        consumeId(oldId);
+      }
+    }
+  };
+
+  const factsMatchBinding = (facts: SerenaFacts, binding: TakeoverProjectBinding): boolean => Boolean(
+    facts
+    && typeof facts === 'object'
+    && facts.readOnly === true
+    && facts.mutations === 0
+    && facts.project
+    && facts.project.projectId === binding.projectId
+    && facts.project.rootBindingId === binding.rootBindingId,
+  );
+
+  const ownerMatchesBinding = (owner: OwnerFacts, binding: TakeoverProjectBinding): boolean => {
+    const parsed = ownerFactsSchema.safeParse(owner);
+    if (!parsed.success) return false;
+    for (const svc of parsed.data.projectServiceLabels) {
+      if (svc.root === binding.root && svc.projectId !== binding.projectId) {
+        return false;
+      }
+    }
+    return true;
+  };
+
   return {
     async previewTakeover(params) {
       const scopeKey = `${params.projectId}::${params.rootBindingId}`;
       const binding = byScope.get(scopeKey);
       if (!binding) return { ok: false, code: 'project-mismatch' };
 
-      const [facts, owner] = await Promise.all([binding.inspectFacts(), binding.inspectOwner()]);
+      // 无论本次预览成功还是被阻断，先淘汰同作用域旧未消费预览 ID，绝不复活旧批准。
+      evictScopeOp(scopeKey, params.operation);
+
       const project: ProjectRef = { projectId: binding.projectId, rootBindingId: binding.rootBindingId };
+
+      // resume-desired 使用独立 RF4 登录恢复只读核验（与 CLI resume-preview 同口径），绝不误用旧方 planTakeover 条件。
+      if (params.operation === 'resume-desired') {
+        const previewId = nextId('tkp');
+        if (typeof binding.inspectResume !== 'function') {
+          return {
+            ok: true,
+            data: {
+              project,
+              operation: params.operation,
+              previewId,
+              previewFingerprint: createHash('sha256').update(`resume-no-source:${scopeKey}`).digest('hex'),
+              confirmable: false,
+              previewOnly: true,
+              isolatedDrill: true as const,
+              realExecutionEnabled: false as const,
+              mutations: 0 as const,
+              stopWriteVerified: false,
+              singleOwnerVerified: false,
+              dualResumeDetected: false,
+              prestateSnapshotVerified: false,
+              reasonCode: 'no-trusted-source',
+              blockReasons: ['no-trusted-source'],
+              steps: [...RESUME_PREVIEW_STEP_ORDER],
+              rollbackOrder: [...ROLLBACK_STEP_ORDER],
+              requiredChecks: [],
+              missingSources: [...RUNTIME_REQUIREMENT_KEYS],
+            },
+          };
+        }
+        let resumeInput: ResumeDesiredInput | undefined;
+        try {
+          resumeInput = await binding.inspectResume();
+        } catch {
+          return { ok: false, code: 'source-unavailable' };
+        }
+        const { resumeDesired } = await import('./resume.js');
+        const resumePreview = await resumeDesired(resumeInput, { previewOnly: true });
+        const resumeFp = createHash('sha256').update(JSON.stringify({
+          scopeKey,
+          reasonCode: resumePreview.reasonCode,
+          woken: resumePreview.wokenProjects.map(p => p.projectId),
+          skipped: resumePreview.skippedProjects.map(p => p.projectId),
+          preserved: resumePreview.preservedProjects.map(p => p.projectId),
+        })).digest('hex');
+        return {
+          ok: true,
+          data: {
+            project,
+            operation: params.operation,
+            previewId,
+            previewFingerprint: resumeFp,
+            confirmable: false,
+            previewOnly: true,
+            isolatedDrill: true as const,
+            realExecutionEnabled: false as const,
+            mutations: 0 as const,
+            stopWriteVerified: false,
+            singleOwnerVerified: resumePreview.ok,
+            dualResumeDetected: resumePreview.reasonCode === 'dual-resume-items-detected',
+            prestateSnapshotVerified: false,
+            reasonCode: resumePreview.ok ? 'preview-only-drill' : resumePreview.reasonCode,
+            blockReasons: resumePreview.ok ? [] : [resumePreview.reasonCode],
+            steps: [...RESUME_PREVIEW_STEP_ORDER],
+            rollbackOrder: [...ROLLBACK_STEP_ORDER],
+            requiredChecks: [],
+            missingSources: [...RUNTIME_REQUIREMENT_KEYS],
+          },
+        };
+      }
+
+      let facts: SerenaFacts;
+      let owner: OwnerFacts;
+      try {
+        [facts, owner] = await Promise.all([binding.inspectFacts(), binding.inspectOwner()]);
+      } catch {
+        return { ok: false, code: 'source-unavailable' };
+      }
+
+      // 绝不把同根不同 projectId 的事实投影成当前绑定项目！
+      if (!factsMatchBinding(facts, binding) || !ownerMatchesBinding(owner, binding)) {
+        return { ok: false, code: 'project-mismatch' };
+      }
 
       if (params.operation === 'rollback-takeover') {
         const lastReceipt = latestReceiptByScope.get(scopeKey);
         const previewId = nextId('tkp');
-        const confirmable = Boolean(lastReceipt && rollbackCandidates.has(lastReceipt.receiptId));
+        const enabledResumes = owner.loginResumeItems.filter(r => r.enabled);
+        const dualResumeDetected = enabledResumes.length > 1;
+        const singleOwnerVerified = !dualResumeDetected
+          && owner.activeOwner !== 'both' && owner.cliOwner !== 'both'
+          && owner.activeOwner !== 'unknown' && owner.cliOwner !== 'unknown';
+        const rbBlocks: string[] = [];
+        if (dualResumeDetected) rbBlocks.push('dual-resume-items-detected');
+        if (!singleOwnerVerified && !dualResumeDetected) rbBlocks.push('wrong-owner');
+        if (!lastReceipt || !rollbackCandidates.has(lastReceipt.receiptId)) rbBlocks.push('no-rollback-receipt');
+        const confirmable = rbBlocks.length === 0;
         const fp = lastReceipt?.fingerprint ?? createHash('sha256').update(`no-receipt:${scopeKey}`).digest('hex');
         const requiredChecks = confirmable ? [...ROLLBACK_REQUIRED_CHECKS] : [];
         if (confirmable && lastReceipt) {
-          for (const [oldId, rec] of pending.entries()) {
-            if (rec.scopeKey === scopeKey && rec.operation === 'rollback-takeover') consumeId(oldId);
-          }
           pending.set(previewId, {
             previewId,
             scopeKey,
@@ -1317,11 +1885,11 @@ export function createTakeoverDesktopHandlers(
             realExecutionEnabled: false as const,
             mutations: 0 as const,
             stopWriteVerified: confirmable,
-            singleOwnerVerified: true,
-            dualResumeDetected: false,
+            singleOwnerVerified,
+            dualResumeDetected,
             prestateSnapshotVerified: confirmable,
-            reasonCode: confirmable ? 'preview-ready' : 'no-rollback-receipt',
-            blockReasons: confirmable ? [] : ['no-rollback-receipt'],
+            reasonCode: confirmable ? 'preview-ready' : rbBlocks[0]!,
+            blockReasons: rbBlocks,
             steps: [...ROLLBACK_STEP_ORDER],
             rollbackOrder: [...ROLLBACK_STEP_ORDER],
             requiredChecks: requiredChecks.map(c => ({ id: c.id, label: c.label })),
@@ -1331,12 +1899,9 @@ export function createTakeoverDesktopHandlers(
       }
 
       const plan = planTakeover(facts, owner);
-      const isPlanOnlyOp = params.operation === 'plan-takeover' || params.operation === 'resume-desired';
+      const isPlanOnlyOp = params.operation === 'plan-takeover';
       const confirmable = !isPlanOnlyOp && plan.confirmable;
       if (confirmable) {
-        for (const [oldId, rec] of pending.entries()) {
-          if (rec.scopeKey === scopeKey && rec.operation === params.operation) consumeId(oldId);
-        }
         pending.set(plan.planId, {
           previewId: plan.planId,
           scopeKey,
@@ -1381,12 +1946,13 @@ export function createTakeoverDesktopHandlers(
 
     async confirmTakeover(params) {
       const scopeKey = `${params.projectId}::${params.rootBindingId}`;
-      if (!byScope.has(scopeKey)) return { ok: false, code: 'project-mismatch' };
+      const binding = byScope.get(scopeKey);
+      if (!binding) return { ok: false, code: 'project-mismatch' };
       if (consumedSet.has(params.previewId)) return { ok: false, code: 'stale-preview' };
 
       const rec = pending.get(params.previewId);
       if (!rec) return { ok: false, code: 'stale-preview' };
-      // 立即一次性消费，取消、拒绝、错配、异常均永不复活
+      // 立即一次性消费，取消、拒绝、错配、撤权或异常均永不复活
       consumeId(params.previewId);
 
       if (rec.scopeKey !== scopeKey || rec.operation !== params.operation || rec.fingerprint !== params.previewFingerprint) {
@@ -1427,7 +1993,24 @@ export function createTakeoverDesktopHandlers(
         return { ok: false, code: 'permission-denied' };
       }
 
+      // 确认执行前实时重新获取受信事实与管理方状态，禁止复用过期旧快照或绕过已撤回的停写证明！
+      let liveFacts: SerenaFacts;
+      let liveOwner: OwnerFacts;
+      try {
+        [liveFacts, liveOwner] = await Promise.all([binding.inspectFacts(), binding.inspectOwner()]);
+      } catch {
+        return { ok: false, code: 'source-unavailable' };
+      }
+      if (!factsMatchBinding(liveFacts, binding) || !ownerMatchesBinding(liveOwner, binding)) {
+        return { ok: false, code: 'project-mismatch' };
+      }
+
       if (rec.operation === 'apply-takeover' && rec.plan) {
+        const liveEval = evaluateTakeoverBlockReasons(liveFacts, liveOwner);
+        if (liveEval.reasons.length > 0 || computeTakeoverFingerprint(liveFacts, liveOwner) !== rec.fingerprint) {
+          confirmTakeoverPlan(rec.plan, { approved: false, cancelled: true, decision: 'cancel' });
+          return { ok: false, code: 'stale-preview' };
+        }
         const issued = confirmTakeoverPlan(rec.plan, {
           approved: true,
           decision: 'approve',
@@ -1436,8 +2019,17 @@ export function createTakeoverDesktopHandlers(
         if (!issued.ok) {
           return { ok: false, code: mapTakeoverReasonToDesktopCode(issued.reasonCode) };
         }
-        const receipt = await applyTakeover(rec.plan, issued.approval);
+        const receipt = await applyTakeover(rec.plan, issued.approval, {
+          async inspectCurrent() {
+            const [curFacts, curOwner] = await Promise.all([binding.inspectFacts(), binding.inspectOwner()]);
+            return { facts: curFacts, owner: curOwner };
+          },
+        });
         if (receipt.status === 'rejected') {
+          return { ok: false, code: mapTakeoverReasonToDesktopCode(receipt.reasonCode) };
+        }
+        if (receipt.status === 'paused-for-rollback') {
+          latestReceiptByScope.set(scopeKey, receipt);
           return { ok: false, code: mapTakeoverReasonToDesktopCode(receipt.reasonCode) };
         }
         latestReceiptByScope.set(scopeKey, receipt);
@@ -1448,7 +2040,7 @@ export function createTakeoverDesktopHandlers(
             operation: params.operation,
             previewId: params.previewId,
             previewFingerprint: params.previewFingerprint,
-            outcome: receipt.status === 'drill-validated' ? ('drill-validated' as const) : ('paused-for-rollback' as const),
+            outcome: 'drill-validated' as const,
             isolatedDrill: true as const,
             realExecutionEnabled: false as const,
             realEffectApplied: false as const,
@@ -1463,6 +2055,11 @@ export function createTakeoverDesktopHandlers(
       }
 
       if (rec.operation === 'rollback-takeover' && rec.receipt) {
+        const liveDualResume = liveOwner.loginResumeItems.filter(r => r.enabled).length > 1;
+        if (liveDualResume || liveOwner.activeOwner === 'both' || liveOwner.cliOwner === 'both'
+          || liveOwner.activeOwner === 'unknown' || liveOwner.cliOwner === 'unknown') {
+          return { ok: false, code: 'permission-denied' };
+        }
         const issued = confirmTakeoverRollback(rec.receipt, {
           approved: true,
           decision: 'approve',
@@ -1471,7 +2068,11 @@ export function createTakeoverDesktopHandlers(
         if (!issued.ok) {
           return { ok: false, code: mapTakeoverReasonToDesktopCode(issued.reasonCode) };
         }
-        const rb = await rollbackTakeover(rec.receipt, issued.approval);
+        const rb = await rollbackTakeover(
+          rec.receipt,
+          issued.approval,
+          binding.inspectRollbackCurrent ? { inspectCurrent: binding.inspectRollbackCurrent } : undefined,
+        );
         if (!rb.ok) {
           return { ok: false, code: mapTakeoverReasonToDesktopCode(rb.reasonCode) };
         }

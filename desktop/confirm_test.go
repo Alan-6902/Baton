@@ -1149,4 +1149,88 @@ func TestTakeoverBridgeConfirm(t *testing.T) {
 			t.Fatalf("断线重连后断线前的交接 previewId 应被拒绝，实际 reply=%q err=%v", reply, err)
 		}
 	})
+
+	t.Run("D3返工：Bridge拒绝非标准步骤与任意伪造必选核对列表", func(t *testing.T) {
+		fp := strings.Repeat("c", 64)
+		scenario := "fake-checks"
+		var seq int
+		rt := startMockActionServer(t, func(req map[string]any) map[string]any {
+			params, _ := req["params"].(map[string]any)
+			proj := map[string]any{"projectId": params["projectId"], "rootBindingId": params["rootBindingId"]}
+			seq++
+			pid := fmt.Sprintf("tkp-d3-%d", seq)
+			checks := []any{
+				map[string]any{"id": "previous-stop-write-verified", "label": "旧方停写"},
+				map[string]any{"id": "single-owner-exclusive", "label": "单权"},
+				map[string]any{"id": "reverse-rollback-ready", "label": "回退"},
+				map[string]any{"id": "isolated-drill-only", "label": "隔离"},
+			}
+			steps := []any{"verify-previous-stop-write", "snapshot-prestate", "handover-cli", "handover-login-resume", "enable-baton-owner"}
+			confirmable := true
+			previewOnly := false
+			stopWriteOK := true
+			reasonCode := "preview-ready"
+			blockReasons := []any{}
+			if scenario == "fake-checks" {
+				checks = []any{map[string]any{"id": "arbitrary-fake-check", "label": "任意伪造项"}}
+			} else if scenario == "fake-steps" {
+				steps = []any{"arbitrary-fake-step"}
+			} else if scenario == "blocked-preview" {
+				confirmable = false
+				previewOnly = true
+				stopWriteOK = false
+				reasonCode = "missing-stop-write-proof"
+				blockReasons = []any{"missing-stop-write-proof"}
+				checks = []any{}
+			}
+			return map[string]any{
+				"version": 1, "requestId": req["requestId"], "ok": true,
+				"data": map[string]any{
+					"project": proj, "operation": params["operation"], "previewId": pid, "previewFingerprint": fp,
+					"confirmable": confirmable, "previewOnly": previewOnly, "isolatedDrill": true, "realExecutionEnabled": false, "mutations": 0,
+					"stopWriteVerified": stopWriteOK, "singleOwnerVerified": true, "dualResumeDetected": false, "prestateSnapshotVerified": true,
+					"reasonCode": reasonCode, "blockReasons": blockReasons,
+					"steps":          steps,
+					"rollbackOrder":  []any{"revoke-baton-owner", "restore-previous-login-resume", "restore-previous-cli", "verify-single-owner-restored"},
+					"requiredChecks": checks,
+					"missingSources": []any{"managementSource"},
+				},
+			}
+		})
+		bridge := &Bridge{runtime: rt}
+		t.Cleanup(func() { _ = bridge.ServiceShutdown() })
+
+		for _, bad := range []string{"fake-checks", "fake-steps"} {
+			scenario = bad
+			req := []byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"serena.takeover.preview","params":{"projectId":"proj-tk","rootBindingId":"root-tk","operation":"apply-takeover"}}`)
+			if reply, err := bridge.Call(req); !errors.Is(err, errServiceUnavailable) || reply != nil {
+				t.Fatalf("非标准交接预览 %s 应在 Bridge 层拒绝，实际 reply=%q err=%v", bad, reply, err)
+			}
+		}
+
+		// 可确认预览后紧跟一次被阻断的新预览，Bridge 必须立即淘汰旧 previewId，防止旧批准复活
+		scenario = "valid"
+		reqValid := []byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"serena.takeover.preview","params":{"projectId":"proj-tk","rootBindingId":"root-tk","operation":"apply-takeover"}}`)
+		rawValid, err := bridge.Call(reqValid)
+		if err != nil {
+			t.Fatalf("有效交接预览失败: %v", err)
+		}
+		var dec struct {
+			Data struct {
+				PreviewID string `json:"previewId"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(rawValid, &dec); err != nil || dec.Data.PreviewID == "" {
+			t.Fatalf("解析有效 previewId 失败: %s", rawValid)
+		}
+		scenario = "blocked-preview"
+		reqBlocked := []byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"serena.takeover.preview","params":{"projectId":"proj-tk","rootBindingId":"root-tk","operation":"apply-takeover"}}`)
+		if _, err := bridge.Call(reqBlocked); err != nil {
+			t.Fatalf("阻断交接预览应正常回传: %v", err)
+		}
+		staleConfirm := []byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"serena.takeover.confirm","params":{"projectId":"proj-tk","rootBindingId":"root-tk","operation":"apply-takeover","previewId":"` + dec.Data.PreviewID + `","previewFingerprint":"` + fp + `","decision":"approve","acknowledgedChecks":["previous-stop-write-verified","single-owner-exclusive","reverse-rollback-ready","isolated-drill-only"]}}`)
+		if reply, err := bridge.Call(staleConfirm); !errors.Is(err, errBridgeRejected) || reply != nil {
+			t.Fatalf("被阻断新预览淘汰后的旧 previewId 应在 Bridge 层拒绝，实际 reply=%q err=%v", reply, err)
+		}
+	})
 }

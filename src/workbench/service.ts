@@ -390,6 +390,78 @@ function isDesktopAction(action: Request['action']): action is DesktopActionName
 }
 
 const SERENA_PROJECT_HOSTS = new Set(['claude', 'cursor', 'codex', 'kiro', 'pi']);
+const TAKEOVER_APPLY_STEPS = [
+  'verify-previous-stop-write',
+  'snapshot-prestate',
+  'handover-cli',
+  'handover-login-resume',
+  'enable-baton-owner',
+] as const;
+const TAKEOVER_ROLLBACK_STEPS = [
+  'revoke-baton-owner',
+  'restore-previous-login-resume',
+  'restore-previous-cli',
+  'verify-single-owner-restored',
+] as const;
+const TAKEOVER_RESUME_STEPS = [
+  'verify-unique-login-resume',
+  'reconcile-owner-desired-states',
+  'classify-resume-candidates',
+] as const;
+const TAKEOVER_APPLY_CHECKS_BASE = [
+  'previous-stop-write-verified',
+  'single-owner-exclusive',
+  'reverse-rollback-ready',
+  'isolated-drill-only',
+] as const;
+const TAKEOVER_APPLY_CHECKS_WITH_RESUME = [
+  ...TAKEOVER_APPLY_CHECKS_BASE,
+  'unique-login-resume-item',
+] as const;
+const TAKEOVER_ROLLBACK_CHECKS = [
+  'revoke-new-owner-first',
+  'preserve-post-handoff-changes',
+  'isolated-drill-only',
+] as const;
+
+function sameOrderedList(actual: readonly string[], expected: readonly string[]): boolean {
+  return actual.length === expected.length && actual.every((item, idx) => item === expected[idx]);
+}
+
+function sameCheckIdSet(actual: readonly string[], expected: readonly string[]): boolean {
+  if (actual.length !== expected.length) return false;
+  const set = new Set(actual);
+  return set.size === expected.length && expected.every(id => set.has(id));
+}
+
+function isValidTakeoverPreviewData(data: DesktopActionDataMap['serena.takeover.preview']): boolean {
+  if (!sameOrderedList(data.rollbackOrder, TAKEOVER_ROLLBACK_STEPS)) return false;
+  const expectedSteps = data.operation === 'rollback-takeover'
+    ? TAKEOVER_ROLLBACK_STEPS
+    : (data.operation === 'resume-desired' ? TAKEOVER_RESUME_STEPS : TAKEOVER_APPLY_STEPS);
+  if (!sameOrderedList(data.steps, expectedSteps)) return false;
+
+  const checkIds = data.requiredChecks.map(c => c.id);
+  const isPlanOnly = data.operation === 'plan-takeover' || data.operation === 'resume-desired';
+  if (isPlanOnly) {
+    return !data.confirmable && data.previewOnly && checkIds.length === 0;
+  }
+  if (!data.confirmable) {
+    return data.previewOnly && checkIds.length === 0;
+  }
+  if (data.previewOnly || !data.stopWriteVerified || !data.singleOwnerVerified
+    || data.dualResumeDetected || !data.prestateSnapshotVerified || data.blockReasons.length > 0) {
+    return false;
+  }
+  if (data.operation === 'apply-takeover') {
+    return sameCheckIdSet(checkIds, TAKEOVER_APPLY_CHECKS_BASE)
+      || sameCheckIdSet(checkIds, TAKEOVER_APPLY_CHECKS_WITH_RESUME);
+  }
+  if (data.operation === 'rollback-takeover') {
+    return sameCheckIdSet(checkIds, TAKEOVER_ROLLBACK_CHECKS);
+  }
+  return false;
+}
 
 function expectedSerenaCheckIds(operation: string, hasJava: boolean): readonly string[] {
   const ids = ['loopback-trust', 'isolated-drill', 'host-boundary'];
@@ -558,17 +630,8 @@ function buildDesktopActionMap(
     if (action === 'serena.takeover.preview') {
       const tpParams = params as Extract<Request, { action: 'serena.takeover.preview' }>['params'];
       const tpData = parsed as DesktopActionDataMap['serena.takeover.preview'];
-      if (tpData.operation !== tpParams.operation) {
+      if (tpData.operation !== tpParams.operation || !isValidTakeoverPreviewData(tpData)) {
         return { ok: false, code: 'invalid-response' };
-      }
-      if (tpData.confirmable) {
-        const isPlanOnly = tpData.operation === 'plan-takeover' || tpData.operation === 'resume-desired';
-        const checkIds = tpData.requiredChecks.map(c => c.id);
-        if (isPlanOnly || tpData.previewOnly || !tpData.stopWriteVerified || !tpData.singleOwnerVerified
-          || tpData.dualResumeDetected || !tpData.prestateSnapshotVerified
-          || tpData.blockReasons.length > 0 || checkIds.length === 0 || new Set(checkIds).size !== checkIds.length) {
-          return { ok: false, code: 'invalid-response' };
-        }
       }
     }
     if (action === 'serena.takeover.confirm') {
