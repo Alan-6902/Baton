@@ -126,7 +126,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     focusOutcome: /** @type {any} */ (null),
     banner: /** @type {any} */ (null),
     get snapshot() {
-      return this.mode === 'demo' ? this.demoSnapshot : this.realSnapshot;
+      return state.mode === 'demo' ? state.demoSnapshot : state.realSnapshot;
     },
   });
 
