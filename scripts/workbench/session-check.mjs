@@ -8,18 +8,16 @@ import { basename, join } from 'node:path';
 import { tsImport } from 'tsx/esm/api';
 
 const EXECUTION = new URL('../../src/workbench/execution/', import.meta.url);
-const ENTRY = new Map([
-  ['claude', ['claude.ts', 'ClaudeSession', 'CLAUDE_VERSION']],
-  ['codex', ['codex.ts', 'CodexSession', 'CODEX_VERSION']],
-]);
+const REGISTRY = new URL('capabilities.ts', EXECUTION).href;
 
 // 只跑固定的 Node 伪程序。检查真实传入的 argv，状态只经本次尝试的独立通道传递。
 const FIXTURE = `
 import { sendAttemptStatus } from ${JSON.stringify(new URL('status-channel.ts', EXECUTION).href)};
 const env = process.env;
 const [flag, id, ...extra] = process.argv.slice(2);
-const expected = env.FIXTURE_CLI === 'claude' ? '--resume' : 'resume';
-if (extra.length || flag !== expected || id !== env.FIXTURE_ID) process.exit(2);
+// 伪宿主独立校验收到的命令行，不使用被测适配器计算预期值。
+const expected = { claude: '--resume', codex: 'resume', pi: '--session', agy: '--conversation' }[env.FIXTURE_CLI];
+if (!expected || extra.length || flag !== expected || id !== env.FIXTURE_ID) process.exit(2);
 let seq = 0;
 for (const state of ['running', 'waiting-user', 'succeeded']) {
   const result = await sendAttemptStatus({
@@ -63,10 +61,8 @@ async function runFixture(home, id, nativeId, args, binding) {
 
 export async function checkSession(id, mode = 'fixture') {
   if (mode !== 'fixture') throw new Error('real-session-authorization-required');
-  const entry = ENTRY.get(id);
-  if (!entry) throw new Error('unsupported-cli');
-  const [file, className, versionKey] = entry;
-  const module = await tsImport(new URL(file, EXECUTION).href, import.meta.url);
+  const { adapterFor } = await tsImport(REGISTRY, import.meta.url);
+  const { Session, version } = adapterFor(id);
   const { bindAttempt, createStatusChannel } = await tsImport(new URL('status-channel.ts', EXECUTION).href, import.meta.url);
   const home = await mkdtemp('/tmp/baton-check-');
   let channel;
@@ -76,8 +72,8 @@ export async function checkSession(id, mode = 'fixture') {
     const sessionId = `sess-${randomUUID()}`;
     const nativeId = randomUUID();
     const ctx = { ref, sessionId, workspaceRoot: home };
-    const session = new module[className]({
-      executable: join(home, id), version: module[versionKey],
+    const session = new Session({
+      executable: join(home, id), version,
       capabilitiesFor: () => ({ exactResume: true }),
       lookup: () => ({ ...ctx, cli: id, nativeId, workspaceBindingId: 'fixture', rootSafe: false }),
     });
