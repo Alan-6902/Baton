@@ -3,8 +3,9 @@ import { once } from 'node:events';
 import { closeSync, fstatSync, promises as fs, writeFileSync } from 'node:fs';
 import { createServer, type Socket } from 'node:net';
 import { isAbsolute, join } from 'node:path';
-import { parseFrame, type StatusFrame } from './contracts.js';
-import { acceptRequest, createDispatcher, IPC_VERSION, KEY_BYTES, Peer, type ActionMap, type Request } from './ipc.js';
+import { z } from 'zod';
+import { FRAME_REASON_CODES, FRAME_SOURCES, FRAME_STATES, parseFrame, type StatusFrame } from './contracts.js';
+import { acceptRequest, createDispatcher, IPC_VERSION, KEY_BYTES, Peer, runIdSchema, type ActionMap, type Request } from './ipc.js';
 import { ensurePrivateDirectory, PRIVATE_FILE_MODE, readPrivateFile } from './storage.js';
 
 const SOCKET_NAME = 'workbench.sock';
@@ -24,11 +25,30 @@ export interface CoordinatorFrameSink {
   close?(): void | Promise<void>;
 }
 
+// 独立服务只依赖打包清单中的模块。来源由服务端注入，发送前再次校验最小投影。
+const epoch = z.number().int().safe().positive();
+const boardRowSchema = z.strictObject({
+  ref: z.strictObject({ projectId: runIdSchema, runId: runIdSchema, taskId: runIdSchema, attemptId: runIdSchema }),
+  source: z.enum(FRAME_SOURCES),
+  roleId: runIdSchema,
+  phase: runIdSchema,
+  ownerEpoch: epoch,
+  instance: z.strictObject({ instanceId: runIdSchema, processEpoch: epoch }).optional(),
+  state: z.enum(FRAME_STATES),
+  observedAt: z.number().int().safe().nonnegative(),
+  jumpRef: runIdSchema.optional(),
+  reasonCode: z.enum(FRAME_REASON_CODES).optional(),
+}).refine(row => (row.instance !== undefined || row.state === 'unknown')
+  && (row.jumpRef === undefined || (row.state !== 'unknown' && row.state !== 'present')));
+export type BoardRow = z.infer<typeof boardRowSchema>;
+const boardSnapshot = z.array(boardRowSchema);
+
 export interface ServeWorkbenchOptions {
   readonly statusChannel?: StatusChannelAdapter;
   readonly closeStatusChannelOnClose?: boolean;
   readonly coordinator?: CoordinatorFrameSink;
   readonly closeCoordinatorOnClose?: boolean;
+  readonly readBoard?: () => Promise<readonly BoardRow[]>;
 }
 
 export interface ServiceHandle {
@@ -62,7 +82,7 @@ function encode(message: object): string {
 type Subscription = Extract<Request, { action: 'subscribe' }>['params'];
 
 async function receive(socket: Socket, key: Buffer, execute: (request: Request) => Promise<void>,
-  clients: Map<Socket, Subscription | null>): Promise<void> {
+  clients: Map<Socket, Subscription | null>, readBoard: ServeWorkbenchOptions['readBoard']): Promise<void> {
   const peer = new Peer();
   socket.write(encode({ challenge: peer.challenge }));
   socket.setEncoding('utf8');
@@ -83,10 +103,21 @@ async function receive(socket: Socket, key: Buffer, execute: (request: Request) 
         const request = acceptRequest(raw, peer);
         await execute(request);
         if (socket.destroyed) return;
-        if (request.action === 'subscribe') clients.set(socket, request.params);
+        let snapshot: string | undefined;
+        if (request.action === 'subscribe') {
+          if (readBoard) {
+            const { runId } = request.params;
+            const rows = boardSnapshot.parse(await readBoard());
+            if (socket.destroyed) return;
+            snapshot = encode({ event: 'board', rows: runId ? rows.filter(row => row.ref.runId === runId) : rows });
+          }
+          clients.set(socket, request.params);
+        }
         socket.write(encode({ requestId: request.requestId, ok: true }));
+        if (snapshot) socket.write(snapshot);
       }
     } catch {
+      if (socket.destroyed) return;
       clients.set(socket, null);
       socket.end(encode({ ok: false, error: 'rejected' }), () => socket.destroy());
       return;
@@ -128,7 +159,7 @@ export async function serveWorkbench(
     clients.set(socket, null);
     socket.once('close', () => clients.delete(socket));
     socket.on('error', () => socket.destroy());
-    void receive(socket, key, execute, clients).catch(() => socket.destroy());
+    void receive(socket, key, execute, clients, options?.readBoard).catch(() => socket.destroy());
   });
   server.listen(bound);
   await once(server, 'listening');
