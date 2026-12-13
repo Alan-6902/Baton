@@ -22,32 +22,34 @@ import (
 
 // 与 src/workbench/ipc.ts、service.ts 的线协议一致；版本锁 protocol 段记录同一组值，测试逐项核对。
 const (
-	ipcVersion           = 1
-	socketName           = "workbench.sock"
-	keyName              = "workbench.key"
-	managerLockName      = "window.lock"
-	keyBytes             = 32
-	bootstrapFD          = 3 // 首次启动时服务经这个专用管道交回凭据
-	bootstrapFlag        = "--bootstrap-fd3"
-	maxRequestBytes      = 4096
-	maxReplyBytes        = 65536
-	maxSocketBytes       = 103 // macOS sockaddr_un.sun_path 留出结尾 NUL
-	boundNameBytes       = 18  // 服务先绑定的同目录临时名：分隔符、点号与 16 位十六进制
-	actionHealth         = "health"
-	actionWorkbenchState = "workbench.state"
-	actionProjectCheck   = "project.check"
-	actionPrepareGraph   = "project.prepare-graph"
-	actionTeamPreview    = "team.preview"
-	actionTeamApply      = "team.apply"
-	actionResourceApply  = "resource.apply"
-	actionReviewStart    = "review.start"
-	actionBoardFocus     = "board.focus"
-	actionSerenaPreview  = "serena.preview"
-	actionSerenaConfirm  = "serena.confirm"
-	privateDirMode       = 0o700
-	privateFileMode      = 0o600
-	ioTimeout            = 5 * time.Second
-	startTimeout         = 15 * time.Second
+	ipcVersion            = 1
+	socketName            = "workbench.sock"
+	keyName               = "workbench.key"
+	managerLockName       = "window.lock"
+	keyBytes              = 32
+	bootstrapFD           = 3 // 首次启动时服务经这个专用管道交回凭据
+	bootstrapFlag         = "--bootstrap-fd3"
+	maxRequestBytes       = 4096
+	maxReplyBytes         = 65536
+	maxSocketBytes        = 103 // macOS sockaddr_un.sun_path 留出结尾 NUL
+	boundNameBytes        = 18  // 服务先绑定的同目录临时名：分隔符、点号与 16 位十六进制
+	actionHealth          = "health"
+	actionWorkbenchState  = "workbench.state"
+	actionProjectCheck    = "project.check"
+	actionPrepareGraph    = "project.prepare-graph"
+	actionTeamPreview     = "team.preview"
+	actionTeamApply       = "team.apply"
+	actionResourceApply   = "resource.apply"
+	actionReviewStart     = "review.start"
+	actionBoardFocus      = "board.focus"
+	actionSerenaPreview   = "serena.preview"
+	actionSerenaConfirm   = "serena.confirm"
+	actionTakeoverPreview = "serena.takeover.preview"
+	actionTakeoverConfirm = "serena.takeover.confirm"
+	privateDirMode        = 0o700
+	privateFileMode       = 0o600
+	ioTimeout             = 5 * time.Second
+	startTimeout          = 15 * time.Second
 )
 
 // 交给窗口的错误只用固定代码，不带路径、凭据或服务原文。
@@ -81,6 +83,8 @@ var (
 		actionBoardFocus,
 		actionSerenaPreview,
 		actionSerenaConfirm,
+		actionTakeoverPreview,
+		actionTakeoverConfirm,
 	}
 
 	allowedModes         = map[string]bool{"real": true, "demo": true}
@@ -98,6 +102,7 @@ var (
 	allowedFocusStates          = map[string]bool{"focused-isolated": true, "manual-entry-required": true}
 	allowedSerenaDecisions      = map[string]bool{"approve": true, "cancel": true}
 	allowedSerenaOutcomes       = map[string]bool{"drill-validated": true, "cancelled": true, "rejected": true}
+	allowedTakeoverOutcomes     = map[string]bool{"drill-validated": true, "paused-for-rollback": true, "cancelled": true, "rejected": true}
 	allowedSerenaHostManages    = map[string]bool{"project-file": true, "external-hook": true}
 	allowedSerenaHostActions    = map[string]bool{"set-http": true, "remove-serena": true, "no-change": true, "external-hook-managed": true, "blocked": true}
 	allowedSerenaHosts          = map[string]bool{"claude": true, "cursor": true, "codex": true, "kiro": true, "pi": true, "agy": true}
@@ -293,7 +298,7 @@ func (b *Bridge) Call(request []byte) ([]byte, error) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if parsed.action == actionSerenaConfirm {
+	if parsed.action == actionSerenaConfirm || parsed.action == actionTakeoverConfirm {
 		if err := b.confirmGate().VerifyAndConsumeBridgeConfirm(
 			parsed.serenaPreviewID,
 			parsed.projectID,
@@ -316,7 +321,7 @@ func (b *Bridge) Call(request []byte) ([]byte, error) {
 		b.drop()
 		return nil, err
 	}
-	if parsed.action == actionSerenaPreview {
+	if parsed.action == actionSerenaPreview || parsed.action == actionTakeoverPreview {
 		var envelope struct {
 			OK   bool `json:"ok"`
 			Data struct {
@@ -1113,6 +1118,111 @@ func verifyAndProjectResponse(req parsedWindowRequest, raw json.RawMessage) (jso
 				return nil, false
 			}
 		}
+	case actionTakeoverPreview:
+		if !hasKeys(data,
+			"previewId", "project", "operation", "previewFingerprint", "confirmable", "previewOnly",
+			"isolatedDrill", "realExecutionEnabled", "mutations", "stopWriteVerified",
+			"singleOwnerVerified", "dualResumeDetected", "prestateSnapshotVerified",
+			"reasonCode", "blockReasons", "steps", "rollbackOrder", "requiredChecks", "missingSources") {
+			return nil, false
+		}
+		if !idPattern.MatchString(jsonString(data["previewId"])) ||
+			jsonString(data["operation"]) != req.serenaOperation ||
+			!fingerprintPattern.MatchString(jsonString(data["previewFingerprint"])) ||
+			string(bytes.TrimSpace(data["isolatedDrill"])) != "true" ||
+			string(bytes.TrimSpace(data["realExecutionEnabled"])) != "false" {
+			return nil, false
+		}
+		muts, mutsOK := jsonInt(data["mutations"])
+		if !mutsOK || muts != 0 {
+			return nil, false
+		}
+		parseBool := func(raw json.RawMessage) (bool, bool) {
+			s := string(bytes.TrimSpace(raw))
+			if s == "true" {
+				return true, true
+			}
+			if s == "false" {
+				return false, true
+			}
+			return false, false
+		}
+		confirmable, ok1 := parseBool(data["confirmable"])
+		previewOnly, ok2 := parseBool(data["previewOnly"])
+		stopWriteOK, ok3 := parseBool(data["stopWriteVerified"])
+		singleOwnerOK, ok4 := parseBool(data["singleOwnerVerified"])
+		dualResume, ok5 := parseBool(data["dualResumeDetected"])
+		snapOK, ok6 := parseBool(data["prestateSnapshotVerified"])
+		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 {
+			return nil, false
+		}
+		var blockReasons, steps, rollbackOrder, missing []string
+		if json.Unmarshal(data["blockReasons"], &blockReasons) != nil ||
+			json.Unmarshal(data["steps"], &steps) != nil ||
+			json.Unmarshal(data["rollbackOrder"], &rollbackOrder) != nil ||
+			json.Unmarshal(data["missingSources"], &missing) != nil || len(missing) == 0 {
+			return nil, false
+		}
+		var checks []map[string]json.RawMessage
+		if json.Unmarshal(data["requiredChecks"], &checks) != nil {
+			return nil, false
+		}
+		seenCheck := map[string]bool{}
+		for _, c := range checks {
+			cid := jsonString(c["id"])
+			if !hasKeys(c, "id", "label") || !idPattern.MatchString(cid) || seenCheck[cid] ||
+				jsonString(c["label"]) == "" || bytes.Contains(c["label"], []byte("/Users/")) {
+				return nil, false
+			}
+			seenCheck[cid] = true
+		}
+		if confirmable {
+			isPlanOnly := req.serenaOperation == "plan-takeover" || req.serenaOperation == "resume-desired"
+			if isPlanOnly || previewOnly || !stopWriteOK || !singleOwnerOK || dualResume || !snapOK ||
+				len(blockReasons) > 0 || len(checks) == 0 {
+				return nil, false
+			}
+		}
+	case actionTakeoverConfirm:
+		if !hasKeys(data,
+			"previewId", "project", "operation", "previewFingerprint", "outcome", "isolatedDrill",
+			"realExecutionEnabled", "realEffectApplied", "mutations", "desiredStatePreserved",
+			"singleOwnerInvariantHeld", "dualResumeDetected", "reasonCode", "notice") {
+			return nil, false
+		}
+		outcome := jsonString(data["outcome"])
+		reason := jsonString(data["reasonCode"])
+		preservedRaw := string(bytes.TrimSpace(data["desiredStatePreserved"]))
+		singleRaw := string(bytes.TrimSpace(data["singleOwnerInvariantHeld"]))
+		dualRaw := string(bytes.TrimSpace(data["dualResumeDetected"]))
+		if (preservedRaw != "true" && preservedRaw != "false") ||
+			(singleRaw != "true" && singleRaw != "false") ||
+			(dualRaw != "true" && dualRaw != "false") {
+			return nil, false
+		}
+		preserved := preservedRaw == "true"
+		singleHeld := singleRaw == "true"
+		dualRes := dualRaw == "true"
+		muts, mutsOK := jsonInt(data["mutations"])
+		if jsonString(data["previewId"]) != req.serenaPreviewID ||
+			jsonString(data["operation"]) != req.serenaOperation ||
+			jsonString(data["previewFingerprint"]) != req.serenaFingerprint ||
+			!allowedTakeoverOutcomes[outcome] ||
+			string(bytes.TrimSpace(data["isolatedDrill"])) != "true" ||
+			string(bytes.TrimSpace(data["realExecutionEnabled"])) != "false" ||
+			string(bytes.TrimSpace(data["realEffectApplied"])) != "false" ||
+			!mutsOK || muts != 0 || jsonString(data["notice"]) == "" || bytes.Contains(data["notice"], []byte("/Users/")) {
+			return nil, false
+		}
+		if req.serenaDecision == "cancel" {
+			if outcome != "cancelled" || reason != "cancelled" || !preserved || !singleHeld || dualRes {
+				return nil, false
+			}
+		} else if outcome == "drill-validated" {
+			if !preserved || !singleHeld || dualRes || reason != "isolated-drill-only" {
+				return nil, false
+			}
+		}
 	default:
 		return nil, false
 	}
@@ -1336,6 +1446,50 @@ func parseWindowRequest(raw []byte) (parsedWindowRequest, error) {
 		reqSerenaDecision = jsonString(params["decision"])
 		var checks []string
 		if !idPattern.MatchString(reqSerenaPID) || !allowedSerenaOperations[reqSerenaOp] || !fingerprintPattern.MatchString(reqSerenaFP) ||
+			!allowedSerenaDecisions[reqSerenaDecision] || json.Unmarshal(params["acknowledgedChecks"], &checks) != nil || len(checks) > 16 {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		for _, c := range checks {
+			if !idPattern.MatchString(c) {
+				return parsedWindowRequest{}, errBridgeRejected
+			}
+		}
+		if checks == nil {
+			checks = []string{}
+		}
+		reqSerenaChecks = checks
+		canonicalParams = struct {
+			ProjectID          string   `json:"projectId"`
+			RootBindingID      string   `json:"rootBindingId"`
+			PreviewID          string   `json:"previewId"`
+			Operation          string   `json:"operation"`
+			PreviewFingerprint string   `json:"previewFingerprint"`
+			Decision           string   `json:"decision"`
+			AcknowledgedChecks []string `json:"acknowledgedChecks"`
+		}{projectID, rootBindingID, reqSerenaPID, reqSerenaOp, reqSerenaFP, reqSerenaDecision, checks}
+	case actionTakeoverPreview:
+		if !hasKeys(params, "projectId", "rootBindingId", "operation") || !requireProject() {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		reqSerenaOp = jsonString(params["operation"])
+		if !allowedTakeoverOperations[reqSerenaOp] {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		canonicalParams = struct {
+			ProjectID     string `json:"projectId"`
+			RootBindingID string `json:"rootBindingId"`
+			Operation     string `json:"operation"`
+		}{projectID, rootBindingID, reqSerenaOp}
+	case actionTakeoverConfirm:
+		if !hasKeys(params, "projectId", "rootBindingId", "previewId", "operation", "previewFingerprint", "decision", "acknowledgedChecks") || !requireProject() {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		reqSerenaPID = jsonString(params["previewId"])
+		reqSerenaOp = jsonString(params["operation"])
+		reqSerenaFP = jsonString(params["previewFingerprint"])
+		reqSerenaDecision = jsonString(params["decision"])
+		var checks []string
+		if !idPattern.MatchString(reqSerenaPID) || !allowedTakeoverOperations[reqSerenaOp] || !fingerprintPattern.MatchString(reqSerenaFP) ||
 			!allowedSerenaDecisions[reqSerenaDecision] || json.Unmarshal(params["acknowledgedChecks"], &checks) != nil || len(checks) > 16 {
 			return parsedWindowRequest{}, errBridgeRejected
 		}

@@ -1,6 +1,7 @@
 // Serena 隔离管理预览与原生逐项确认界面：零 innerHTML，展示隔离标记、缺来源原因、本机回环信任、
 // 语言及 Java 内存成本、五类项目内配置与 Antigravity 外部 Hook 边界、白名单受权 UI 边界，绝不宣称真实管理已启用。
 import { el, statusBadge } from './commands.js';
+import { renderTakeover } from './takeover.js';
 
 const SERENA_OPS = Object.freeze([
   { id: 'register', label: '登记预览' },
@@ -438,5 +439,11 @@ export function renderSerena(container, state, handlers) {
     ]);
   }
 
-  container.replaceChildren(...[boundaryCard, opsCard, previewCard, outcomeCard].filter(Boolean));
+  container.replaceChildren(...[
+    boundaryCard,
+    opsCard,
+    previewCard,
+    outcomeCard,
+    renderTakeover(doc, state, handlers),
+  ].filter(Boolean));
 }

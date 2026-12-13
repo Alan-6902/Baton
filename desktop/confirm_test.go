@@ -1011,3 +1011,142 @@ func TestStalePreview(t *testing.T) {
 		}
 	})
 }
+
+func TestTakeoverBridgeConfirm(t *testing.T) {
+	t.Run("交接预览与逐项确认阻断未停写伪成功重复额外及重放断线不复活", func(t *testing.T) {
+		fp := strings.Repeat("b", 64)
+		scenario := "normal"
+		var confirmHits int
+		var previewSeq int
+		rt := startMockActionServer(t, func(req map[string]any) map[string]any {
+			params, _ := req["params"].(map[string]any)
+			action, _ := req["action"].(string)
+			proj := map[string]any{"projectId": params["projectId"], "rootBindingId": params["rootBindingId"]}
+			if action == actionTakeoverPreview {
+				previewSeq++
+				pid := fmt.Sprintf("tkp-bridge-%d", previewSeq)
+				base := map[string]any{
+					"project": proj, "operation": params["operation"], "previewId": pid, "previewFingerprint": fp,
+					"confirmable": true, "previewOnly": false, "isolatedDrill": true, "realExecutionEnabled": false, "mutations": 0,
+					"stopWriteVerified": true, "singleOwnerVerified": true, "dualResumeDetected": false, "prestateSnapshotVerified": true,
+					"reasonCode": "preview-ready", "blockReasons": []any{},
+					"steps":         []any{"verify-previous-stop-write", "snapshot-prestate", "handover-cli", "handover-login-resume", "enable-baton-owner"},
+					"rollbackOrder": []any{"revoke-baton-owner", "restore-previous-login-resume", "restore-previous-cli", "verify-single-owner-restored"},
+					"requiredChecks": []any{
+						map[string]any{"id": "previous-stop-write-verified", "label": "旧方停写已核验"},
+						map[string]any{"id": "single-owner-exclusive", "label": "保持单管理权"},
+						map[string]any{"id": "reverse-rollback-ready", "label": "可逆序回退"},
+						map[string]any{"id": "isolated-drill-only", "label": "仅隔离演练"},
+					},
+					"missingSources": []any{"managementSource"},
+				}
+				if scenario == "missing-stop-write-confirmable" {
+					base["stopWriteVerified"] = false
+				} else if scenario == "dual-resume-confirmable" {
+					base["dualResumeDetected"] = true
+				}
+				return map[string]any{"version": 1, "requestId": req["requestId"], "ok": true, "data": base}
+			}
+			confirmHits++
+			preserved := scenario != "desired-not-preserved"
+			return map[string]any{
+				"version": 1, "requestId": req["requestId"], "ok": true,
+				"data": map[string]any{
+					"project": proj, "operation": params["operation"],
+					"previewId": params["previewId"], "previewFingerprint": params["previewFingerprint"],
+					"outcome": "drill-validated", "isolatedDrill": true, "realExecutionEnabled": false,
+					"realEffectApplied": false, "mutations": 0, "desiredStatePreserved": preserved,
+					"singleOwnerInvariantHeld": true, "dualResumeDetected": false,
+					"reasonCode": "isolated-drill-only", "notice": "交接隔离演练通过。",
+				},
+			}
+		})
+		bridge := &Bridge{runtime: rt}
+		t.Cleanup(func() { _ = bridge.ServiceShutdown() })
+
+		callPrev := func() string {
+			t.Helper()
+			req := []byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"serena.takeover.preview","params":{"projectId":"proj-tk","rootBindingId":"root-tk","operation":"apply-takeover"}}`)
+			raw, err := bridge.Call(req)
+			if err != nil {
+				t.Fatalf("正常交接预览失败: %v", err)
+			}
+			var dec struct {
+				OK   bool `json:"ok"`
+				Data struct {
+					PreviewID string `json:"previewId"`
+				} `json:"data"`
+			}
+			if err := json.Unmarshal(raw, &dec); err != nil || !dec.OK || dec.Data.PreviewID == "" {
+				t.Fatalf("解析交接 previewId 失败: %s", raw)
+			}
+			return dec.Data.PreviewID
+		}
+
+		// 1. 未停写或双恢复却宣称 confirmable:true 的预览必须在 Bridge 层拦截
+		for _, bad := range []string{"missing-stop-write-confirmable", "dual-resume-confirmable"} {
+			scenario = bad
+			req := []byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"serena.takeover.preview","params":{"projectId":"proj-tk","rootBindingId":"root-tk","operation":"apply-takeover"}}`)
+			if reply, err := bridge.Call(req); !errors.Is(err, errServiceUnavailable) || reply != nil {
+				t.Fatalf("异常交接预览 %s 应被 Bridge 拦截，实际 reply=%q err=%v", bad, reply, err)
+			}
+		}
+
+		// 2. 空数组、重复项、额外项与未知决策全部在 Bridge 层阻断，零触达服务端
+		scenario = "normal"
+		pidDup := callPrev()
+		dupReq := []byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"serena.takeover.confirm","params":{"projectId":"proj-tk","rootBindingId":"root-tk","operation":"apply-takeover","previewId":"` + pidDup + `","previewFingerprint":"` + fp + `","decision":"approve","acknowledgedChecks":["previous-stop-write-verified","previous-stop-write-verified","reverse-rollback-ready","isolated-drill-only"]}}`)
+		if reply, err := bridge.Call(dupReq); !errors.Is(err, errBridgeRejected) || reply != nil {
+			t.Fatalf("重复勾选项应在 Bridge 层拒为 errBridgeRejected，实际 reply=%q err=%v", reply, err)
+		}
+
+		pidExtra := callPrev()
+		extraReq := []byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"serena.takeover.confirm","params":{"projectId":"proj-tk","rootBindingId":"root-tk","operation":"apply-takeover","previewId":"` + pidExtra + `","previewFingerprint":"` + fp + `","decision":"approve","acknowledgedChecks":["previous-stop-write-verified","single-owner-exclusive","reverse-rollback-ready","isolated-drill-only","extra-item"]}}`)
+		if reply, err := bridge.Call(extraReq); !errors.Is(err, errBridgeRejected) || reply != nil {
+			t.Fatalf("额外勾选项应在 Bridge 层拒为 errBridgeRejected，实际 reply=%q err=%v", reply, err)
+		}
+
+		pidUnknown := callPrev()
+		unkReq := []byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"serena.takeover.confirm","params":{"projectId":"proj-tk","rootBindingId":"root-tk","operation":"apply-takeover","previewId":"` + pidUnknown + `","previewFingerprint":"` + fp + `","decision":"force","acknowledgedChecks":["previous-stop-write-verified","single-owner-exclusive","reverse-rollback-ready","isolated-drill-only"]}}`)
+		if reply, err := bridge.Call(unkReq); !errors.Is(err, errBridgeRejected) || reply != nil {
+			t.Fatalf("未知决策应在 Bridge 层拒为 errBridgeRejected，实际 reply=%q err=%v", reply, err)
+		}
+		if confirmHits != 0 {
+			t.Fatalf("非法交接确认不应触达服务端，实际命中 %d 次", confirmHits)
+		}
+
+		// 3. desiredStatePreserved:false 伪成功回包被 Bridge 拦截
+		pidFalse := callPrev()
+		scenario = "desired-not-preserved"
+		falseReq := []byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"serena.takeover.confirm","params":{"projectId":"proj-tk","rootBindingId":"root-tk","operation":"apply-takeover","previewId":"` + pidFalse + `","previewFingerprint":"` + fp + `","decision":"approve","acknowledgedChecks":["previous-stop-write-verified","single-owner-exclusive","reverse-rollback-ready","isolated-drill-only"]}}`)
+		if reply, err := bridge.Call(falseReq); !errors.Is(err, errServiceUnavailable) || reply != nil {
+			t.Fatalf("desiredStatePreserved:false 交接伪成功应被拦截，实际 reply=%q err=%v", reply, err)
+		}
+
+		// 4. 正常逐项确认通过一次后，重放、重复预览旧 ID 与断线重连后旧未消费 ID 均不可复活
+		scenario = "normal"
+		pidOK := callPrev()
+		okReq := []byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"serena.takeover.confirm","params":{"projectId":"proj-tk","rootBindingId":"root-tk","operation":"apply-takeover","previewId":"` + pidOK + `","previewFingerprint":"` + fp + `","decision":"approve","acknowledgedChecks":["previous-stop-write-verified","single-owner-exclusive","reverse-rollback-ready","isolated-drill-only"]}}`)
+		if _, err := bridge.Call(okReq); err != nil {
+			t.Fatalf("合法交接逐项确认应通过: %v", err)
+		}
+		if reply, err := bridge.Call(okReq); !errors.Is(err, errBridgeRejected) || reply != nil {
+			t.Fatalf("重放已消费交接确认应被拦截，实际 reply=%q err=%v", reply, err)
+		}
+
+		pidOld := callPrev()
+		pidNew := callPrev()
+		staleOldReq := []byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"serena.takeover.confirm","params":{"projectId":"proj-tk","rootBindingId":"root-tk","operation":"apply-takeover","previewId":"` + pidOld + `","previewFingerprint":"` + fp + `","decision":"approve","acknowledgedChecks":["previous-stop-write-verified","single-owner-exclusive","reverse-rollback-ready","isolated-drill-only"]}}`)
+		if reply, err := bridge.Call(staleOldReq); !errors.Is(err, errBridgeRejected) || reply != nil {
+			t.Fatalf("被重复预览覆盖的旧交接 previewId 应被拦截，实际 reply=%q err=%v", reply, err)
+		}
+
+		if err := bridge.ServiceShutdown(); err != nil {
+			t.Fatalf("模拟断线失败: %v", err)
+		}
+		afterDrop := []byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"serena.takeover.confirm","params":{"projectId":"proj-tk","rootBindingId":"root-tk","operation":"apply-takeover","previewId":"` + pidNew + `","previewFingerprint":"` + fp + `","decision":"approve","acknowledgedChecks":["previous-stop-write-verified","single-owner-exclusive","reverse-rollback-ready","isolated-drill-only"]}}`)
+		if reply, err := bridge.Call(afterDrop); !errors.Is(err, errBridgeRejected) || reply != nil {
+			t.Fatalf("断线重连后断线前的交接 previewId 应被拒绝，实际 reply=%q err=%v", reply, err)
+		}
+	})
+}

@@ -1,16 +1,40 @@
 // Serena 兼容 CLI：仅做参数解析、预览与安全拒绝/隔离演练，与 UI 共用同一 SerenaManager 受控策略；
 // 不修改原 CLI 入口，不运行本机真实 serena-native，不写盘，白名单严格禁止 CLI 越权操作。
+import { createHash } from 'node:crypto';
 import type { SerenaManagementOperation } from './hosts.js';
+import type { SerenaFacts } from './inventory.js';
 import {
   SerenaManager,
   SERENA_MANAGEMENT_OPERATIONS,
   type ConfirmDecision,
   type Preview,
 } from './manager.js';
+import { resumeDesired, type ResumeDesiredInput } from './resume.js';
+import {
+  applyTakeover,
+  confirmTakeoverPlan,
+  confirmTakeoverRollback,
+  planTakeover,
+  rollbackTakeover,
+  type OwnerFacts,
+  type TakeoverConfirmDecision,
+  type TakeoverPlan,
+  type TakeoverReceipt,
+} from './takeover.js';
+
+export interface NativeCliTakeoverContext {
+  readonly inspectFacts: () => Promise<SerenaFacts>;
+  readonly inspectOwner: () => Promise<OwnerFacts>;
+  readonly receipt?: TakeoverReceipt;
+}
 
 export interface NativeCliContext {
   readonly manager?: SerenaManager;
   readonly confirm?: (preview: Preview) => Promise<ConfirmDecision>;
+  readonly takeover?: NativeCliTakeoverContext;
+  readonly confirmTakeover?: (plan: TakeoverPlan) => Promise<TakeoverConfirmDecision>;
+  readonly confirmTakeoverRollback?: (receipt: TakeoverReceipt) => Promise<TakeoverConfirmDecision>;
+  readonly resumeInput?: ResumeDesiredInput;
   readonly stdout?: (line: string) => void;
   readonly stderr?: (line: string) => void;
 }
@@ -103,8 +127,8 @@ function parseNativeArgv(argv: readonly string[]): { ok: true; value: ParsedArgs
   if (command !== 'preview' && action !== undefined) {
     return { ok: false, code: 'conflicting-action', message: '具体动作子命令不可同时指定 --action 参数。' };
   }
-  // preview 子命令不接受 --confirm
-  if (command === 'preview' && confirmFlag) {
+  // 预览子命令不接受 --confirm
+  if ((command === 'preview' || command === 'takeover-preview' || command === 'resume-preview') && confirmFlag) {
     return { ok: false, code: 'conflicting-action', message: '只读预览子命令不接受 --confirm 标志。' };
   }
 
@@ -163,6 +187,102 @@ export async function runNative(argv: string[], context?: NativeCliContext): Pro
       return 3;
     }
     stdout(json ? JSON.stringify(preview) : formatPreviewText(preview));
+    return 0;
+  }
+
+  if (command === 'takeover-preview' || command === 'takeover') {
+    if (!root) {
+      stderr('missing-root: 交接命令必须显式指定 --root <规范绝对路径>。');
+      return 2;
+    }
+    if (!context?.takeover) {
+      stderr('no-trusted-source: 缺少受信隔离交接事实来源，默认拒绝且禁止真实切换。');
+      return 3;
+    }
+    if (!root.startsWith('/')) {
+      stderr('invalid-root: 交接命令的 --root 必须是规范绝对路径。');
+      return 2;
+    }
+    const [facts, owner] = await Promise.all([
+      context.takeover.inspectFacts(),
+      context.takeover.inspectOwner(),
+    ]);
+    const expectedBinding = `root-${createHash('sha256').update(root).digest('hex')}`;
+    if (!facts.project || facts.project.rootBindingId !== expectedBinding) {
+      stderr('wrong-root: 命令行 --root 与当前交接事实的项目绑定不一致，已零探测拒绝。');
+      return 3;
+    }
+    const plan = planTakeover(facts, owner);
+    if (!plan.confirmable) {
+      stderr(`${plan.reasonCode}: 交接未通过前置停写与单管理权门禁（仅隔离预览，真实切换未启用）。`);
+      return 3;
+    }
+    if (command === 'takeover-preview') {
+      stdout(json ? JSON.stringify(plan) : `[隔离交接预览] 计划=${plan.planId} 可确认=是 真实切换=未启用`);
+      return 0;
+    }
+    if (typeof context.confirmTakeover !== 'function') {
+      stderr('approval-missing: 仅传命令行标志不产生交接授权，必须完成逐项确认。');
+      return 3;
+    }
+    let tkDecision: TakeoverConfirmDecision;
+    try {
+      tkDecision = await context.confirmTakeover(plan);
+    } catch {
+      stderr('cancelled: 交接逐项确认中断，未执行任何变更。');
+      return 3;
+    }
+    const issued = confirmTakeoverPlan(plan, tkDecision);
+    if (!issued.ok) {
+      stderr(`${issued.reasonCode}: ${issued.status === 'cancelled' ? '已取消交接确认。' : '交接逐项确认未通过，已拒绝。'}`);
+      return 3;
+    }
+    const receipt = await applyTakeover(plan, issued.approval);
+    if (receipt.status !== 'drill-validated') {
+      stderr(`${receipt.reasonCode}: ${receipt.notice}`);
+      return 3;
+    }
+    stdout(json ? JSON.stringify(receipt) : `[隔离交接演练通过] 回执=${receipt.receiptId} 真实切换=未启用 写入=0`);
+    return 0;
+  }
+
+  if (command === 'takeover-rollback') {
+    if (!context?.takeover?.receipt) {
+      stderr('invalid-receipt: 缺少隔离交接回执，无法执行逆序回退演练。');
+      return 3;
+    }
+    if (typeof context.confirmTakeoverRollback !== 'function') {
+      stderr('approval-missing: 逆序回退必须完成逐项确认。');
+      return 3;
+    }
+    let rbDecision: TakeoverConfirmDecision;
+    try {
+      rbDecision = await context.confirmTakeoverRollback(context.takeover.receipt);
+    } catch {
+      stderr('cancelled: 回退逐项确认中断。');
+      return 3;
+    }
+    const issued = confirmTakeoverRollback(context.takeover.receipt, rbDecision);
+    if (!issued.ok) {
+      stderr(`${issued.reasonCode}: 回退逐项确认未通过，已拒绝。`);
+      return 3;
+    }
+    const rb = await rollbackTakeover(context.takeover.receipt, issued.approval);
+    if (!rb.ok) {
+      stderr(`${rb.reasonCode}: ${rb.notice}`);
+      return 3;
+    }
+    stdout(json ? JSON.stringify(rb) : `[隔离逆序回退演练通过] 已恢复旧方单管理权 真实写入=0`);
+    return 0;
+  }
+
+  if (command === 'resume-preview' || command === 'resume') {
+    const res = await resumeDesired(context?.resumeInput);
+    if (!res.ok) {
+      stderr(`${res.reasonCode}: ${res.notice}`);
+      return 3;
+    }
+    stdout(json ? JSON.stringify(res) : `[隔离登录恢复演练] 拟恢复=${res.wokenProjects.length} 停用跳过=${res.skippedProjects.length} 异常保留=${res.preservedProjects.length} 真实启动=0`);
     return 0;
   }
 

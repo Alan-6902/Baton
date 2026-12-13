@@ -14,6 +14,7 @@ import {
   Peer,
   runIdSchema,
   SERENA_DESKTOP_OPERATIONS,
+  SERENA_TAKEOVER_OPERATIONS,
   type ActionMap,
   type DesktopErrorCode,
   type Request,
@@ -259,6 +260,43 @@ const desktopDataSchemas = {
     reasonCode: safeItemKey,
     notice: safeLabel,
   }),
+  'serena.takeover.preview': z.strictObject({
+    previewId: runIdSchema,
+    project: projectRefSchema,
+    operation: z.enum(SERENA_TAKEOVER_OPERATIONS),
+    previewFingerprint: hex64,
+    confirmable: z.boolean(),
+    previewOnly: z.boolean(),
+    isolatedDrill: z.literal(true),
+    realExecutionEnabled: z.literal(false),
+    mutations: z.literal(0),
+    stopWriteVerified: z.boolean(),
+    singleOwnerVerified: z.boolean(),
+    dualResumeDetected: z.boolean(),
+    prestateSnapshotVerified: z.boolean(),
+    reasonCode: safeItemKey,
+    blockReasons: z.array(safeItemKey).max(16),
+    steps: z.array(safeItemKey).max(16),
+    rollbackOrder: z.array(safeItemKey).max(16),
+    requiredChecks: z.array(z.strictObject({ id: runIdSchema, label: safeLabel })).max(16),
+    missingSources: z.array(safeItemKey).min(1),
+  }),
+  'serena.takeover.confirm': z.strictObject({
+    previewId: runIdSchema,
+    project: projectRefSchema,
+    operation: z.enum(SERENA_TAKEOVER_OPERATIONS),
+    previewFingerprint: hex64,
+    outcome: z.enum(['drill-validated', 'paused-for-rollback', 'cancelled', 'rejected']),
+    isolatedDrill: z.literal(true),
+    realExecutionEnabled: z.literal(false),
+    realEffectApplied: z.literal(false),
+    mutations: z.literal(0),
+    desiredStatePreserved: z.boolean(),
+    singleOwnerInvariantHeld: z.boolean(),
+    dualResumeDetected: z.boolean(),
+    reasonCode: safeItemKey,
+    notice: safeLabel,
+  }),
 } as const;
 
 export type DesktopActionName = keyof typeof desktopDataSchemas;
@@ -300,6 +338,12 @@ export interface DesktopActionHandlers {
   readonly confirmSerena?: (
     params: Extract<Request, { action: 'serena.confirm' }>['params'],
   ) => Promise<DesktopActionOutcome<'serena.confirm'>>;
+  readonly previewTakeover?: (
+    params: Extract<Request, { action: 'serena.takeover.preview' }>['params'],
+  ) => Promise<DesktopActionOutcome<'serena.takeover.preview'>>;
+  readonly confirmTakeover?: (
+    params: Extract<Request, { action: 'serena.takeover.confirm' }>['params'],
+  ) => Promise<DesktopActionOutcome<'serena.takeover.confirm'>>;
 }
 
 export interface ServeWorkbenchOptions {
@@ -511,6 +555,42 @@ function buildDesktopActionMap(
         }
       }
     }
+    if (action === 'serena.takeover.preview') {
+      const tpParams = params as Extract<Request, { action: 'serena.takeover.preview' }>['params'];
+      const tpData = parsed as DesktopActionDataMap['serena.takeover.preview'];
+      if (tpData.operation !== tpParams.operation) {
+        return { ok: false, code: 'invalid-response' };
+      }
+      if (tpData.confirmable) {
+        const isPlanOnly = tpData.operation === 'plan-takeover' || tpData.operation === 'resume-desired';
+        const checkIds = tpData.requiredChecks.map(c => c.id);
+        if (isPlanOnly || tpData.previewOnly || !tpData.stopWriteVerified || !tpData.singleOwnerVerified
+          || tpData.dualResumeDetected || !tpData.prestateSnapshotVerified
+          || tpData.blockReasons.length > 0 || checkIds.length === 0 || new Set(checkIds).size !== checkIds.length) {
+          return { ok: false, code: 'invalid-response' };
+        }
+      }
+    }
+    if (action === 'serena.takeover.confirm') {
+      const tcParams = params as Extract<Request, { action: 'serena.takeover.confirm' }>['params'];
+      const tcData = parsed as DesktopActionDataMap['serena.takeover.confirm'];
+      if (tcData.previewId !== tcParams.previewId
+        || tcData.operation !== tcParams.operation
+        || tcData.previewFingerprint !== tcParams.previewFingerprint) {
+        return { ok: false, code: 'invalid-response' };
+      }
+      if (tcParams.decision === 'cancel') {
+        if (tcData.outcome !== 'cancelled' || tcData.reasonCode !== 'cancelled'
+          || !tcData.desiredStatePreserved || !tcData.singleOwnerInvariantHeld || tcData.dualResumeDetected) {
+          return { ok: false, code: 'invalid-response' };
+        }
+      } else if (tcData.outcome === 'drill-validated') {
+        if (!tcData.desiredStatePreserved || !tcData.singleOwnerInvariantHeld
+          || tcData.dualResumeDetected || tcData.reasonCode !== 'isolated-drill-only') {
+          return { ok: false, code: 'invalid-response' };
+        }
+      }
+    }
     return { ok: true, data: parsed };
   };
 
@@ -560,6 +640,8 @@ function buildDesktopActionMap(
     'board.focus': params => runDesktop('board.focus', params, desktop?.focusOrigin ? () => desktop.focusOrigin!(params) : undefined),
     'serena.preview': params => runDesktop('serena.preview', params, desktop?.previewSerena ? () => desktop.previewSerena!(params) : undefined),
     'serena.confirm': params => runDesktop('serena.confirm', params, desktop?.confirmSerena ? () => desktop.confirmSerena!(params) : undefined),
+    'serena.takeover.preview': params => runDesktop('serena.takeover.preview', params, desktop?.previewTakeover ? () => desktop.previewTakeover!(params) : undefined),
+    'serena.takeover.confirm': params => runDesktop('serena.takeover.confirm', params, desktop?.confirmTakeover ? () => desktop.confirmTakeover!(params) : undefined),
   };
 }
 

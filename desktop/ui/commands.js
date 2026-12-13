@@ -15,6 +15,8 @@ export const ALLOWED_ACTIONS = Object.freeze([
   'board.focus',
   'serena.preview',
   'serena.confirm',
+  'serena.takeover.preview',
+  'serena.takeover.confirm',
 ]);
 
 const ALLOWED_ACTION_SET = new Set(ALLOWED_ACTIONS);
@@ -39,6 +41,8 @@ const ALLOWED_SERENA_OPS = new Set([
 ]);
 const ALLOWED_SERENA_DECISIONS = new Set(['approve', 'cancel']);
 const ALLOWED_SERENA_OUTCOMES = new Set(['drill-validated', 'cancelled', 'rejected']);
+const ALLOWED_TAKEOVER_OPS = new Set(['plan-takeover', 'apply-takeover', 'rollback-takeover', 'resume-desired']);
+const ALLOWED_TAKEOVER_OUTCOMES = new Set(['drill-validated', 'paused-for-rollback', 'cancelled', 'rejected']);
 const ALLOWED_SERENA_HOSTS = new Set(['claude', 'cursor', 'codex', 'kiro', 'pi', 'agy']);
 const ALLOWED_SERENA_HOST_MANAGES = new Set(['project-file', 'external-hook']);
 const ALLOWED_SERENA_HOST_ACTIONS = new Set(['set-http', 'remove-serena', 'no-change', 'external-hook-managed', 'blocked']);
@@ -364,6 +368,38 @@ export function validateActionRef(action, ref) {
         },
       };
     }
+    case 'serena.takeover.preview': {
+      if (!hasOnlyKeys(input, ['projectId', 'rootBindingId', 'operation'])
+        || typeof input.operation !== 'string' || !ALLOWED_TAKEOVER_OPS.has(input.operation)) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      return { ok: true, projectId, rootBindingId, params: { projectId, rootBindingId, operation: input.operation } };
+    }
+    case 'serena.takeover.confirm': {
+      if (!hasOnlyKeys(input, ['projectId', 'rootBindingId', 'previewId', 'operation', 'previewFingerprint', 'decision', 'acknowledgedChecks'])
+        || !validId(input.previewId)
+        || typeof input.operation !== 'string' || !ALLOWED_TAKEOVER_OPS.has(input.operation)
+        || !validHex64(input.previewFingerprint)
+        || typeof input.decision !== 'string' || !ALLOWED_SERENA_DECISIONS.has(input.decision)
+        || !Array.isArray(input.acknowledgedChecks) || input.acknowledgedChecks.length > 16
+        || !input.acknowledgedChecks.every(item => validId(item))) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      return {
+        ok: true,
+        projectId,
+        rootBindingId,
+        params: {
+          projectId,
+          rootBindingId,
+          previewId: input.previewId,
+          operation: input.operation,
+          previewFingerprint: input.previewFingerprint,
+          decision: input.decision,
+          acknowledgedChecks: [...input.acknowledgedChecks],
+        },
+      };
+    }
     default:
       return { ok: false, code: 'bridge-rejected' };
   }
@@ -552,6 +588,65 @@ function verifyActionReplyData(action, params, data) {
         && (params.decision === 'cancel'
           ? (data.outcome === 'cancelled' && data.reasonCode === 'cancelled' && data.desiredStatePreserved === true)
           : (data.outcome !== 'drill-validated' || (data.desiredStatePreserved === true && data.reasonCode === 'isolated-drill-only')));
+    case 'serena.takeover.preview': {
+      if (!hasOnlyKeys(data, [
+        'previewId', 'project', 'operation', 'previewFingerprint', 'confirmable', 'previewOnly',
+        'isolatedDrill', 'realExecutionEnabled', 'mutations', 'stopWriteVerified',
+        'singleOwnerVerified', 'dualResumeDetected', 'prestateSnapshotVerified',
+        'reasonCode', 'blockReasons', 'steps', 'rollbackOrder', 'requiredChecks', 'missingSources',
+      ])
+        || !validId(data.previewId)
+        || data.operation !== params.operation
+        || !validHex64(data.previewFingerprint)
+        || typeof data.confirmable !== 'boolean'
+        || typeof data.previewOnly !== 'boolean'
+        || data.isolatedDrill !== true
+        || data.realExecutionEnabled !== false
+        || data.mutations !== 0
+        || typeof data.stopWriteVerified !== 'boolean'
+        || typeof data.singleOwnerVerified !== 'boolean'
+        || typeof data.dualResumeDetected !== 'boolean'
+        || typeof data.prestateSnapshotVerified !== 'boolean'
+        || !Array.isArray(data.blockReasons)
+        || !Array.isArray(data.steps)
+        || !Array.isArray(data.rollbackOrder)
+        || !Array.isArray(data.missingSources) || data.missingSources.length === 0
+        || !Array.isArray(data.requiredChecks)
+        || !data.requiredChecks.every((/** @type {any} */ c) => c && typeof c === 'object' && hasOnlyKeys(c, ['id', 'label']) && validId(c.id) && typeof c.label === 'string' && c.label.length > 0 && !c.label.includes('/Users/'))) {
+        return false;
+      }
+      if (data.confirmable) {
+        const isPlanOnly = data.operation === 'plan-takeover' || data.operation === 'resume-desired';
+        const ids = data.requiredChecks.map((/** @type {any} */ c) => c.id);
+        if (isPlanOnly || data.previewOnly || !data.stopWriteVerified || !data.singleOwnerVerified
+          || data.dualResumeDetected || !data.prestateSnapshotVerified
+          || data.blockReasons.length > 0 || ids.length === 0 || new Set(ids).size !== ids.length) {
+          return false;
+        }
+      }
+      return true;
+    }
+    case 'serena.takeover.confirm':
+      return hasOnlyKeys(data, [
+        'previewId', 'project', 'operation', 'previewFingerprint', 'outcome', 'isolatedDrill',
+        'realExecutionEnabled', 'realEffectApplied', 'mutations', 'desiredStatePreserved',
+        'singleOwnerInvariantHeld', 'dualResumeDetected', 'reasonCode', 'notice',
+      ])
+        && data.previewId === params.previewId
+        && data.operation === params.operation
+        && data.previewFingerprint === params.previewFingerprint
+        && typeof data.outcome === 'string' && ALLOWED_TAKEOVER_OUTCOMES.has(data.outcome)
+        && data.isolatedDrill === true
+        && data.realExecutionEnabled === false
+        && data.realEffectApplied === false
+        && data.mutations === 0
+        && typeof data.desiredStatePreserved === 'boolean'
+        && typeof data.singleOwnerInvariantHeld === 'boolean'
+        && typeof data.dualResumeDetected === 'boolean'
+        && typeof data.notice === 'string' && data.notice.length > 0 && !data.notice.includes('/Users/')
+        && (params.decision === 'cancel'
+          ? (data.outcome === 'cancelled' && data.reasonCode === 'cancelled' && data.desiredStatePreserved === true && data.singleOwnerInvariantHeld === true && data.dualResumeDetected === false)
+          : (data.outcome !== 'drill-validated' || (data.desiredStatePreserved === true && data.singleOwnerInvariantHeld === true && data.dualResumeDetected === false && data.reasonCode === 'isolated-drill-only')));
     default:
       return false;
   }

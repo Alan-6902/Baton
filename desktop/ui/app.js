@@ -14,6 +14,7 @@ import { renderFlow } from './flow.js';
 import { renderSetup } from './onboarding.js';
 import { renderResources } from './resources.js';
 import { evaluateDemoSerenaPreview, renderSerena, validateDemoSerenaConfirm } from './serena.js';
+import { evaluateDemoTakeoverPreview, validateDemoTakeoverConfirm } from './takeover.js';
 import { renderTeam } from './team.js';
 
 const STATES = Object.freeze({
@@ -253,6 +254,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     stateRefreshToken: 0,
     teamPreviewToken: 0,
     serenaPreviewToken: 0,
+    takeoverPreviewToken: 0,
     projectSyncState: 'unverified',
     inflight: new Set(),
     syncedProjects: new Set(),
@@ -266,6 +268,9 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     serenaPreview: /** @type {any} */ (null),
     serenaOutcome: /** @type {any} */ (null),
     serenaConfirmedTokens: new Set(),
+    takeoverPreview: /** @type {any} */ (null),
+    takeoverOutcome: /** @type {any} */ (null),
+    takeoverConfirmedTokens: new Set(),
     reviewBackend: 'local',
     focusOutcome: /** @type {any} */ (null),
     banner: /** @type {any} */ (null),
@@ -321,6 +326,12 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     isSerenaCheckConfirmed(/** @type {any} */ preview, /** @type {string} */ checkId) {
       return state.serenaConfirmedTokens.has(makeSerenaConfirmToken(state.snapshot.project, preview, checkId));
     },
+    takeoverConfirmToken(/** @type {any} */ preview, /** @type {string} */ checkId) {
+      return `takeover::${makeSerenaConfirmToken(state.snapshot.project, preview, checkId)}`;
+    },
+    isTakeoverCheckConfirmed(/** @type {any} */ preview, /** @type {string} */ checkId) {
+      return state.takeoverConfirmedTokens.has(`takeover::${makeSerenaConfirmToken(state.snapshot.project, preview, checkId)}`);
+    },
   });
 
   function currentProjectRef() {
@@ -333,12 +344,15 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     state.graphConfirmedToken = null;
     state.resourceConfirmedTokens.clear();
     state.serenaConfirmedTokens.clear();
+    state.takeoverConfirmedTokens.clear();
   }
 
   function resetTransientSelection() {
     state.teamPreview = null;
     state.serenaPreview = null;
     state.serenaOutcome = null;
+    state.takeoverPreview = null;
+    state.takeoverOutcome = null;
     clearPendingConfirmations();
     state.focusOutcome = null;
   }
@@ -999,6 +1013,145 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
           realEffectApplied: false,
           mutations: 0,
           desiredStatePreserved: true,
+          reasonCode: result.code,
+          notice: result.message,
+        };
+        setBanner('warn', result.message);
+      }
+      renderApp();
+    },
+    async previewTakeover(/** @type {string} */ operation) {
+      if (state.mode === 'demo') {
+        state.takeoverPreviewToken += 1;
+        state.takeoverConfirmedTokens.clear();
+        state.takeoverOutcome = null;
+        const demoPreview = evaluateDemoTakeoverPreview(state.demoSnapshot, operation, state.takeoverPreviewToken);
+        state.takeoverPreview = demoPreview;
+        setBanner(
+          demoPreview.confirmable ? 'info' : 'warn',
+          demoPreview.confirmable
+            ? '隔离演练模式：已生成本地交接演练预览，请逐项勾选确认或取消（零真实切换）。'
+            : `隔离演练模式：交接动作 ${operation} 已按门禁阻断或仅限预览（${demoPreview.reasonCode}）。`,
+        );
+        renderApp();
+        return;
+      }
+      if (!guardAuthorizedRealAction()) return;
+      const proj = currentProjectRef();
+      const token = state.viewToken;
+      state.takeoverPreviewToken += 1;
+      const previewToken = state.takeoverPreviewToken;
+      state.takeoverPreview = null;
+      state.takeoverOutcome = null;
+      state.takeoverConfirmedTokens.clear();
+      const lockKey = scopedLockKey('serena.takeover.preview', operation);
+      const promise = dispatchAction(
+        'serena.takeover.preview',
+        { projectId: proj.projectId, rootBindingId: proj.rootBindingId, operation },
+        { bridge, expectedProject: proj, inflight: state.inflight, lockKey },
+      );
+      renderApp();
+      const result = await promise;
+      if (!stillCurrent(token, 'real', proj) || state.takeoverPreviewToken !== previewToken) return;
+      state.takeoverConfirmedTokens.clear();
+      if (result.ok && result.data) {
+        state.takeoverPreview = result.data;
+        setBanner(
+          result.data.confirmable ? 'info' : 'warn',
+          result.data.confirmable
+            ? '已生成 Serena 交接隔离演练预览，请逐项勾选确认或取消。'
+            : `Serena 交接预览已安全阻断或仅限只读预览（${result.data.reasonCode}）。`,
+        );
+      } else if (!result.ok) {
+        state.takeoverPreview = null;
+        setBanner('warn', result.message);
+      }
+      renderApp();
+    },
+    toggleTakeoverConfirm(/** @type {string} */ token) {
+      if (state.takeoverConfirmedTokens.has(token)) state.takeoverConfirmedTokens.delete(token);
+      else state.takeoverConfirmedTokens.add(token);
+      renderApp();
+    },
+    async confirmTakeover(/** @type {'approve' | 'cancel'} */ decision) {
+      const preview = state.takeoverPreview;
+      if (!preview) {
+        setBanner('warn', messageForCode('stale-preview'));
+        renderApp();
+        return;
+      }
+      if (decision !== 'approve' && decision !== 'cancel') {
+        setBanner('warn', messageForCode('permission-denied'));
+        renderApp();
+        return;
+      }
+      const checks = Array.isArray(preview.requiredChecks) ? preview.requiredChecks : [];
+      if (decision === 'approve') {
+        const allConfirmed = Boolean(preview.confirmable)
+          && checks.length > 0
+          && checks.every((/** @type {any} */ item) => state.isTakeoverCheckConfirmed(preview, item.id));
+        if (!allConfirmed) {
+          setBanner('warn', messageForCode('permission-denied'));
+          renderApp();
+          return;
+        }
+      }
+      const acknowledgedChecks = decision === 'approve'
+        ? checks.map((/** @type {any} */ item) => item.id)
+        : [];
+      if (state.mode === 'demo') {
+        const demoOutcome = validateDemoTakeoverConfirm(preview, decision, acknowledgedChecks);
+        state.takeoverOutcome = demoOutcome;
+        state.takeoverPreview = null;
+        state.takeoverConfirmedTokens.clear();
+        setBanner(
+          demoOutcome.outcome === 'drill-validated' ? 'ok' : (demoOutcome.outcome === 'cancelled' ? 'info' : 'warn'),
+          demoOutcome.notice,
+        );
+        renderApp();
+        return;
+      }
+      if (!guardAuthorizedRealAction()) return;
+      const proj = currentProjectRef();
+      const token = state.viewToken;
+      const previewToken = state.takeoverPreviewToken;
+      const lockKey = scopedLockKey('serena.takeover.confirm', preview.operation);
+      const promise = dispatchAction(
+        'serena.takeover.confirm',
+        {
+          projectId: proj.projectId,
+          rootBindingId: proj.rootBindingId,
+          previewId: preview.previewId,
+          operation: preview.operation,
+          previewFingerprint: preview.previewFingerprint,
+          decision,
+          acknowledgedChecks,
+        },
+        { bridge, expectedProject: proj, inflight: state.inflight, lockKey },
+      );
+      renderApp();
+      const result = await promise;
+      if (!stillCurrent(token, 'real', proj)) return;
+      if (state.takeoverPreviewToken === previewToken) {
+        state.takeoverPreview = null;
+      }
+      state.takeoverConfirmedTokens.clear();
+      if (result.ok && result.data) {
+        state.takeoverOutcome = result.data;
+        setBanner(result.data.outcome === 'drill-validated' ? 'ok' : 'info', result.data.notice);
+      } else if (!result.ok) {
+        state.takeoverOutcome = {
+          project: proj,
+          operation: preview.operation,
+          previewFingerprint: preview.previewFingerprint,
+          outcome: 'rejected',
+          isolatedDrill: true,
+          realExecutionEnabled: false,
+          realEffectApplied: false,
+          mutations: 0,
+          desiredStatePreserved: true,
+          singleOwnerInvariantHeld: true,
+          dualResumeDetected: false,
           reasonCode: result.code,
           notice: result.message,
         };

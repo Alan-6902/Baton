@@ -37,6 +37,13 @@ var (
 		"exempt-remove":   true,
 	}
 
+	allowedTakeoverOperations = map[string]bool{
+		"plan-takeover":     true,
+		"apply-takeover":    true,
+		"rollback-takeover": true,
+		"resume-desired":    true,
+	}
+
 	allowedSerenaOrigins = map[string]bool{
 		"ui":  true,
 		"cli": true,
@@ -494,9 +501,16 @@ func (g *ConfirmGate) AcquireRootLock(root string) (func(), bool) {
 // 同项目同动作重复预览淘汰旧未消费记录并写入有界已消费环，绝不复活旧批准。
 func (g *ConfirmGate) RegisterBridgePreview(rec BridgePreviewRecord) error {
 	if g == nil || !idPattern.MatchString(rec.PreviewID) || !idPattern.MatchString(rec.ProjectID) ||
-		!idPattern.MatchString(rec.RootBindingID) || !allowedSerenaOperations[rec.Operation] ||
+		!idPattern.MatchString(rec.RootBindingID) || (!allowedSerenaOperations[rec.Operation] && !allowedTakeoverOperations[rec.Operation]) ||
 		!fingerprintPattern.MatchString(rec.Fingerprint) || len(rec.RequiredChecks) == 0 {
 		return errBridgeRejected
+	}
+	seenCheck := make(map[string]bool, len(rec.RequiredChecks))
+	for _, cid := range rec.RequiredChecks {
+		if !idPattern.MatchString(cid) || seenCheck[cid] {
+			return errBridgeRejected
+		}
+		seenCheck[cid] = true
 	}
 	checksCopy := append([]string(nil), rec.RequiredChecks...)
 	g.mu.Lock()

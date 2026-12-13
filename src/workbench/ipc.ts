@@ -21,6 +21,8 @@ export const DESKTOP_ACTIONS = Object.freeze([
   'board.focus',
   'serena.preview',
   'serena.confirm',
+  'serena.takeover.preview',
+  'serena.takeover.confirm',
 ] as const);
 
 export const SERENA_DESKTOP_OPERATIONS = Object.freeze([
@@ -32,6 +34,13 @@ export const SERENA_DESKTOP_OPERATIONS = Object.freeze([
   'reconcile-hosts',
   'exempt-add',
   'exempt-remove',
+] as const);
+
+export const SERENA_TAKEOVER_OPERATIONS = Object.freeze([
+  'plan-takeover',
+  'apply-takeover',
+  'rollback-takeover',
+  'resume-desired',
 ] as const);
 
 export const DESKTOP_ERROR_CODES = Object.freeze([
@@ -157,6 +166,26 @@ const request = z.discriminatedUnion('action', [
       ...projectParams,
       previewId: runIdSchema,
       operation: z.enum(SERENA_DESKTOP_OPERATIONS),
+      previewFingerprint: fingerprintSchema,
+      decision: z.enum(['approve', 'cancel']),
+      acknowledgedChecks: z.array(runIdSchema).max(16),
+    }),
+  }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('serena.takeover.preview'),
+    params: z.strictObject({
+      ...projectParams,
+      operation: z.enum(SERENA_TAKEOVER_OPERATIONS),
+    }),
+  }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('serena.takeover.confirm'),
+    params: z.strictObject({
+      ...projectParams,
+      previewId: runIdSchema,
+      operation: z.enum(SERENA_TAKEOVER_OPERATIONS),
       previewFingerprint: fingerprintSchema,
       decision: z.enum(['approve', 'cancel']),
       acknowledgedChecks: z.array(runIdSchema).max(16),
