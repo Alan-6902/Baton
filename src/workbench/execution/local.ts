@@ -222,6 +222,7 @@ export interface LocalExecutorOptions {
   readonly prepareLaunch?: (
     info: LocalLaunchPreparation,
   ) => void | LocalLaunchPreparationResult | Promise<void | LocalLaunchPreparationResult>;
+  readonly onChildSpawned?: (info: { readonly child: ChildProcess; readonly ref: Readonly<Ref> }) => void;
 }
 
 interface HeadlessProcessBinding {
@@ -440,6 +441,7 @@ export class LocalExecutor implements Executor {
   readonly #execPath: string;
   readonly #requireStatusChannel: boolean;
   readonly #prepareLaunch?: LocalExecutorOptions['prepareLaunch'];
+  readonly #onChildSpawned?: LocalExecutorOptions['onChildSpawned'];
   readonly #artifactProviders = new Set<(claim: Readonly<Claim>) => readonly string[]>();
   readonly #attempts = new Map<string, AttemptRecord>();
   readonly #starting = new Set<string>();
@@ -462,6 +464,7 @@ export class LocalExecutor implements Executor {
     this.#execPath = sanitizeExecPath(options.execPath);
     this.#requireStatusChannel = options.requireStatusChannel === true;
     this.#prepareLaunch = options.prepareLaunch;
+    this.#onChildSpawned = options.onChildSpawned;
     if (options.onFrame) {
       this.#statusChannel.subscribe(options.onFrame);
     }
@@ -1057,6 +1060,11 @@ export class LocalExecutor implements Executor {
             });
             child.once('error', reject);
             child.once('spawn', () => {
+              try {
+                this.#onChildSpawned?.({ child, ref: Object.freeze({ ...claim.ref }) });
+              } catch {
+                // 生命周期观测回调异常不影响执行器本身
+              }
               child.unref();
               resolve(child);
             });
@@ -1686,5 +1694,40 @@ export class LocalExecutor implements Executor {
     } finally {
       key.fill(0);
     }
+  }
+
+  isAttemptLiveSync(ref: Ref): boolean {
+    if (this.#persistenceCorrupted) return false;
+    const record = this.#attempts.get(attemptKeyOf(ref));
+    if (!record || record.revoked || record.compromised || !record.binding || record.binding.revoked) {
+      return false;
+    }
+    if (record.interactive && record.tmuxBinding) {
+      const probe = this.#probeProcess(record.tmuxBinding.panePid, record.tmuxBinding.paneStartedAt);
+      if (probe.status === 'replaced') {
+        record.compromised = true;
+        record.revoked = true;
+        void record.binding.revoke().catch(() => {});
+        void this.#persistBindings().catch(() => {});
+        return false;
+      }
+      return probe.status === 'alive';
+    }
+    this.#confirmPendingChild(record);
+    if (!record.interactive && record.headlessProcess) {
+      const probe = this.#probeProcess(record.headlessProcess.pid, record.headlessProcess.startedAt);
+      if (probe.status === 'replaced') {
+        record.compromised = true;
+        record.revoked = true;
+        void record.binding.revoke().catch(() => {});
+        void this.#persistBindings().catch(() => {});
+        return false;
+      }
+      return probe.status === 'alive';
+    }
+    if (!record.interactive && record.pendingChild) {
+      return record.pendingChild.exitCode === null && record.pendingChild.signalCode === null;
+    }
+    return false;
   }
 }

@@ -22,6 +22,7 @@ export const HANDOFF_ERROR_CODES = Object.freeze([
   'scope-denied',
   'symlink-escape',
   'duplicate-handle',
+  'store-corrupted',
 ] as const);
 
 export type HandoffErrorCode = (typeof HANDOFF_ERROR_CODES)[number];
@@ -66,8 +67,9 @@ export interface RegisterArtifactInput {
 
 export interface ArtifactRegistryOptions {
   readonly workspaceRoots: ReadonlyMap<string, string>;
-  readonly registerDefaultLookup?: boolean;
   readonly persistHome?: string;
+  readonly verifyAttemptActive?: (ref: Readonly<Ref>) => boolean;
+  readonly authority?: symbol;
 }
 
 export interface TaskHandoffRef {
@@ -121,7 +123,12 @@ const persistedHandoffFileSchema = z.strictObject({
   artifacts: z.array(persistedArtifactSchema),
 });
 
-const defaultRegistryByAttempt = new Map<string, Set<ArtifactRegistry>>();
+interface BoundAttemptCapability {
+  readonly registry: ArtifactRegistry;
+  readonly attemptKey: string;
+}
+
+const authorizedCapabilities = new WeakMap<object, BoundAttemptCapability>();
 
 export function isOpaqueHandle(value: unknown): value is string {
   return (
@@ -242,21 +249,12 @@ function isWithinAllowedScopes(realRoot: string, resolvedPath: string, scopes: r
   const realRel = relative(realRoot, resolvedPath).split('\\').join('/');
   if (realRel.startsWith('..') || isAbsolute(realRel)) return false;
 
+  // 只对照原批准的字面规范范围，绝不对 scope 再次 realpath 把软链目标当作授权根。
   for (const rawScope of scopes) {
     const scope = normalizeScopeEntry(rawScope);
     if (scope === '.') return true;
     if (realRel === scope || realRel.startsWith(`${scope}/`)) {
       return true;
-    }
-    // 若 scope 本身对应工作区内已有目录/文件，按其真实路径再做一次边界校验。
-    const scopeCandidate = join(realRoot, scope);
-    try {
-      const realScope = realpathSync(scopeCandidate);
-      if (isWithinRoot(realRoot, realScope) && isWithinRoot(realScope, resolvedPath)) {
-        return true;
-      }
-    } catch {
-      // scope 路径尚未创建或不可访问时仅按相对前缀判定
     }
   }
   return false;
@@ -271,7 +269,8 @@ function resolveAndVerifyPath(
   const segments = normalizedRel.split('/');
   let current = realRoot;
 
-  for (const segment of segments) {
+  for (let i = 0; i < segments.length; i++) {
+    const segment = segments[i]!;
     const next = join(current, segment);
     let linkStat;
     try {
@@ -293,11 +292,14 @@ function resolveAndVerifyPath(
       if (!isWithinRoot(realRoot, lexicalTarget)) {
         throw new HandoffError('symlink-escape');
       }
+      let realSegment: string;
+      let targetStat;
       try {
-        const realSegment = realpathSync(next);
+        realSegment = realpathSync(next);
         if (!isWithinRoot(realRoot, realSegment)) {
           throw new HandoffError('symlink-escape');
         }
+        targetStat = statSync(realSegment);
       } catch (error) {
         if (error instanceof HandoffError) throw error;
         const code = (error as NodeJS.ErrnoException | undefined)?.code;
@@ -305,6 +307,14 @@ function resolveAndVerifyPath(
           throw new HandoffError('artifact-not-found');
         }
         throw new HandoffError('symlink-escape');
+      }
+      // 中间目录段或目录本身是软链且跳转到其他路径时保守拒绝，防止用目录软链改写原批准范围。
+      if (i < segments.length - 1 || targetStat.isDirectory()) {
+        const expectedPrefix = segments.slice(0, i + 1).join('/');
+        const actualPrefix = relative(realRoot, realSegment).split('\\').join('/');
+        if (actualPrefix !== expectedPrefix) {
+          throw new HandoffError('scope-denied');
+        }
       }
     }
     current = next;
@@ -340,25 +350,36 @@ function resolveAndVerifyPath(
 
 export class ArtifactRegistry {
   readonly #workspaceRoots: ReadonlyMap<string, string>;
-  readonly #registerDefaultLookup: boolean;
   readonly #persistHome?: string;
   readonly #persistFilePath?: string;
+  readonly #verifyAttemptActive?: (ref: Readonly<Ref>) => boolean;
+  readonly #authority: symbol;
   readonly #attempts = new Map<string, AuthorizedAttemptEntry>();
   readonly #artifacts = new Map<string, AuthorizedArtifactRecord>();
+  #loadPromise?: Promise<void>;
   #persistenceCorrupted = false;
   #persistQueue: Promise<void> = Promise.resolve();
   #closed = false;
 
   constructor(options: ArtifactRegistryOptions) {
     this.#workspaceRoots = options.workspaceRoots;
-    this.#registerDefaultLookup = options.registerDefaultLookup === true;
     this.#persistHome = options.persistHome;
     this.#persistFilePath = options.persistHome
       ? join(options.persistHome, HANDOFF_FILE_NAME)
       : undefined;
+    this.#verifyAttemptActive = options.verifyAttemptActive;
+    // 未提供权威令牌时默认生成实例私有符号，禁止外部自报 Claim 成为可信来源。
+    this.#authority = options.authority ?? Symbol('baton-handoff-authority');
   }
 
-  authorizeAttempt(claim: Claim): void {
+  #assertAuthority(authority: symbol | undefined): void {
+    if (authority !== this.#authority) {
+      throw new HandoffError('artifact-not-authorized');
+    }
+  }
+
+  authorizeAttempt(claim: Claim, authority?: symbol): void {
+    this.#assertAuthority(authority);
     if (this.#closed) return;
     if (!isValidRef(claim.ref)) {
       throw new HandoffError('invalid-ref');
@@ -376,28 +397,47 @@ export class ArtifactRegistry {
       writeScopes: Object.freeze([...claim.writeScopes]),
     });
     this.#attempts.set(key, entry);
-    if (this.#registerDefaultLookup) {
-      let set = defaultRegistryByAttempt.get(key);
-      if (!set) {
-        set = new Set<ArtifactRegistry>();
-        defaultRegistryByAttempt.set(key, set);
-      }
-      set.add(this);
+  }
+
+  // 只向通过原会话实时鉴别的尝试签发绑定私有 WeakMap 能力的不可伪造 Ref，对象本身仅含四个公开字段。
+  issueAuthorizedRef(ref: Readonly<Ref>, authority?: symbol): Readonly<Ref> {
+    this.#assertAuthority(authority);
+    if (this.#closed) {
+      throw new HandoffError('artifact-not-authorized');
     }
-  }
-
-  revokeAttempt(ref: Ref): void {
-    if (!isValidRef(ref)) return;
+    if (!isValidRef(ref)) {
+      throw new HandoffError('invalid-ref');
+    }
     const key = attemptKey(ref);
-    this.#attempts.delete(key);
-    this.#unlinkDefaultKey(key);
+    const entry = this.#attempts.get(key);
+    if (!entry) {
+      throw new HandoffError('artifact-not-authorized');
+    }
+    if (this.#verifyAttemptActive && !this.#verifyAttemptActive(entry.ref)) {
+      this.#attempts.delete(key);
+      throw new HandoffError('artifact-not-authorized');
+    }
+    const tokenRef: Readonly<Ref> = Object.freeze({
+      projectId: entry.ref.projectId,
+      runId: entry.ref.runId,
+      taskId: entry.ref.taskId,
+      attemptId: entry.ref.attemptId,
+    });
+    authorizedCapabilities.set(tokenRef, Object.freeze({ registry: this, attemptKey: key }));
+    return tokenRef;
   }
 
-  revokeRun(runId: string): void {
+  revokeAttempt(ref: Ref, authority?: symbol): void {
+    this.#assertAuthority(authority);
+    if (!isValidRef(ref)) return;
+    this.#attempts.delete(attemptKey(ref));
+  }
+
+  revokeRun(runId: string, authority?: symbol): void {
+    this.#assertAuthority(authority);
     for (const [key, entry] of [...this.#attempts.entries()]) {
       if (entry.ref.runId === runId) {
         this.#attempts.delete(key);
-        this.#unlinkDefaultKey(key);
       }
     }
     for (const [key, record] of [...this.#artifacts.entries()]) {
@@ -407,9 +447,13 @@ export class ArtifactRegistry {
     }
   }
 
-  registerArtifact(input: RegisterArtifactInput): AuthorizedArtifactRecord {
+  registerArtifact(input: RegisterArtifactInput, authority?: symbol): AuthorizedArtifactRecord {
+    this.#assertAuthority(authority);
     if (this.#closed) {
       throw new HandoffError('artifact-not-authorized');
+    }
+    if (this.#persistenceCorrupted) {
+      throw new HandoffError('store-corrupted');
     }
     if (!isValidRef(input.producerRef)) {
       throw new HandoffError('invalid-ref');
@@ -456,8 +500,28 @@ export class ArtifactRegistry {
     return record;
   }
 
+  async registerAndPersistArtifact(
+    input: RegisterArtifactInput,
+    authority?: symbol,
+  ): Promise<AuthorizedArtifactRecord> {
+    this.#assertAuthority(authority);
+    await this.#ensurePersistedLoaded();
+    if (this.#persistenceCorrupted) {
+      throw new HandoffError('store-corrupted');
+    }
+    const record = this.registerArtifact(input, authority);
+    const key = artifactKey(record.producerRef.projectId, record.producerRef.runId, record.handle);
+    try {
+      await this.persist();
+      return record;
+    } catch (error) {
+      this.#artifacts.delete(key);
+      throw error;
+    }
+  }
+
   approvedHandlesFor(ref: Ref): readonly string[] {
-    if (this.#closed || !isValidRef(ref)) return Object.freeze([]);
+    if (this.#closed || this.#persistenceCorrupted || !isValidRef(ref)) return Object.freeze([]);
     const consumer = this.#attempts.get(attemptKey(ref));
     if (!consumer) return Object.freeze([]);
 
@@ -487,15 +551,15 @@ export class ArtifactRegistry {
         resolveAndVerifyPath(realRoot, record.relativePath, consumer.readScopes);
         handles.push(record.handle);
       } catch {
-        // 不符合当前尝试读范围或已被篡改/失效的产物不列入批准句柄
+        // 不符合当前尝试读范围或已被篡改/软链重定向的产物不列入批准句柄
       }
     }
     handles.sort();
     return Object.freeze(handles);
   }
 
-  buildHandoffRef(claim: Claim): TaskHandoffRef {
-    this.authorizeAttempt(claim);
+  buildHandoffRef(claim: Claim, authority?: symbol): TaskHandoffRef {
+    this.authorizeAttempt(claim, authority);
     return Object.freeze({
       ref: Object.freeze({ ...claim.ref }),
       roleId: claim.roleId,
@@ -514,6 +578,9 @@ export class ArtifactRegistry {
     if (this.#closed) {
       throw new HandoffError('artifact-not-authorized');
     }
+    if (this.#persistenceCorrupted) {
+      throw new HandoffError('store-corrupted');
+    }
     if (!isValidRef(ref)) {
       throw new HandoffError('invalid-ref');
     }
@@ -521,8 +588,19 @@ export class ArtifactRegistry {
       throw new HandoffError('invalid-handle');
     }
 
-    const consumer = this.#attempts.get(attemptKey(ref));
+    // 仅接受由已鉴别原尝试签发的受信能力引用；复制真实 Ref 四字段的普通对象当场拒绝。
+    const capability = authorizedCapabilities.get(ref);
+    const key = attemptKey(ref);
+    if (!capability || capability.registry !== this || capability.attemptKey !== key) {
+      throw new HandoffError('artifact-not-authorized');
+    }
+
+    const consumer = this.#attempts.get(key);
     if (!consumer) {
+      throw new HandoffError('artifact-not-authorized');
+    }
+    if (this.#verifyAttemptActive && !this.#verifyAttemptActive(consumer.ref)) {
+      this.#attempts.delete(key);
       throw new HandoffError('artifact-not-authorized');
     }
 
@@ -573,7 +651,7 @@ export class ArtifactRegistry {
     readonly workspaceKey: string;
     readonly readScopes: readonly string[];
   }): boolean {
-    if (this.#closed || !isOpaqueHandle(params.handle)) return false;
+    if (this.#closed || this.#persistenceCorrupted || !isOpaqueHandle(params.handle)) return false;
     const record = this.#artifacts.get(artifactKey(params.projectId, params.runId, params.handle));
     if (!record) return false;
     if (
@@ -602,74 +680,96 @@ export class ArtifactRegistry {
     }
   }
 
-  async loadPersisted(): Promise<void> {
+  async #ensurePersistedLoaded(): Promise<void> {
     if (!this.#persistHome || !this.#persistFilePath || this.#closed) return;
-    let raw: Buffer;
-    try {
-      await checkPrivateDirectory(this.#persistHome);
-      raw = await readPrivateFile(this.#persistFilePath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return;
-      this.#persistenceCorrupted = true;
-      return;
+    if (!this.#loadPromise) {
+      const persistHome = this.#persistHome;
+      const persistFilePath = this.#persistFilePath;
+      this.#loadPromise = (async () => {
+        let raw: Buffer;
+        try {
+          await checkPrivateDirectory(persistHome);
+          raw = await readPrivateFile(persistFilePath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return;
+          this.#persistenceCorrupted = true;
+          return;
+        }
+        let parsedJson: unknown;
+        try {
+          parsedJson = JSON.parse(raw.toString('utf8'));
+        } catch {
+          this.#persistenceCorrupted = true;
+          return;
+        }
+        const parsed = persistedHandoffFileSchema.safeParse(parsedJson);
+        if (!parsed.success) {
+          this.#persistenceCorrupted = true;
+          return;
+        }
+        const staged: Array<{ readonly key: string; readonly record: AuthorizedArtifactRecord }> = [];
+        const seen = new Set<string>();
+        for (const item of parsed.data.artifacts) {
+          let normalizedRel: string;
+          try {
+            normalizedRel = normalizeRelativeArtifactPath(item.relativePath);
+          } catch {
+            this.#persistenceCorrupted = true;
+            return;
+          }
+          const key = artifactKey(item.producerRef.projectId, item.producerRef.runId, item.handle);
+          if (seen.has(key)) {
+            this.#persistenceCorrupted = true;
+            return;
+          }
+          seen.add(key);
+          staged.push({
+            key,
+            record: Object.freeze({
+              handle: item.handle,
+              producerRef: Object.freeze({ ...item.producerRef }),
+              workspaceBindingId: item.workspaceBindingId,
+              workspaceKey: item.workspaceKey,
+              relativePath: normalizedRel,
+              ...(item.allowedConsumerTaskIds !== undefined
+                ? { allowedConsumerTaskIds: Object.freeze([...item.allowedConsumerTaskIds]) }
+                : {}),
+            }),
+          });
+        }
+        for (const { key, record } of staged) {
+          if (!this.#artifacts.has(key)) {
+            this.#artifacts.set(key, record);
+          }
+        }
+      })();
     }
-    let parsedJson: unknown;
-    try {
-      parsedJson = JSON.parse(raw.toString('utf8'));
-    } catch {
-      this.#persistenceCorrupted = true;
-      return;
-    }
-    const parsed = persistedHandoffFileSchema.safeParse(parsedJson);
-    if (!parsed.success) {
-      this.#persistenceCorrupted = true;
-      return;
-    }
-    const staged: Array<{ readonly key: string; readonly record: AuthorizedArtifactRecord }> = [];
-    const seen = new Set<string>();
-    for (const item of parsed.data.artifacts) {
-      let normalizedRel: string;
-      try {
-        normalizedRel = normalizeRelativeArtifactPath(item.relativePath);
-      } catch {
-        this.#persistenceCorrupted = true;
-        return;
-      }
-      const key = artifactKey(item.producerRef.projectId, item.producerRef.runId, item.handle);
-      if (seen.has(key)) {
-        this.#persistenceCorrupted = true;
-        return;
-      }
-      seen.add(key);
-      staged.push({
-        key,
-        record: Object.freeze({
-          handle: item.handle,
-          producerRef: Object.freeze({ ...item.producerRef }),
-          workspaceBindingId: item.workspaceBindingId,
-          workspaceKey: item.workspaceKey,
-          relativePath: normalizedRel,
-          ...(item.allowedConsumerTaskIds !== undefined
-            ? { allowedConsumerTaskIds: Object.freeze([...item.allowedConsumerTaskIds]) }
-            : {}),
-        }),
-      });
-    }
-    for (const { key, record } of staged) {
-      if (!this.#artifacts.has(key)) {
-        this.#artifacts.set(key, record);
-      }
+    await this.#loadPromise;
+  }
+
+  async loadPersisted(): Promise<void> {
+    await this.#ensurePersistedLoaded();
+    if (this.#persistenceCorrupted) {
+      throw new HandoffError('store-corrupted');
     }
   }
 
   async persist(): Promise<void> {
-    if (!this.#persistHome || !this.#persistFilePath || this.#persistenceCorrupted || this.#closed) {
+    if (!this.#persistHome || !this.#persistFilePath || this.#closed) {
       return;
+    }
+    // 写盘前必先加载磁盘既有记录，避免冷启动后新建运行覆盖丢失旧运行尚未重附着的授权。
+    await this.#ensurePersistedLoaded();
+    if (this.#persistenceCorrupted) {
+      throw new HandoffError('store-corrupted');
     }
     const home = this.#persistHome;
     const filePath = this.#persistFilePath;
     const write = async () => {
-      if (this.#persistenceCorrupted || this.#closed) return;
+      if (this.#closed) return;
+      if (this.#persistenceCorrupted) {
+        throw new HandoffError('store-corrupted');
+      }
       await ensurePrivateDirectory(home);
       const artifacts = [...this.#artifacts.values()].map(rec => ({
         handle: rec.handle,
@@ -686,27 +786,16 @@ export class ArtifactRegistry {
         JSON.stringify({ version: HANDOFF_SCHEMA_VERSION, artifacts }),
       );
     };
-    this.#persistQueue = this.#persistQueue.catch(() => {}).then(write);
-    await this.#persistQueue;
+    const next = this.#persistQueue.catch(() => {}).then(write);
+    this.#persistQueue = next.catch(() => {});
+    await next;
   }
 
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
-    for (const key of this.#attempts.keys()) {
-      this.#unlinkDefaultKey(key);
-    }
     this.#attempts.clear();
     this.#artifacts.clear();
-  }
-
-  #unlinkDefaultKey(key: string): void {
-    const set = defaultRegistryByAttempt.get(key);
-    if (!set) return;
-    set.delete(this);
-    if (set.size === 0) {
-      defaultRegistryByAttempt.delete(key);
-    }
   }
 }
 
@@ -724,13 +813,9 @@ export function resolveArtifact(
   if (!isOpaqueHandle(handle)) {
     throw new HandoffError('invalid-handle');
   }
-  const registries = defaultRegistryByAttempt.get(attemptKey(ref));
-  if (!registries || registries.size === 0) {
+  const capability = authorizedCapabilities.get(ref);
+  if (!capability || capability.attemptKey !== attemptKey(ref)) {
     throw new HandoffError('artifact-not-authorized');
   }
-  if (registries.size > 1) {
-    throw new HandoffError('identity-mismatch');
-  }
-  const [only] = registries;
-  return only!.resolveArtifact(ref, handle);
+  return capability.registry.resolveArtifact(ref, handle);
 }

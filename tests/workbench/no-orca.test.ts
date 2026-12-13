@@ -1,4 +1,6 @@
+import type { ChildProcess } from 'node:child_process';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import {
   chmodSync,
   existsSync,
@@ -14,7 +16,7 @@ import { connect, type Socket } from 'node:net';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ProjectRef, Ref, StatusFrame } from '../../src/workbench/contracts.js';
 import { adapterFor } from '../../src/workbench/execution/capabilities.js';
 import type { SessionHost, SessionTarget } from '../../src/workbench/execution/claude.js';
@@ -22,6 +24,7 @@ import {
   CoordinatorError,
   createLocalCoordinator,
   LocalCoordinator,
+  signCoordinatorAction,
   startRun,
   type CoordinatorActionKind,
   type CoordinatorActionProof,
@@ -89,7 +92,6 @@ interface IsolationSandbox {
   readonly workspaceRootsRecord: Record<string, string>;
   readonly project: ProjectRef;
   readonly originalPath: string | undefined;
-  readonly spawnedPids: Set<number>;
 }
 
 const sandboxes: IsolationSandbox[] = [];
@@ -194,23 +196,33 @@ function signAction(cmd) {
   if ((info.mode & 0o777) !== 0o600) throw new Error('bad-key-mode');
   const key = readFileSync(keyFile);
   try {
-    const payload = [
-      'baton-coord:1',
+    const payload = JSON.stringify([
+      'baton-coord',
+      2,
       cmd.action,
+      cmd.controlEpoch,
       bindingId,
       projectId,
       runId,
       taskId,
       attemptId,
       sessionId,
-      String(processEpoch),
+      processEpoch,
+      cmd.targetProjectId ?? null,
       cmd.targetRunId,
-      cmd.targetTaskId || '',
-      cmd.targetAttemptId || '',
-      cmd.requestId || '',
-      cmd.artifactHandle || '',
+      cmd.targetTaskId ?? null,
+      cmd.targetAttemptId ?? null,
+      cmd.requestId ?? null,
+      cmd.artifactHandle ?? null,
+      cmd.relativePath ?? null,
+      cmd.allowedConsumerTaskIds !== undefined ? cmd.allowedConsumerTaskIds : null,
+      cmd.expectedRoleId ?? null,
+      cmd.expectedCli ?? null,
+      cmd.expectedBackend ?? null,
+      cmd.requestedPermissions !== undefined ? cmd.requestedPermissions : null,
+      cmd.artifactHandles !== undefined ? cmd.artifactHandles : null,
       cmd.nonce,
-    ].join(':');
+    ]);
     const proof = createHmac('sha256', key).update(payload).digest('hex');
     const out = join(proofDir, cmd.outFile);
     mkdirSync(dirname(out), { recursive: true });
@@ -221,6 +233,7 @@ function signAction(cmd) {
         bindingId,
         sessionId,
         processEpoch,
+        controlEpoch: cmd.controlEpoch,
         nonce: cmd.nonce,
         proof,
       }),
@@ -333,7 +346,6 @@ function createSandbox(): IsolationSandbox {
     workspaceRootsRecord,
     project,
     originalPath,
-    spawnedPids: new Set(),
   };
   sandboxes.push(sandbox);
   return sandbox;
@@ -536,9 +548,7 @@ async function waitForFile<T>(filePath: string, timeoutMs = 4000): Promise<T> {
 }
 
 async function waitForLaunch(sandbox: IsolationSandbox, attemptId: string): Promise<LaunchAudit> {
-  const audit = await waitForFile<LaunchAudit>(join(sandbox.launchDir, `${attemptId}.json`));
-  sandbox.spawnedPids.add(audit.pid);
-  return audit;
+  return waitForFile<LaunchAudit>(join(sandbox.launchDir, `${attemptId}.json`));
 }
 
 function sendWorkerCommand(sandbox: IsolationSandbox, attemptId: string, cmd: Record<string, unknown>): void {
@@ -568,28 +578,70 @@ async function workerSignAction(
   attemptId: string,
   params: {
     readonly action: CoordinatorActionKind;
+    readonly controlEpoch?: number;
+    readonly coordinator?: LocalCoordinator;
+    readonly targetProjectId?: string;
     readonly targetRunId: string;
     readonly targetTaskId?: string;
     readonly targetAttemptId?: string;
     readonly requestId?: string;
     readonly artifactHandle?: string;
+    readonly relativePath?: string;
+    readonly allowedConsumerTaskIds?: readonly string[];
+    readonly expectedRoleId?: string;
+    readonly expectedCli?: CliId;
+    readonly expectedBackend?: 'local' | 'orca';
+    readonly requestedPermissions?: readonly string[];
+    readonly artifactHandles?: readonly string[];
     readonly nonce?: string;
   },
 ): Promise<CoordinatorActionProof> {
   const nonce = params.nonce ?? `n-${randomUUID().slice(0, 12)}`;
+  const controlEpoch =
+    params.controlEpoch ??
+    (params.coordinator ? await params.coordinator.getControlEpoch() : 1);
   const outFile = `proof-${attemptId}-${nonce}.json`;
   sendWorkerCommand(sandbox, attemptId, {
     op: 'sign_action',
     action: params.action,
+    controlEpoch,
+    targetProjectId: params.targetProjectId ?? sandbox.project.projectId,
     targetRunId: params.targetRunId,
-    targetTaskId: params.targetTaskId ?? '',
-    targetAttemptId: params.targetAttemptId ?? '',
-    requestId: params.requestId ?? '',
-    artifactHandle: params.artifactHandle ?? '',
+    ...(params.targetTaskId !== undefined ? { targetTaskId: params.targetTaskId } : {}),
+    ...(params.targetAttemptId !== undefined ? { targetAttemptId: params.targetAttemptId } : {}),
+    ...(params.requestId !== undefined ? { requestId: params.requestId } : {}),
+    ...(params.artifactHandle !== undefined ? { artifactHandle: params.artifactHandle } : {}),
+    ...(params.relativePath !== undefined ? { relativePath: params.relativePath } : {}),
+    ...(params.allowedConsumerTaskIds !== undefined
+      ? { allowedConsumerTaskIds: [...params.allowedConsumerTaskIds] }
+      : {}),
+    ...(params.expectedRoleId !== undefined ? { expectedRoleId: params.expectedRoleId } : {}),
+    ...(params.expectedCli !== undefined ? { expectedCli: params.expectedCli } : {}),
+    ...(params.expectedBackend !== undefined ? { expectedBackend: params.expectedBackend } : {}),
+    ...(params.requestedPermissions !== undefined
+      ? { requestedPermissions: [...params.requestedPermissions] }
+      : {}),
+    ...(params.artifactHandles !== undefined ? { artifactHandles: [...params.artifactHandles] } : {}),
     nonce,
     outFile,
   });
   return waitForFile<CoordinatorActionProof>(join(sandbox.proofDir, outFile));
+}
+
+async function authenticateWorkerRef(
+  sandbox: IsolationSandbox,
+  coordinator: LocalCoordinator,
+  ref: Readonly<Ref>,
+): Promise<Readonly<Ref>> {
+  const auth = await workerSignAction(sandbox, ref.attemptId, {
+    action: 'authenticate-artifact',
+    coordinator,
+    targetProjectId: ref.projectId,
+    targetRunId: ref.runId,
+    targetTaskId: ref.taskId,
+    targetAttemptId: ref.attemptId,
+  });
+  return coordinator.authenticateArtifactRef(auth);
 }
 
 async function setupLocalStack(
@@ -636,6 +688,9 @@ async function setupLocalStack(
         nativeId: randomUUID(),
         rootSafe: claim.rootSafe,
       });
+    },
+    onChildSpawned: ({ child }) => {
+      defaultCleanupController.trackChild(child);
     },
   });
 
@@ -710,6 +765,126 @@ async function connectWorkbenchSubscriber(
   };
 }
 
+interface TrackableChild extends EventEmitter {
+  readonly pid?: number;
+  readonly exitCode: number | null;
+  readonly signalCode: NodeJS.Signals | null;
+  readonly killed: boolean;
+  kill(signal?: NodeJS.Signals | number): boolean;
+}
+
+function isOwnedSandboxRoot(dirPath: string): boolean {
+  const base = basename(dirPath);
+  return (
+    (dirPath.startsWith('/tmp/b11-') || dirPath.startsWith('/private/tmp/b11-')) &&
+    base.startsWith('b11-')
+  );
+}
+
+class SandboxCleanupController {
+  readonly #sandboxes: IsolationSandbox[];
+  readonly #trackedChildren = new Set<TrackableChild>();
+  readonly #recycleHook?: (root: string) => Promise<void>;
+
+  constructor(list: IsolationSandbox[], recycleHook?: (root: string) => Promise<void>) {
+    this.#sandboxes = list;
+    this.#recycleHook = recycleHook;
+  }
+
+  trackChild(child: TrackableChild): void {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    if (this.#trackedChildren.has(child)) return;
+    this.#trackedChildren.add(child);
+    const unregister = () => {
+      this.#trackedChildren.delete(child);
+      child.off('exit', unregister);
+      child.off('close', unregister);
+      child.off('error', unregister);
+    };
+    child.once('exit', unregister);
+    child.once('close', unregister);
+    child.once('error', unregister);
+  }
+
+  async #stopChildAndWait(child: TrackableChild): Promise<void> {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      this.#trackedChildren.delete(child);
+      return;
+    }
+    const waitExit = (timeoutMs: number) =>
+      new Promise<boolean>(resolve => {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          resolve(true);
+          return;
+        }
+        let done = false;
+        const finish = (exited: boolean) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          child.off('exit', onEnd);
+          child.off('close', onEnd);
+          resolve(exited);
+        };
+        const onEnd = () => finish(true);
+        const timer = setTimeout(() => finish(false), timeoutMs);
+        child.once('exit', onEnd);
+        child.once('close', onEnd);
+      });
+
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      // 进程在发信号瞬间已退出
+    }
+    const exited = await waitExit(600);
+    if (!exited && child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // 已退出
+      }
+      await waitExit(300);
+    }
+    this.#trackedChildren.delete(child);
+  }
+
+  async cleanup(): Promise<void> {
+    // 1. 仅停止本测试自己创建且当前未退出的真实子进程句柄，并等待全部退出注销后再回收目录。
+    const active = [...this.#trackedChildren];
+    await Promise.all(active.map(child => this.#stopChildAndWait(child)));
+
+    // 2. 逆序（LIFO）精确还原所有沙箱修改过的 PATH，确保绝不停留在已回收目录。
+    const popped = this.#sandboxes.splice(0).reverse();
+    for (const sandbox of popped) {
+      if (sandbox.originalPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = sandbox.originalPath;
+      }
+    }
+
+    // 3. 全部子进程退出后，仅将本测试自建的临时根目录移入废纸篓。
+    for (const sandbox of popped) {
+      if (this.#recycleHook) {
+        await this.#recycleHook(sandbox.root);
+        continue;
+      }
+      if (isOwnedSandboxRoot(sandbox.root) && existsSync(sandbox.root)) {
+        await fs
+          .rename(sandbox.root, join(homedir(), '.Trash', `${basename(sandbox.root)}-${randomUUID().slice(0, 8)}`))
+          .catch(() => {});
+      }
+    }
+  }
+
+  activeChildCount(): number {
+    return this.#trackedChildren.size;
+  }
+}
+
+const defaultCleanupController = new SandboxCleanupController(sandboxes);
+
 afterEach(async () => {
   for (const sock of activeSockets.splice(0)) {
     sock.destroy();
@@ -723,24 +898,185 @@ afterEach(async () => {
   for (const ch of activeChannels.splice(0).reverse()) {
     await ch.close({ revokeActiveBindings: true }).catch(() => {});
   }
-  for (const sandbox of sandboxes.splice(0)) {
-    if (sandbox.originalPath !== undefined) {
-      process.env.PATH = sandbox.originalPath;
+  await defaultCleanupController.cleanup();
+});
+
+function makeSyntheticChild(pid: number, options?: { readonly autoExitOnSigterm?: boolean }): TrackableChild & {
+  readonly signals: Array<NodeJS.Signals | number | undefined>;
+  markExited(code?: number | null, signal?: NodeJS.Signals | null): void;
+} {
+  const ee = new EventEmitter() as TrackableChild & {
+    pid: number;
+    exitCode: number | null;
+    signalCode: NodeJS.Signals | null;
+    killed: boolean;
+    signals: Array<NodeJS.Signals | number | undefined>;
+    kill(signal?: NodeJS.Signals | number): boolean;
+    markExited(code?: number | null, signal?: NodeJS.Signals | null): void;
+  };
+  ee.pid = pid;
+  ee.exitCode = null;
+  ee.signalCode = null;
+  ee.killed = false;
+  ee.signals = [];
+  ee.markExited = (code = 0, signal = null) => {
+    ee.exitCode = code;
+    ee.signalCode = signal;
+    ee.emit('exit', code, signal);
+    ee.emit('close', code, signal);
+  };
+  ee.kill = (signal?: NodeJS.Signals | number) => {
+    ee.signals.push(signal);
+    ee.killed = true;
+    if (options?.autoExitOnSigterm !== false) {
+      queueMicrotask(() => {
+        if (ee.exitCode === null && ee.signalCode === null) {
+          ee.markExited(null, typeof signal === 'string' ? signal : 'SIGTERM');
+        }
+      });
     }
-    for (const pid of sandbox.spawnedPids) {
-      try {
-        process.kill(pid, 'SIGTERM');
-      } catch {
-        // 已退出
+    return true;
+  };
+  return ee;
+}
+
+describe('cleanupGuard', () => {
+  it('不对已退出或已取消进程的旧裸 PID 发信号，且仅通过真实子进程句柄在退出前停止并等待退出', async () => {
+    const rawKillSpy = vi.spyOn(process, 'kill').mockImplementation(() => true);
+    try {
+      const events: string[] = [];
+      const list: IsolationSandbox[] = [];
+      const controller = new SandboxCleanupController(list, async root => {
+        events.push(`recycle:${root}:alive=${controller.activeChildCount()}`);
+      });
+
+      const exitedChild = makeSyntheticChild(990001);
+      const cancelledChild = makeSyntheticChild(990002);
+      const unloggedAliveChild = makeSyntheticChild(990003);
+
+      controller.trackChild(exitedChild);
+      controller.trackChild(cancelledChild);
+      controller.trackChild(unloggedAliveChild);
+
+      // 模拟前两个进程在清理前已正常退出/被取消；第三个进程尚未写出审计文件但已由 spawn 句柄追踪。
+      exitedChild.markExited(0, null);
+      cancelledChild.markExited(null, 'SIGTERM');
+      expect(controller.activeChildCount()).toBe(1);
+
+      list.push({
+        root: '/nonexistent/synthetic-cleanup-root-1',
+        home: '/nonexistent/synthetic-cleanup-root-1/home',
+        storeDir: '/nonexistent/synthetic-cleanup-root-1/store',
+        work: '/nonexistent/synthetic-cleanup-root-1/work',
+        outside: '/nonexistent/synthetic-cleanup-root-1/outside',
+        binDir: '/nonexistent/synthetic-cleanup-root-1/bin',
+        decoyOrcaPath: '/nonexistent/synthetic-cleanup-root-1/orca',
+        orcaSentinelLog: '/nonexistent/synthetic-cleanup-root-1/orca.log',
+        launchDir: '/nonexistent/synthetic-cleanup-root-1/launches',
+        cmdDir: '/nonexistent/synthetic-cleanup-root-1/cmds',
+        proofDir: '/nonexistent/synthetic-cleanup-root-1/proofs',
+        workerScript: '/nonexistent/synthetic-cleanup-root-1/worker.mjs',
+        fakeCliBins: { claude: '', codex: '', pi: '', agy: '' },
+        workspaceRoots: new Map(),
+        workspaceRootsRecord: {},
+        project: { projectId: 'p', rootBindingId: 'ws-main' },
+        originalPath: process.env.PATH,
+      });
+
+      await controller.cleanup();
+
+      // 绝不允许对任何裸 PID 调用 process.kill
+      expect(rawKillSpy).not.toHaveBeenCalled();
+      // 已退出和已取消的句柄不得再次收到信号
+      expect(exitedChild.signals).toEqual([]);
+      expect(cancelledChild.signals).toEqual([]);
+      // 尚未写出审计文件但仍存活的子进程必须经句柄停止并等待退出后才回收目录
+      expect(unloggedAliveChild.signals).toEqual(['SIGTERM']);
+      expect(unloggedAliveChild.signalCode).toBe('SIGTERM');
+      expect(controller.activeChildCount()).toBe(0);
+      expect(events).toEqual(['recycle:/nonexistent/synthetic-cleanup-root-1:alive=0']);
+
+      // 重复清理必须幂等且不发二次信号
+      await controller.cleanup();
+      expect(unloggedAliveChild.signals).toEqual(['SIGTERM']);
+      expect(rawKillSpy).not.toHaveBeenCalled();
+    } finally {
+      rawKillSpy.mockRestore();
+    }
+  });
+
+  it('同号复用对象与早退句柄不误杀，并在多沙箱连续修改 PATH 后精确还原初始 PATH', async () => {
+    const rawKillSpy = vi.spyOn(process, 'kill').mockImplementation(() => true);
+    const savedRealPath = process.env.PATH;
+    try {
+      const baselinePath = '/usr/bin:/bin';
+      process.env.PATH = baselinePath;
+
+      const list: IsolationSandbox[] = [];
+      const controller = new SandboxCleanupController(list);
+
+      const first = makeSyntheticChild(990010);
+      controller.trackChild(first);
+      first.markExited(0, null);
+      // 模拟同 PID 号复用的新独立句柄（未退出）只应被停止其自身句柄一次，旧句柄不收信号
+      const secondSamePid = makeSyntheticChild(990010);
+      controller.trackChild(secondSamePid);
+
+      // 模拟连续创建两个沙箱分别改写 PATH
+      const orig1 = process.env.PATH;
+      process.env.PATH = '/tmp/synthetic-box-1/bin:/usr/bin:/bin';
+      const orig2 = process.env.PATH;
+      process.env.PATH = '/tmp/synthetic-box-2/bin:/usr/bin:/bin';
+
+      const stub = (root: string, originalPath: string | undefined): IsolationSandbox => ({
+        root,
+        home: `${root}/home`,
+        storeDir: `${root}/store`,
+        work: `${root}/work`,
+        outside: `${root}/outside`,
+        binDir: `${root}/bin`,
+        decoyOrcaPath: `${root}/orca`,
+        orcaSentinelLog: `${root}/orca.log`,
+        launchDir: `${root}/launches`,
+        cmdDir: `${root}/cmds`,
+        proofDir: `${root}/proofs`,
+        workerScript: `${root}/worker.mjs`,
+        fakeCliBins: { claude: '', codex: '', pi: '', agy: '' },
+        workspaceRoots: new Map(),
+        workspaceRootsRecord: {},
+        project: { projectId: 'p', rootBindingId: 'ws-main' },
+        originalPath,
+      });
+
+      list.push(stub('/nonexistent/synthetic-box-1', orig1));
+      list.push(stub('/nonexistent/synthetic-box-2', orig2));
+
+      await controller.cleanup();
+
+      expect(rawKillSpy).not.toHaveBeenCalled();
+      expect(first.signals).toEqual([]);
+      expect(secondSamePid.signals).toEqual(['SIGTERM']);
+      expect(process.env.PATH).toBe(baselinePath);
+
+      // 也验证初始 PATH 为 undefined 时多沙箱清理能正确删除 PATH
+      delete process.env.PATH;
+      const u1 = process.env.PATH;
+      process.env.PATH = '/tmp/synthetic-u1/bin';
+      const u2 = process.env.PATH;
+      process.env.PATH = '/tmp/synthetic-u2/bin';
+      list.push(stub('/nonexistent/synthetic-u1', u1));
+      list.push(stub('/nonexistent/synthetic-u2', u2));
+      await controller.cleanup();
+      expect(process.env.PATH).toBeUndefined();
+    } finally {
+      if (savedRealPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = savedRealPath;
       }
+      rawKillSpy.mockRestore();
     }
-    await new Promise(resolve => setTimeout(resolve, 40));
-    if (existsSync(sandbox.root)) {
-      await fs
-        .rename(sandbox.root, join(homedir(), '.Trash', `${basename(sandbox.root)}-${randomUUID().slice(0, 8)}`))
-        .catch(() => {});
-    }
-  }
+  });
 });
 
 describe('localTeam', () => {
@@ -784,8 +1120,11 @@ describe('localTeam', () => {
     // 2. 主会话（已认证原会话）登记授权产物句柄并完成规划，仅传不透明句柄给开发
     const regProof = await workerSignAction(sandbox, planAttemptId, {
       action: 'register-artifact',
+      coordinator,
       targetRunId: plan.runId,
       artifactHandle: 'art-plan-1',
+      relativePath: 'artifacts/plan-summary.md',
+      allowedConsumerTaskIds: ['dev', 'review-spec', 'review-quality', 'join'],
     });
     await coordinator.registerArtifact({
       handle: 'art-plan-1',
@@ -806,9 +1145,11 @@ describe('localTeam', () => {
     expect(JSON.stringify(devAudit)).not.toContain(secretBody);
     expect(JSON.stringify(devAudit)).not.toContain('plan-summary.md');
 
-    // 开发单元按授权引用解析产物位置，绝不读正文
+    // 开发单元经原会话鉴别领取不可伪造授权引用，再按双参 resolveArtifact 解析产物位置，绝不读正文
     const devRef: Ref = { projectId: plan.project.projectId, runId: plan.runId, taskId: 'dev', attemptId: devAttemptId };
-    const located = resolveArtifact(devRef, 'art-plan-1');
+    const devAuthorizedRef = await authenticateWorkerRef(sandbox, coordinator, devRef);
+    expect(JSON.stringify(devAuthorizedRef)).toBe(JSON.stringify(devRef));
+    const located = resolveArtifact(devAuthorizedRef, 'art-plan-1');
     expect(located.handle).toBe('art-plan-1');
     expect(located.relativePath).toBe('artifacts/plan-summary.md');
     expect(located.resolvedPath).toBe(join(sandbox.work, 'artifacts', 'plan-summary.md'));
@@ -1024,11 +1365,14 @@ describe('localTeam', () => {
     const planAttemptId = view.tasks.plan.currentAttemptId!;
     await waitForLaunch(sandbox, planAttemptId);
 
-    const signReg = (handle: string) =>
+    const signReg = (handle: string, relativePath: string, allowedConsumerTaskIds?: readonly string[]) =>
       workerSignAction(sandbox, planAttemptId, {
         action: 'register-artifact',
+        coordinator,
         targetRunId: plan.runId,
         artifactHandle: handle,
+        relativePath,
+        ...(allowedConsumerTaskIds ? { allowedConsumerTaskIds } : {}),
       });
 
     // 软链逃逸出根、悬空外链、目录穿越在登记阶段即被拒绝
@@ -1036,7 +1380,7 @@ describe('localTeam', () => {
       coordinator.registerArtifact({
         handle: 'art-escape-out',
         relativePath: 'artifacts/escape-outside.txt',
-        auth: await signReg('art-escape-out'),
+        auth: await signReg('art-escape-out', 'artifacts/escape-outside.txt'),
       }),
     ).rejects.toMatchObject({ name: 'HandoffError', code: 'symlink-escape' });
 
@@ -1044,7 +1388,7 @@ describe('localTeam', () => {
       coordinator.registerArtifact({
         handle: 'art-dangling-out',
         relativePath: 'artifacts/dangling-outside.txt',
-        auth: await signReg('art-dangling-out'),
+        auth: await signReg('art-dangling-out', 'artifacts/dangling-outside.txt'),
       }),
     ).rejects.toMatchObject({ name: 'HandoffError', code: 'symlink-escape' });
 
@@ -1052,16 +1396,16 @@ describe('localTeam', () => {
       coordinator.registerArtifact({
         handle: 'art-traversal',
         relativePath: '../outside/leak.txt',
-        auth: await signReg('art-traversal'),
+        auth: await signReg('art-traversal', '../outside/leak.txt'),
       }),
     ).rejects.toMatchObject({ name: 'HandoffError', code: 'invalid-scope' });
 
-    // 登记合法句柄 + 指向 private 的软链（plan 有 '.' 读范围但无 private 写范围；再测 TOCTOU 替换成软链）
+    // 登记合法句柄 + 指向 private 的软链（再测 TOCTOU 替换成软链）
     await coordinator.registerArtifact({
       handle: 'art-ok',
       relativePath: 'artifacts/ok.txt',
       allowedConsumerTaskIds: ['dev'],
-      auth: await signReg('art-ok'),
+      auth: await signReg('art-ok', 'artifacts/ok.txt', ['dev']),
     });
 
     await workerReport(sandbox, planAttemptId, { seq: 1, state: 'succeeded' });
@@ -1071,12 +1415,14 @@ describe('localTeam', () => {
     await waitForLaunch(sandbox, devAttemptId);
 
     const devRef: Ref = { projectId: plan.project.projectId, runId: plan.runId, taskId: 'dev', attemptId: devAttemptId };
-    const loc = resolveArtifact(devRef, 'art-ok');
+    const devAuthRef = await authenticateWorkerRef(sandbox, coordinator, devRef);
+    const loc = resolveArtifact(devAuthRef, 'art-ok');
     expect(loc.resolvedPath).toBe(join(sandbox.work, 'artifacts', 'ok.txt'));
 
-    // 拒绝以路径充当句柄、未知句柄、跨运行/跨尝试 Ref
-    expect(() => resolveArtifact(devRef, 'artifacts/ok.txt')).toThrowError(HandoffError);
-    expect(() => resolveArtifact(devRef, '../outside/leak.txt')).toThrowError(HandoffError);
+    // 拒绝以路径充当句柄、未知句柄、复制的普通 Ref 与跨运行/跨尝试 Ref
+    expect(() => resolveArtifact(devAuthRef, 'artifacts/ok.txt')).toThrowError(HandoffError);
+    expect(() => resolveArtifact(devAuthRef, '../outside/leak.txt')).toThrowError(HandoffError);
+    expect(() => resolveArtifact({ ...devRef }, 'art-ok')).toThrowError(HandoffError);
     expect(() => resolveArtifact({ ...devRef, runId: 'other-run' }, 'art-ok')).toThrowError(HandoffError);
     expect(() => resolveArtifact({ ...devRef, attemptId: 'att-forged' }, 'art-ok')).toThrowError(HandoffError);
 
@@ -1084,7 +1430,7 @@ describe('localTeam', () => {
     await fs.unlink(join(sandbox.work, 'artifacts', 'ok.txt'));
     symlinkSync(join(sandbox.outside, 'leak.txt'), join(sandbox.work, 'artifacts', 'ok.txt'));
     try {
-      resolveArtifact(devRef, 'art-ok');
+      resolveArtifact(devAuthRef, 'art-ok');
       expect.unreachable('should reject TOCTOU symlink escape');
     } catch (err) {
       expect(err).toBeInstanceOf(HandoffError);
@@ -1097,7 +1443,7 @@ describe('localTeam', () => {
     await fs.unlink(join(sandbox.work, 'artifacts', 'ok.txt'));
     symlinkSync(join(sandbox.work, 'private', 'secret.txt'), join(sandbox.work, 'artifacts', 'ok.txt'));
     try {
-      resolveArtifact(devRef, 'art-ok');
+      resolveArtifact(devAuthRef, 'art-ok');
       expect.unreachable('should reject scope escape symlink');
     } catch (err) {
       expect(err).toBeInstanceOf(HandoffError);
@@ -1129,6 +1475,7 @@ describe('localTeam', () => {
       bindingId: planAudit.bindingId,
       sessionId: planAudit.sessionId,
       processEpoch: planAudit.processEpoch,
+      controlEpoch: await coordinator.getControlEpoch(),
       nonce: 'n-forged-1',
       proof: '0'.repeat(64),
     };
@@ -1142,6 +1489,7 @@ describe('localTeam', () => {
 
     const approveProof = await workerSignAction(sandbox, planAttemptId, {
       action: 'approve-manual',
+      coordinator,
       targetRunId: plan.runId,
       targetTaskId: 'dev',
       nonce: 'n-approve-dev',
@@ -1162,9 +1510,11 @@ describe('localTeam', () => {
         expectedRoleId: 'reviewer-spec',
         auth: await workerSignAction(sandbox, planAttemptId, {
           action: 'delegate',
+          coordinator,
           targetRunId: plan.runId,
           targetTaskId: 'dev',
           requestId: 'req-del-bad-role',
+          expectedRoleId: 'reviewer-spec',
         }),
       }),
     ).rejects.toMatchObject({ name: 'CoordinatorError', code: 'delegation-not-allowed' });
@@ -1177,9 +1527,11 @@ describe('localTeam', () => {
         expectedBackend: 'orca',
         auth: await workerSignAction(sandbox, planAttemptId, {
           action: 'delegate',
+          coordinator,
           targetRunId: plan.runId,
           targetTaskId: 'dev',
           requestId: 'req-del-bad-backend',
+          expectedBackend: 'orca',
         }),
       }),
     ).rejects.toMatchObject({ name: 'CoordinatorError', code: 'delegation-not-allowed' });
@@ -1192,9 +1544,11 @@ describe('localTeam', () => {
         requestedPermissions: ['read', 'write', 'coordinate'],
         auth: await workerSignAction(sandbox, planAttemptId, {
           action: 'delegate',
+          coordinator,
           targetRunId: plan.runId,
           targetTaskId: 'dev',
           requestId: 'req-del-bad-perm',
+          requestedPermissions: ['read', 'write', 'coordinate'],
         }),
       }),
     ).rejects.toMatchObject({ name: 'CoordinatorError', code: 'delegation-not-allowed' });
@@ -1209,9 +1563,13 @@ describe('localTeam', () => {
       expectedBackend: 'local',
       auth: await workerSignAction(sandbox, planAttemptId, {
         action: 'delegate',
+        coordinator,
         targetRunId: plan.runId,
         targetTaskId: 'dev',
         requestId: 'req-del-dev-ok',
+        expectedRoleId: 'developer',
+        expectedCli: 'codex',
+        expectedBackend: 'local',
       }),
     });
     const devAttemptId = delegated.tasks.dev.currentAttemptId!;
@@ -1219,6 +1577,7 @@ describe('localTeam', () => {
 
     const devDelegateProof = await workerSignAction(sandbox, devAttemptId, {
       action: 'delegate',
+      coordinator,
       targetRunId: plan.runId,
       targetTaskId: 'review-spec',
       requestId: 'req-dev-hijack',
@@ -1235,6 +1594,7 @@ describe('localTeam', () => {
     // 4. 原协调会话退出后，哪怕手持先前签好的有效证明也必须被实时活体核验拒绝
     const preExitProof = await workerSignAction(sandbox, planAttemptId, {
       action: 'cancel',
+      coordinator,
       targetRunId: plan.runId,
       targetTaskId: 'dev',
       targetAttemptId: devAttemptId,
@@ -1338,6 +1698,7 @@ describe('localTeam', () => {
       ref: devRef1,
       auth: await workerSignAction(sandbox, planAttemptId, {
         action: 'cancel',
+        coordinator,
         targetRunId: plan.runId,
         targetTaskId: 'dev',
         targetAttemptId: devAttempt1,
@@ -1359,6 +1720,7 @@ describe('localTeam', () => {
         requestId: 'req-retry-while-unknown',
         auth: await workerSignAction(sandbox, planAttemptId, {
           action: 'retry',
+          coordinator,
           targetRunId: plan.runId,
           targetTaskId: 'dev',
           targetAttemptId: devAttempt1,
@@ -1373,6 +1735,7 @@ describe('localTeam', () => {
       ref: devRef1,
       auth: await workerSignAction(sandbox, planAttemptId, {
         action: 'cancel',
+        coordinator,
         targetRunId: plan.runId,
         targetTaskId: 'dev',
         targetAttemptId: devAttempt1,
@@ -1387,6 +1750,7 @@ describe('localTeam', () => {
       requestId: 'req-retry-after-cancel',
       auth: await workerSignAction(sandbox, planAttemptId, {
         action: 'retry',
+        coordinator,
         targetRunId: plan.runId,
         targetTaskId: 'dev',
         targetAttemptId: devAttempt1,
@@ -1411,6 +1775,7 @@ describe('localTeam', () => {
       requestId: 'req-retry-after-fail',
       auth: await workerSignAction(sandbox, planAttemptId, {
         action: 'retry',
+        coordinator,
         targetRunId: plan.runId,
         targetTaskId: 'dev',
         targetAttemptId: devAttempt2,
@@ -1550,8 +1915,11 @@ describe('localTeam', () => {
       allowedConsumerTaskIds: ['dev', 'review-spec', 'review-quality'],
       auth: await workerSignAction(sandbox, planAttemptId, {
         action: 'register-artifact',
+        coordinator: stack.coordinator,
         targetRunId: plan.runId,
         artifactHandle: 'art-design',
+        relativePath: 'artifacts/design.md',
+        allowedConsumerTaskIds: ['dev', 'review-spec', 'review-quality'],
       }),
     });
     await stack.coordinator.registerArtifact({
@@ -1560,8 +1928,11 @@ describe('localTeam', () => {
       allowedConsumerTaskIds: ['dev'],
       auth: await workerSignAction(sandbox, planAttemptId, {
         action: 'register-artifact',
+        coordinator: stack.coordinator,
         targetRunId: plan.runId,
         artifactHandle: 'art-private',
+        relativePath: 'private/internal.md',
+        allowedConsumerTaskIds: ['dev'],
       }),
     });
 
@@ -1576,6 +1947,7 @@ describe('localTeam', () => {
         requestId: 'req-proto-task',
         auth: await workerSignAction(sandbox, planAttemptId, {
           action: 'delegate',
+          coordinator: stack.coordinator,
           targetRunId: plan.runId,
           targetTaskId: 'constructor',
           requestId: 'req-proto-task',
@@ -1583,7 +1955,7 @@ describe('localTeam', () => {
       }),
     ).rejects.toMatchObject({ name: 'CoordinatorError', code: 'delegation-not-allowed' });
 
-    // 批准 dev 手动门禁但不自动派发？此处 autoDispatchReady 默认为 true，批准前先测带未登记/越界句柄的 delegateTask
+    // 批准前先测带未登记/越界句柄的 delegateTask
     await expect(
       stack.coordinator.delegateTask({
         runId: plan.runId,
@@ -1592,9 +1964,11 @@ describe('localTeam', () => {
         artifactHandles: ['art-unregistered'],
         auth: await workerSignAction(sandbox, planAttemptId, {
           action: 'delegate',
+          coordinator: stack.coordinator,
           targetRunId: plan.runId,
           targetTaskId: 'dev',
           requestId: 'req-bad-art-1',
+          artifactHandles: ['art-unregistered'],
         }),
       }),
     ).rejects.toMatchObject({ name: 'CoordinatorError', code: 'delegation-not-allowed' });
@@ -1607,9 +1981,11 @@ describe('localTeam', () => {
         artifactHandles: ['art-private'],
         auth: await workerSignAction(sandbox, planAttemptId, {
           action: 'delegate',
+          coordinator: stack.coordinator,
           targetRunId: plan.runId,
           targetTaskId: 'dev',
           requestId: 'req-bad-art-2',
+          artifactHandles: ['art-private'],
         }),
       }),
     ).rejects.toMatchObject({ name: 'CoordinatorError', code: 'delegation-not-allowed' });
@@ -1620,6 +1996,7 @@ describe('localTeam', () => {
       taskId: 'dev',
       auth: await workerSignAction(sandbox, planAttemptId, {
         action: 'approve-manual',
+        coordinator: stack.coordinator,
         targetRunId: plan.runId,
         targetTaskId: 'dev',
       }),
@@ -1640,6 +2017,7 @@ describe('localTeam', () => {
         taskId: 'dev',
         auth: await workerSignAction(sandbox, planAttemptId, {
           action: 'approve-manual',
+          coordinator: stack.coordinator,
           targetRunId: plan.runId,
           targetTaskId: 'dev',
         }),
@@ -1654,6 +2032,7 @@ describe('localTeam', () => {
         requestId: 'req-premature-spec',
         auth: await workerSignAction(sandbox, planAttemptId, {
           action: 'delegate',
+          coordinator: stack.coordinator,
           targetRunId: plan.runId,
           targetTaskId: 'review-spec',
           requestId: 'req-premature-spec',
@@ -1669,6 +2048,7 @@ describe('localTeam', () => {
         requestId: 'req-retry-waiting',
         auth: await workerSignAction(sandbox, planAttemptId, {
           action: 'retry',
+          coordinator: stack.coordinator,
           targetRunId: plan.runId,
           targetTaskId: 'dev',
           targetAttemptId: devAttemptId,
@@ -1677,11 +2057,14 @@ describe('localTeam', () => {
       }),
     ).rejects.toMatchObject({ name: 'CoordinatorError', code: 'retry-not-allowed' });
 
-    // 4. 模拟 dev 进程被替换后，即使持有原 0600 私钥回报 succeeded，也必须被当场拦截且不放行下游
+    // 4. 模拟 dev 进程被替换后，即使持有原 0600 私钥回报 succeeded，也必须被当场拦截且不放行下游；先前领到的授权引用也立刻失效
+    const devAuthBeforeReplace = await authenticateWorkerRef(sandbox, stack.coordinator, devRef);
+    expect(stack.coordinator.resolveArtifact(devAuthBeforeReplace, 'art-design').handle).toBe('art-design');
     replacedDevPid = devAudit.pid;
     const forgedComplete = await workerReport(sandbox, devAttemptId, { seq: 2, state: 'succeeded' });
     expect(forgedComplete.ok).toBe(false);
     await stack.coordinator.waitForIdle();
+    expect(() => stack.coordinator.resolveArtifact(devAuthBeforeReplace, 'art-design')).toThrowError(HandoffError);
     const afterReplaced = await stack.coordinator.getRunView(plan.runId);
     expect(afterReplaced.tasks['review-spec'].currentAttemptId).toBeUndefined();
     expect(afterReplaced.tasks['review-quality'].currentAttemptId).toBeUndefined();
@@ -1707,8 +2090,11 @@ describe('localTeam', () => {
       allowedConsumerTaskIds: ['dev', 'review-spec', 'review-quality'],
       auth: await workerSignAction(sandbox, planAttemptId, {
         action: 'register-artifact',
+        coordinator: stack1.coordinator,
         targetRunId: plan.runId,
         artifactHandle: 'art-shared',
+        relativePath: 'artifacts/shared.md',
+        allowedConsumerTaskIds: ['dev', 'review-spec', 'review-quality'],
       }),
     });
     await workerReport(sandbox, planAttemptId, { seq: 1, state: 'succeeded' });
@@ -1725,7 +2111,8 @@ describe('localTeam', () => {
     await stack2.coordinator.reattachRun(plan.runId);
 
     const devRef: Ref = { projectId: plan.project.projectId, runId: plan.runId, taskId: 'dev', attemptId: devAttemptId };
-    const loc = stack2.coordinator.resolveArtifact(devRef, 'art-shared');
+    const devAuth2 = await authenticateWorkerRef(sandbox, stack2.coordinator, devRef);
+    const loc = stack2.coordinator.resolveArtifact(devAuth2, 'art-shared');
     expect(loc.resolvedPath).toBe(join(sandbox.work, 'artifacts', 'shared.md'));
     expect(JSON.stringify(loc)).not.toContain('SHARED_SECRET_CONTENT');
 
@@ -1745,6 +2132,699 @@ describe('localTeam', () => {
       taskId: 'review-spec',
       attemptId: specAttemptId,
     };
-    expect(() => stack2.coordinator.resolveArtifact(specRef, 'art-shared')).toThrowError(HandoffError);
+    const specAuth = await authenticateWorkerRef(sandbox, stack2.coordinator, specRef);
+    expect(() => stack2.coordinator.resolveArtifact(specAuth, 'art-shared')).toThrowError(HandoffError);
+  });
+
+  it('缺口2：显式协调模式禁止 advanceRun 与 reattachRun 绕过认证，且 cancel/retry 副作用前先核对项目与终态', async () => {
+    const sandbox = createSandbox();
+    const stack1 = await setupLocalStack(sandbox, { autoDispatchReady: false, maxConcurrency: 2 });
+    const plan = compileRun(buildFourStageFlow(), buildFourCliTeam(), sandbox.project, 'local', {
+      runId: 'run-explicit-guard',
+      workspaceRoots: sandbox.workspaceRootsRecord,
+    });
+
+    const started = await stack1.coordinator.startRun(plan, 'req-exp-start');
+    const planAttemptId = started.tasks.plan.currentAttemptId!;
+    const planAudit = await waitForLaunch(sandbox, planAttemptId);
+    const planRef: Ref = { projectId: plan.project.projectId, runId: plan.runId, taskId: 'plan', attemptId: planAttemptId };
+
+    // plan 完成但主会话进程仍存活
+    await workerReport(sandbox, planAttemptId, { seq: 1, state: 'succeeded' });
+    await stack1.coordinator.waitForIdle();
+
+    // 1. 显式协调模式下仅拿 runId 调 advanceRun 不得启动下游 dev
+    const afterAdvance = await stack1.coordinator.advanceRun(plan.runId);
+    expect(afterAdvance.tasks.dev.currentAttemptId).toBeUndefined();
+    expect(afterAdvance.tasks.dev.state).toBe('ready');
+
+    // 2. 对已完成但仍存活的 plan 调 cancelTask：必须先核对终态拒绝，绝不调用 executor.cancel 杀死存活主会话
+    const cancelSpy = vi.spyOn(stack1.executor, 'cancel');
+    const cancelSettledRes = await stack1.coordinator.cancelTask({
+      ref: planRef,
+      auth: await workerSignAction(sandbox, planAttemptId, {
+        action: 'cancel',
+        coordinator: stack1.coordinator,
+        targetProjectId: plan.project.projectId,
+        targetRunId: plan.runId,
+        targetTaskId: 'plan',
+        targetAttemptId: planAttemptId,
+      }),
+    });
+    expect(cancelSettledRes.decision.kind).toBe('reject');
+    expect(cancelSettledRes.decision.reasonCode).toBe('attempt-already-settled');
+    expect(cancelSpy).not.toHaveBeenCalled();
+    // 存活主会话进程未被误杀
+    expect(stack1.executor.isAttemptLiveSync(planRef)).toBe(true);
+    cancelSpy.mockRestore();
+
+    // 3. 错 projectId 的 cancelTask 与 retryTask 绝不得静默替换为现有项目并触发停止/启动
+    const devDelegated = await stack1.coordinator.delegateTask({
+      runId: plan.runId,
+      taskId: 'dev',
+      requestId: 'req-exp-dev-1',
+      auth: await workerSignAction(sandbox, planAttemptId, {
+        action: 'delegate',
+        coordinator: stack1.coordinator,
+        targetRunId: plan.runId,
+        targetTaskId: 'dev',
+        requestId: 'req-exp-dev-1',
+      }),
+    });
+    const devAttemptId = devDelegated.tasks.dev.currentAttemptId!;
+    await waitForLaunch(sandbox, devAttemptId);
+
+    const cancelWrongProjSpy = vi.spyOn(stack1.executor, 'cancel');
+    await expect(
+      stack1.coordinator.cancelTask({
+        ref: { projectId: 'wrong-project', runId: plan.runId, taskId: 'dev', attemptId: devAttemptId },
+        auth: await workerSignAction(sandbox, planAttemptId, {
+          action: 'cancel',
+          coordinator: stack1.coordinator,
+          targetProjectId: 'wrong-project',
+          targetRunId: plan.runId,
+          targetTaskId: 'dev',
+          targetAttemptId: devAttemptId,
+        }),
+      }),
+    ).rejects.toMatchObject({ name: 'CoordinatorError', code: 'identity-mismatch' });
+    expect(cancelWrongProjSpy).not.toHaveBeenCalled();
+    cancelWrongProjSpy.mockRestore();
+
+    await workerReport(sandbox, devAttemptId, { seq: 1, state: 'failed' });
+    await stack1.coordinator.waitForIdle();
+
+    const startSpy = vi.spyOn(stack1.executor, 'start');
+    await expect(
+      stack1.coordinator.retryTask({
+        ref: { projectId: 'wrong-project', runId: plan.runId, taskId: 'dev', attemptId: devAttemptId },
+        requestId: 'req-wrong-proj-retry',
+        auth: await workerSignAction(sandbox, planAttemptId, {
+          action: 'retry',
+          coordinator: stack1.coordinator,
+          targetProjectId: 'wrong-project',
+          targetRunId: plan.runId,
+          targetTaskId: 'dev',
+          targetAttemptId: devAttemptId,
+          requestId: 'req-wrong-proj-retry',
+        }),
+      }),
+    ).rejects.toMatchObject({ name: 'CoordinatorError', code: 'identity-mismatch' });
+    expect(startSpy).not.toHaveBeenCalled();
+    startSpy.mockRestore();
+
+    // 3b. 合法协调者在规划成功后仍可正常重试下游；被替换的旧 devAttemptId 再被 cancel/retry 均不得触发停止/启动
+    const devRetried = await stack1.coordinator.retryTask({
+      ref: { projectId: plan.project.projectId, runId: plan.runId, taskId: 'dev', attemptId: devAttemptId },
+      requestId: 'req-valid-retry-dev-2',
+      auth: await workerSignAction(sandbox, planAttemptId, {
+        action: 'retry',
+        coordinator: stack1.coordinator,
+        targetProjectId: plan.project.projectId,
+        targetRunId: plan.runId,
+        targetTaskId: 'dev',
+        targetAttemptId: devAttemptId,
+        requestId: 'req-valid-retry-dev-2',
+      }),
+    });
+    const devAttempt2 = devRetried.tasks.dev.currentAttemptId!;
+    expect(devAttempt2).not.toBe(devAttemptId);
+    await waitForLaunch(sandbox, devAttempt2);
+
+    const cancelStaleSpy = vi.spyOn(stack1.executor, 'cancel');
+    const startStaleSpy = vi.spyOn(stack1.executor, 'start');
+    await expect(
+      stack1.coordinator.cancelTask({
+        ref: { projectId: plan.project.projectId, runId: plan.runId, taskId: 'dev', attemptId: devAttemptId },
+        auth: await workerSignAction(sandbox, planAttemptId, {
+          action: 'cancel',
+          coordinator: stack1.coordinator,
+          targetProjectId: plan.project.projectId,
+          targetRunId: plan.runId,
+          targetTaskId: 'dev',
+          targetAttemptId: devAttemptId,
+        }),
+      }),
+    ).rejects.toMatchObject({ name: 'CoordinatorError', code: 'identity-mismatch' });
+    await expect(
+      stack1.coordinator.retryTask({
+        ref: { projectId: plan.project.projectId, runId: plan.runId, taskId: 'dev', attemptId: devAttemptId },
+        requestId: 'req-stale-attempt-retry',
+        auth: await workerSignAction(sandbox, planAttemptId, {
+          action: 'retry',
+          coordinator: stack1.coordinator,
+          targetProjectId: plan.project.projectId,
+          targetRunId: plan.runId,
+          targetTaskId: 'dev',
+          targetAttemptId: devAttemptId,
+          requestId: 'req-stale-attempt-retry',
+        }),
+      }),
+    ).rejects.toMatchObject({ name: 'CoordinatorError', code: 'identity-mismatch' });
+    expect(cancelStaleSpy).not.toHaveBeenCalled();
+    expect(startStaleSpy).not.toHaveBeenCalled();
+    cancelStaleSpy.mockRestore();
+    startStaleSpy.mockRestore();
+
+    // 结束 devAttempt2 释放工作区写锁，确保后续 plan2 的 dev 确实处于 ready 状态
+    await workerReport(sandbox, devAttempt2, { seq: 1, state: 'succeeded' });
+    await stack1.coordinator.waitForIdle();
+
+    // 4. 重启后即使新协调器默认 autoDispatchReady: true，reattachRun({ advanceReady: true }) 与 advanceRun 也必须遵守原运行显式策略
+    // 先把一个新显式运行停在 plan=succeeded, dev=ready 状态，验证重启后 reattachRun({ advanceReady: true }) 绝不绕过 delegateTask
+    const plan2 = compileRun(buildFourStageFlow(), buildFourCliTeam(), sandbox.project, 'local', {
+      runId: 'run-explicit-reattach',
+      workspaceRoots: sandbox.workspaceRootsRecord,
+    });
+    const s2 = await stack1.coordinator.startRun(plan2, 'req-exp-start-2');
+    const p2Attempt = s2.tasks.plan.currentAttemptId!;
+    await waitForLaunch(sandbox, p2Attempt);
+    await workerReport(sandbox, p2Attempt, { seq: 1, state: 'succeeded' });
+    await stack1.coordinator.waitForIdle();
+    expect((await stack1.coordinator.getRunView(plan2.runId)).tasks.dev.state).toBe('ready');
+
+    await stack1.coordinator.close();
+    await stack1.statusChannel.close();
+    const stack2 = await setupLocalStack(sandbox, { autoDispatchReady: true, maxConcurrency: 2 });
+    const reattached2 = await stack2.coordinator.reattachRun(plan2.runId, { advanceReady: true });
+    expect(reattached2.tasks.dev.state).toBe('ready');
+    expect(reattached2.tasks.dev.currentAttemptId).toBeUndefined();
+    const advanced2 = await stack2.coordinator.advanceRun(plan2.runId);
+    expect(advanced2.tasks.dev.currentAttemptId).toBeUndefined();
+    expect(planAudit.pid).toBeGreaterThan(0);
+  });
+
+  it('缺口3：真实签名函数防冒号碰撞与篡改路径/接收者，重启旧证明失效，复制普通 Ref 与已撤销尝试不得解析产物', async () => {
+    const sandbox = createSandbox();
+    writeFileSync(join(sandbox.work, 'artifacts', 'ok.txt'), 'OK_DATA', { mode: 0o600 });
+    writeFileSync(join(sandbox.work, 'artifacts', 'other.txt'), 'OTHER_DATA', { mode: 0o600 });
+
+    const stack1 = await setupLocalStack(sandbox, { registerAsDefault: true, autoDispatchReady: false });
+    const { coordinator, statusChannel } = stack1;
+    const plan = compileRun(buildFourStageFlow({ devEntry: 'manual' }), buildFourCliTeam(), sandbox.project, 'local', {
+      runId: 'run-bind-content',
+      workspaceRoots: sandbox.workspaceRootsRecord,
+    });
+    const v0 = await coordinator.startRun(plan, 'req-bind-1');
+    const planAttemptId = v0.tasks.plan.currentAttemptId!;
+    const planAudit = await waitForLaunch(sandbox, planAttemptId);
+    const planRef: Ref = { projectId: plan.project.projectId, runId: plan.runId, taskId: 'plan', attemptId: planAttemptId };
+    const binding = statusChannel.getBinding(planAttemptId)!;
+    const epoch1 = await coordinator.getControlEpoch();
+
+    // 1. 直接测试生产签名函数 signCoordinatorAction 防冒号拼接碰撞
+    const pA = await signCoordinatorAction({
+      keyFilePath: binding.keyFilePath,
+      bindingId: planAudit.bindingId,
+      actorRef: planRef,
+      sessionId: planAudit.sessionId,
+      processEpoch: planAudit.processEpoch,
+      controlEpoch: epoch1,
+      action: 'delegate',
+      targetProjectId: plan.project.projectId,
+      targetRunId: 'run:a',
+      targetTaskId: 'b',
+      nonce: 'n-colon-1',
+    });
+    const pB = await signCoordinatorAction({
+      keyFilePath: binding.keyFilePath,
+      bindingId: planAudit.bindingId,
+      actorRef: planRef,
+      sessionId: planAudit.sessionId,
+      processEpoch: planAudit.processEpoch,
+      controlEpoch: epoch1,
+      action: 'delegate',
+      targetProjectId: plan.project.projectId,
+      targetRunId: 'run',
+      targetTaskId: 'a:b',
+      nonce: 'n-colon-1',
+    });
+    expect(pA.proof).not.toBe(pB.proof);
+
+    // 2. 登记证明绑定最终相对路径与接收者集合：篡改路径或扩大接收者必须拒绝；原绑定输入正常通过
+    const signedOk = await signCoordinatorAction({
+      keyFilePath: binding.keyFilePath,
+      bindingId: planAudit.bindingId,
+      actorRef: planRef,
+      sessionId: planAudit.sessionId,
+      processEpoch: planAudit.processEpoch,
+      controlEpoch: epoch1,
+      action: 'register-artifact',
+      targetProjectId: plan.project.projectId,
+      targetRunId: plan.runId,
+      artifactHandle: 'art-bound',
+      relativePath: 'artifacts/ok.txt',
+      allowedConsumerTaskIds: ['dev'],
+      nonce: 'n-art-bound-1',
+    });
+    await expect(
+      coordinator.registerArtifact({
+        handle: 'art-bound',
+        relativePath: 'artifacts/other.txt',
+        allowedConsumerTaskIds: ['dev'],
+        auth: signedOk,
+      }),
+    ).rejects.toMatchObject({ name: 'CoordinatorError', code: 'session-not-authenticated' });
+    await expect(
+      coordinator.registerArtifact({
+        handle: 'art-bound',
+        relativePath: 'artifacts/ok.txt',
+        allowedConsumerTaskIds: ['dev', 'review-spec'],
+        auth: signedOk,
+      }),
+    ).rejects.toMatchObject({ name: 'CoordinatorError', code: 'session-not-authenticated' });
+
+    // 使用与签名完全一致的不可变输入成功登记
+    const registered = await coordinator.registerArtifact({
+      handle: 'art-bound',
+      relativePath: 'artifacts/ok.txt',
+      allowedConsumerTaskIds: ['dev'],
+      auth: signedOk,
+    });
+    expect(registered.handle).toBe('art-bound');
+
+    await workerReport(sandbox, planAttemptId, { seq: 1, state: 'succeeded' });
+    await coordinator.waitForIdle();
+
+    // 签发一份合法 approve-manual 证明供测试重启防重放（重启前先不消费或已消费，重启后均不可用）
+    const oldApproveProof = await signCoordinatorAction({
+      keyFilePath: binding.keyFilePath,
+      bindingId: planAudit.bindingId,
+      actorRef: planRef,
+      sessionId: planAudit.sessionId,
+      processEpoch: planAudit.processEpoch,
+      controlEpoch: epoch1,
+      action: 'approve-manual',
+      targetProjectId: plan.project.projectId,
+      targetRunId: plan.runId,
+      targetTaskId: 'dev',
+      nonce: 'n-pre-restart-approve',
+    });
+
+    // 重启前批准并启动 dev（测试复制 Ref 被拒 + 失败后旧 authorizedRef 立刻失效 + 重启不复活已撤销尝试）
+    const approveNow = await signCoordinatorAction({
+      keyFilePath: binding.keyFilePath,
+      bindingId: planAudit.bindingId,
+      actorRef: planRef,
+      sessionId: planAudit.sessionId,
+      processEpoch: planAudit.processEpoch,
+      controlEpoch: epoch1,
+      action: 'approve-manual',
+      targetProjectId: plan.project.projectId,
+      targetRunId: plan.runId,
+      targetTaskId: 'dev',
+      nonce: 'n-approve-now',
+    });
+    await coordinator.approveManualStage({ runId: plan.runId, taskId: 'dev', auth: approveNow });
+
+    // 签发带句柄约束的 delegate 证明，篡改句柄列表必须拒绝，原约束正常通过
+    const delegateProof = await signCoordinatorAction({
+      keyFilePath: binding.keyFilePath,
+      bindingId: planAudit.bindingId,
+      actorRef: planRef,
+      sessionId: planAudit.sessionId,
+      processEpoch: planAudit.processEpoch,
+      controlEpoch: epoch1,
+      action: 'delegate',
+      targetProjectId: plan.project.projectId,
+      targetRunId: plan.runId,
+      targetTaskId: 'dev',
+      requestId: 'req-del-bound-1',
+      artifactHandles: ['art-bound'],
+      nonce: 'n-del-bound-1',
+    });
+    await expect(
+      coordinator.delegateTask({
+        runId: plan.runId,
+        taskId: 'dev',
+        requestId: 'req-del-bound-1',
+        artifactHandles: ['art-bound', 'art-extra'],
+        auth: delegateProof,
+      }),
+    ).rejects.toMatchObject({ name: 'CoordinatorError', code: 'session-not-authenticated' });
+
+    const devView = await coordinator.delegateTask({
+      runId: plan.runId,
+      taskId: 'dev',
+      requestId: 'req-del-bound-1',
+      artifactHandles: ['art-bound'],
+      auth: delegateProof,
+    });
+    const devAttemptId = devView.tasks.dev.currentAttemptId!;
+    await waitForLaunch(sandbox, devAttemptId);
+
+    const copiedPlainRef: Ref = {
+      projectId: plan.project.projectId,
+      runId: plan.runId,
+      taskId: 'dev',
+      attemptId: devAttemptId,
+    };
+    // 仅复制真实 Ref 四字段 + 公开句柄不得通过解析认证；外部自报 Claim 也不得成为 authorizeAttempt / issueAuthorizedRef 可信来源
+    expect(() => resolveArtifact(copiedPlainRef, 'art-bound')).toThrowError(HandoffError);
+    expect(() => coordinator.resolveArtifact(copiedPlainRef, 'art-bound')).toThrowError(HandoffError);
+    expect(() =>
+      coordinator.handoff.authorizeAttempt({
+        ref: copiedPlainRef,
+        fresh: true,
+        backend: 'local',
+        versions: plan.versions,
+        roleId: 'developer',
+        roleInstanceId: 'forged-instance',
+        contextId: 'forged-context',
+        phase: 'dev',
+        cli: 'codex',
+        modelGroup: 'g',
+        ownerEpoch: 1,
+        requestId: 'forged-req',
+        claimedAt: Date.now(),
+        workspaceBindingId: 'ws-main',
+        workspaceKey: 'forged-key',
+        permissions: ['read', 'write', 'coordinate'],
+        readScopes: ['.'],
+        writeScopes: ['.'],
+        rootSafe: true,
+      }),
+    ).toThrowError(HandoffError);
+    expect(() => coordinator.handoff.issueAuthorizedRef(copiedPlainRef)).toThrowError(HandoffError);
+
+    // 经原会话鉴别领取的不可伪造 authorizedRef 可正常解析，且序列化不含任何秘密/目录/正文
+    const devAuthorizedRef = await authenticateWorkerRef(sandbox, coordinator, copiedPlainRef);
+    expect(JSON.stringify(devAuthorizedRef)).toBe(JSON.stringify(copiedPlainRef));
+    expect(resolveArtifact(devAuthorizedRef, 'art-bound').resolvedPath).toBe(join(sandbox.work, 'artifacts', 'ok.txt'));
+    // 复制该 authorizedRef 的普通拷贝同样被拒
+    expect(() => resolveArtifact({ ...devAuthorizedRef }, 'art-bound')).toThrowError(HandoffError);
+
+    // 尝试失败后，先前合法领到的 devAuthorizedRef 立刻失效不得继续解析
+    await workerReport(sandbox, devAttemptId, { seq: 1, state: 'failed' });
+    await coordinator.waitForIdle();
+    expect(() => resolveArtifact(devAuthorizedRef, 'art-bound')).toThrowError(HandoffError);
+
+    // 3. 服务重启：旧 controlEpoch 证明全部作废报 replay-detected；且 reattachRun 不重新授权已失败的 dev 尝试
+    await coordinator.close();
+    await statusChannel.close();
+
+    const stack2 = await setupLocalStack(sandbox, { registerAsDefault: true, autoDispatchReady: false });
+    await stack2.coordinator.reattachRun(plan.runId);
+    expect(await stack2.coordinator.getControlEpoch()).toBeGreaterThan(epoch1);
+
+    await expect(
+      stack2.coordinator.approveManualStage({ runId: plan.runId, taskId: 'dev', auth: oldApproveProof }),
+    ).rejects.toMatchObject({ name: 'CoordinatorError', code: 'replay-detected' });
+    // 重启后已失败的 dev 不得重新获得产物解析授权
+    expect(stack2.coordinator.handoff.approvedHandlesFor(copiedPlainRef)).toEqual([]);
+    await expect(
+      authenticateWorkerRef(sandbox, stack2.coordinator, copiedPlainRef),
+    ).rejects.toMatchObject({ name: 'CoordinatorError', code: 'session-not-authenticated' });
+  });
+
+  it('缺口4：原批准目录整体换成指向未授权目录的软链一律拒绝，且冷启动新运行不丢旧授权、损坏不静默成功', async () => {
+    const sandbox = createSandbox();
+    writeFileSync(join(sandbox.work, 'artifacts', 'x.txt'), 'ARTIFACTS_X', { mode: 0o600 });
+    writeFileSync(join(sandbox.work, 'private', 'x.txt'), 'PRIVATE_SECRET_X', { mode: 0o600 });
+
+    const stack1 = await setupLocalStack(sandbox, { maxConcurrency: 2 });
+    const planOld = compileRun(buildFourStageFlow(), buildFourCliTeam(), sandbox.project, 'local', {
+      runId: 'run-scope-old',
+      workspaceRoots: sandbox.workspaceRootsRecord,
+    });
+    const v0 = await stack1.coordinator.startRun(planOld, 'req-s4-old');
+    const planAttemptId = v0.tasks.plan.currentAttemptId!;
+    await waitForLaunch(sandbox, planAttemptId);
+
+    await stack1.coordinator.registerArtifact({
+      handle: 'art-dir-swap',
+      relativePath: 'artifacts/x.txt',
+      allowedConsumerTaskIds: ['dev', 'review-spec'],
+      auth: await workerSignAction(sandbox, planAttemptId, {
+        action: 'register-artifact',
+        coordinator: stack1.coordinator,
+        targetRunId: planOld.runId,
+        artifactHandle: 'art-dir-swap',
+        relativePath: 'artifacts/x.txt',
+        allowedConsumerTaskIds: ['dev', 'review-spec'],
+      }),
+    });
+
+    await workerReport(sandbox, planAttemptId, { seq: 1, state: 'succeeded' });
+    await stack1.coordinator.waitForIdle();
+    const devAttemptId = (await stack1.coordinator.getRunView(planOld.runId)).tasks.dev.currentAttemptId!;
+    await waitForLaunch(sandbox, devAttemptId);
+
+    const devRef: Ref = { projectId: planOld.project.projectId, runId: planOld.runId, taskId: 'dev', attemptId: devAttemptId };
+    const devAuthRef = await authenticateWorkerRef(sandbox, stack1.coordinator, devRef);
+    expect(stack1.coordinator.resolveArtifact(devAuthRef, 'art-dir-swap').relativePath).toBe('artifacts/x.txt');
+
+    // 1. 把整个 artifacts 目录替换成指向同工作区内未授权 private 的目录软链
+    const movedDir = join(sandbox.root, 'orig-artifacts');
+    await fs.rename(join(sandbox.work, 'artifacts'), movedDir);
+    symlinkSync(join(sandbox.work, 'private'), join(sandbox.work, 'artifacts'));
+
+    // (a) 登记拒绝；(b) 启动时列出拒绝；(c) 解析拒绝
+    await expect(
+      stack1.coordinator.registerArtifact({
+        handle: 'art-dir-swap-new',
+        relativePath: 'artifacts/x.txt',
+        auth: await workerSignAction(sandbox, planAttemptId, {
+          action: 'register-artifact',
+          coordinator: stack1.coordinator,
+          targetRunId: planOld.runId,
+          artifactHandle: 'art-dir-swap-new',
+          relativePath: 'artifacts/x.txt',
+        }),
+      }),
+    ).rejects.toMatchObject({ name: 'HandoffError', code: 'scope-denied' });
+    expect(() => stack1.coordinator.resolveArtifact(devAuthRef, 'art-dir-swap')).toThrowError(HandoffError);
+    expect(stack1.coordinator.handoff.approvedHandlesFor(devRef)).not.toContain('art-dir-swap');
+
+    // (d) 重启 reattachRun 后在目录软链仍存在时，解析与下游列出也均保守拒绝且不读正文
+    await stack1.coordinator.close();
+    await stack1.statusChannel.close();
+    const stackSwapReattach = await setupLocalStack(sandbox, { maxConcurrency: 2 });
+    await stackSwapReattach.coordinator.reattachRun(planOld.runId);
+    const devAuthAfterSwap = await authenticateWorkerRef(sandbox, stackSwapReattach.coordinator, devRef);
+    try {
+      stackSwapReattach.coordinator.resolveArtifact(devAuthAfterSwap, 'art-dir-swap');
+      expect.unreachable('should reject directory symlink redirect after reattach');
+    } catch (err) {
+      expect(err).toBeInstanceOf(HandoffError);
+      expect((err as HandoffError).code).toBe('scope-denied');
+      expect((err as Error).message).not.toContain('PRIVATE_SECRET_X');
+    }
+    expect(stackSwapReattach.coordinator.handoff.approvedHandlesFor(devRef)).not.toContain('art-dir-swap');
+
+    // 恢复原目录以测冷启动持久化不丢旧运行
+    await fs.unlink(join(sandbox.work, 'artifacts'));
+    await fs.rename(movedDir, join(sandbox.work, 'artifacts'));
+
+    // 2. 冷启动后先创建新运行并登记新产物，不得覆盖丢弃旧运行尚未 reattach 的 art-dir-swap
+    await stackSwapReattach.coordinator.close();
+    await stackSwapReattach.statusChannel.close();
+
+    const stack2 = await setupLocalStack(sandbox, { maxConcurrency: 2 });
+    const planNew = compileRun(buildFourStageFlow(), buildFourCliTeam(), sandbox.project, 'local', {
+      runId: 'run-scope-new',
+      workspaceRoots: sandbox.workspaceRootsRecord,
+    });
+    const vNew = await stack2.coordinator.startRun(planNew, 'req-s4-new');
+    const newPlanAttempt = vNew.tasks.plan.currentAttemptId!;
+    await waitForLaunch(sandbox, newPlanAttempt);
+    await stack2.coordinator.registerArtifact({
+      handle: 'art-new-only',
+      relativePath: 'artifacts/x.txt',
+      allowedConsumerTaskIds: ['dev'],
+      auth: await workerSignAction(sandbox, newPlanAttempt, {
+        action: 'register-artifact',
+        coordinator: stack2.coordinator,
+        targetRunId: planNew.runId,
+        artifactHandle: 'art-new-only',
+        relativePath: 'artifacts/x.txt',
+        allowedConsumerTaskIds: ['dev'],
+      }),
+    });
+
+    await stack2.coordinator.reattachRun(planOld.runId);
+    const oldHandles = stack2.coordinator.handoff.approvedHandlesFor(devRef);
+    expect(oldHandles).toContain('art-dir-swap');
+    const devAuthRestored = await authenticateWorkerRef(sandbox, stack2.coordinator, devRef);
+    expect(stack2.coordinator.resolveArtifact(devAuthRestored, 'art-dir-swap').resolvedPath).toBe(
+      join(sandbox.work, 'artifacts', 'x.txt'),
+    );
+
+    // 3. 持久化产物文件损坏时，冷启动后登记不得静默成功，且不得覆写损坏文件
+    await stack2.coordinator.close();
+    await stack2.statusChannel.close();
+    const corruptedBody = '{broken-handoff-json';
+    const handoffFile = join(sandbox.home, 'local-handoff-artifacts.json');
+    writeFileSync(handoffFile, corruptedBody, { mode: 0o600 });
+
+    const stack3 = await setupLocalStack(sandbox, { maxConcurrency: 2 });
+    const planCorrupt = compileRun(buildFourStageFlow(), buildFourCliTeam(), sandbox.project, 'local', {
+      runId: 'run-scope-corrupt',
+      workspaceRoots: sandbox.workspaceRootsRecord,
+    });
+    const vCorrupt = await stack3.coordinator.startRun(planCorrupt, 'req-s4-corrupt');
+    const cPlanAttempt = vCorrupt.tasks.plan.currentAttemptId!;
+    await waitForLaunch(sandbox, cPlanAttempt);
+
+    await expect(
+      stack3.coordinator.registerArtifact({
+        handle: 'art-corrupt-try',
+        relativePath: 'artifacts/x.txt',
+        auth: await workerSignAction(sandbox, cPlanAttempt, {
+          action: 'register-artifact',
+          coordinator: stack3.coordinator,
+          targetRunId: planCorrupt.runId,
+          artifactHandle: 'art-corrupt-try',
+          relativePath: 'artifacts/x.txt',
+        }),
+      }),
+    ).rejects.toMatchObject({ name: 'HandoffError', code: 'store-corrupted' });
+    expect(readFileSync(handoffFile, 'utf8')).toBe(corruptedBody);
+  });
+
+  it('缺口5：maxConcurrency=1 下同步启动失败或确认取消唤醒另一独立复核，未知保锁，且并发同 requestId 异 runId 互斥', async () => {
+    // 场景 A：同步启动失败不占用并发名额，自动唤醒第二项独立复核；失败分支不自动重试、汇合不放行
+    const sandbox1 = createSandbox();
+    const failPiAdapter: CliAdapter = {
+      id: 'pi',
+      capabilities: {
+        discover: true,
+        launch: true,
+        exactResume: false,
+        statusChannel: true,
+        waitingUser: true,
+        focusOrigin: false,
+        rootSafe: false,
+        gracefulStop: true,
+      },
+      buildStartCommand: () => {
+        throw new Error('simulated-sync-launch-failure');
+      },
+    };
+    const stackA = await setupLocalStack(sandbox1, {
+      maxConcurrency: 1,
+      customAdapter: { pi: failPiAdapter },
+    });
+    const planA = compileRun(buildFourStageFlow(), buildFourCliTeam(), sandbox1.project, 'local', {
+      runId: 'run-conc-fail-wake',
+      workspaceRoots: sandbox1.workspaceRootsRecord,
+    });
+    const vA0 = await stackA.coordinator.startRun(planA, 'req-ca-1');
+    const pA = vA0.tasks.plan.currentAttemptId!;
+    await waitForLaunch(sandbox1, pA);
+    await workerReport(sandbox1, pA, { seq: 1, state: 'succeeded' });
+    await stackA.coordinator.waitForIdle();
+    const dA = (await stackA.coordinator.getRunView(planA.runId)).tasks.dev.currentAttemptId!;
+    await waitForLaunch(sandbox1, dA);
+    await workerReport(sandbox1, dA, { seq: 1, state: 'succeeded' });
+    await stackA.coordinator.waitForIdle();
+
+    const afterFail = await stackA.coordinator.getRunView(planA.runId);
+    expect(afterFail.tasks['review-spec'].state).toBe('failed');
+    expect(afterFail.tasks['review-quality'].state).toBe('running');
+    expect(afterFail.tasks.join.ready).toBe(false);
+
+    // 场景 B：确认取消释放名额后自动唤醒另一独立复核；而无停止证明（unknown）期间保留占用绝不超限启动第二项
+    const sandbox2 = createSandbox();
+    let hideFirstReviewStop = true;
+    let firstReviewPid = -1;
+    const stackB = await setupLocalStack(sandbox2, {
+      maxConcurrency: 1,
+      probeProcess: (pid, startedAt) => {
+        if (hideFirstReviewStop && pid === firstReviewPid) {
+          return { status: 'unverifiable' };
+        }
+        try {
+          process.kill(pid, 0);
+          return { status: 'alive', currentStartedAt: startedAt };
+        } catch {
+          return { status: 'exited' };
+        }
+      },
+    });
+    const planB = compileRun(buildFourStageFlow(), buildFourCliTeam(), sandbox2.project, 'local', {
+      runId: 'run-conc-cancel-wake',
+      workspaceRoots: sandbox2.workspaceRootsRecord,
+    });
+    const vB0 = await stackB.coordinator.startRun(planB, 'req-cb-1');
+    const pB = vB0.tasks.plan.currentAttemptId!;
+    await waitForLaunch(sandbox2, pB);
+    await workerReport(sandbox2, pB, { seq: 1, state: 'succeeded' });
+    await stackB.coordinator.waitForIdle();
+    const dB = (await stackB.coordinator.getRunView(planB.runId)).tasks.dev.currentAttemptId!;
+    await waitForLaunch(sandbox2, dB);
+    await workerReport(sandbox2, dB, { seq: 1, state: 'succeeded' });
+    await stackB.coordinator.waitForIdle();
+
+    const vB2 = await stackB.coordinator.getRunView(planB.runId);
+    const activeReview = vB2.tasks['review-spec'].state === 'running' ? 'review-spec' : 'review-quality';
+    const waitingReview = activeReview === 'review-spec' ? 'review-quality' : 'review-spec';
+    const activeAttempt = vB2.tasks[activeReview]!.currentAttemptId!;
+    const activeAudit = await waitForLaunch(sandbox2, activeAttempt);
+    firstReviewPid = activeAudit.pid;
+
+    // 无法证明停止时进入 unknown 并保留并发占用，另一复核不得提前启动
+    const unprovenCancel = await stackB.coordinator.cancelTask({
+      ref: { projectId: planB.project.projectId, runId: planB.runId, taskId: activeReview, attemptId: activeAttempt },
+      auth: await workerSignAction(sandbox2, pB, {
+        action: 'cancel',
+        coordinator: stackB.coordinator,
+        targetRunId: planB.runId,
+        targetTaskId: activeReview,
+        targetAttemptId: activeAttempt,
+      }),
+    });
+    expect(unprovenCancel.decision.kind).toBe('verify');
+    expect(unprovenCancel.view.tasks[activeReview]!.currentAttemptState).toBe('unknown');
+    expect(unprovenCancel.view.tasks[waitingReview]!.state).toBe('ready');
+    expect(unprovenCancel.view.tasks[waitingReview]!.currentAttemptId).toBeUndefined();
+
+    // 恢复探针并获 stop-proven 确认取消后，名额释放立即唤醒另一独立复核，已取消分支不重试、汇合不放行
+    hideFirstReviewStop = false;
+    const cancelRes = await stackB.coordinator.cancelTask({
+      ref: { projectId: planB.project.projectId, runId: planB.runId, taskId: activeReview, attemptId: activeAttempt },
+      auth: await workerSignAction(sandbox2, pB, {
+        action: 'cancel',
+        coordinator: stackB.coordinator,
+        targetRunId: planB.runId,
+        targetTaskId: activeReview,
+        targetAttemptId: activeAttempt,
+      }),
+    });
+    expect(cancelRes.decision.kind).toBe('accept');
+    expect(cancelRes.view.tasks[activeReview]!.state).toBe('cancelled');
+    expect(cancelRes.view.tasks[waitingReview]!.state).toBe('running');
+    expect(cancelRes.view.tasks.join.ready).toBe(false);
+
+    // 场景 C：并发提交相同 requestId 不同 runId 必须仅一个成功、另一个报 request-conflict，且同请求同计划仍幂等
+    const sandbox3 = createSandbox();
+    const stackC = await setupLocalStack(sandbox3, { maxConcurrency: 2 });
+    const planC1 = compileRun(buildFourStageFlow(), buildFourCliTeam(), sandbox3.project, 'local', {
+      runId: 'run-race-1',
+      workspaceRoots: sandbox3.workspaceRootsRecord,
+    });
+    const planC2 = compileRun(buildFourStageFlow(), buildFourCliTeam(), sandbox3.project, 'local', {
+      runId: 'run-race-2',
+      workspaceRoots: sandbox3.workspaceRootsRecord,
+    });
+    const results = await Promise.allSettled([
+      stackC.coordinator.startRun(planC1, 'req-shared-race'),
+      stackC.coordinator.startRun(planC2, 'req-shared-race'),
+    ]);
+    const fulfilled = results.filter(r => r.status === 'fulfilled');
+    const rejected = results.filter(r => r.status === 'rejected');
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({
+      name: 'CoordinatorError',
+      code: 'request-conflict',
+    });
+
+    // 同请求同计划并发重放依然幂等
+    const [idem1, idem2] = await Promise.all([
+      stackC.coordinator.startRun(planC1, 'req-shared-race'),
+      stackC.coordinator.startRun(planC1, 'req-shared-race'),
+    ]);
+    expect(idem1.tasks.plan.currentAttemptId).toBe(idem2.tasks.plan.currentAttemptId);
   });
 });
