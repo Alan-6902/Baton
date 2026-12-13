@@ -13,6 +13,7 @@ import {
   KEY_BYTES,
   Peer,
   runIdSchema,
+  SERENA_DESKTOP_OPERATIONS,
   type ActionMap,
   type DesktopErrorCode,
   type Request,
@@ -212,6 +213,50 @@ const desktopDataSchemas = {
     jumpRef: runIdSchema,
     focusState: z.enum(['focused-isolated', 'manual-entry-required']),
   }),
+  'serena.preview': z.strictObject({
+    project: projectRefSchema,
+    operation: z.enum(SERENA_DESKTOP_OPERATIONS),
+    previewFingerprint: hex64,
+    confirmable: z.boolean(),
+    isolatedDrill: z.literal(true),
+    realExecutionEnabled: z.literal(false),
+    mutations: z.literal(0),
+    fileCount: nonNegInt.optional(),
+    maxFiles: z.literal(30_000),
+    languages: z.array(z.string().regex(/^[A-Za-z][A-Za-z0-9_+-]{0,31}$/)),
+    hasJava: z.boolean(),
+    admissionState: z.enum([
+      'registered', 'unregistered', 'exempted', 'partial', 'duplicate-port',
+      'duplicate-root', 'invalid-registry', 'invalid-exemptions', 'permission-denied', 'unverified',
+    ]),
+    desiredState: z.enum(['running', 'stopped', 'unknown']),
+    processState: z.enum(['running', 'stopped', 'unknown', 'unverified']),
+    loopbackTrustNotice: safeLabel,
+    javaCostNotice: safeLabel.optional(),
+    missingSources: z.array(safeItemKey).min(1),
+    requiredChecks: z.array(z.strictObject({ id: runIdSchema, label: safeLabel })),
+    hostBindings: z.array(z.strictObject({
+      host: z.enum(['claude', 'cursor', 'codex', 'kiro', 'pi', 'agy']),
+      management: z.enum(['project-file', 'external-hook']),
+      action: z.enum(['set-http', 'remove-serena', 'no-change', 'external-hook-managed', 'blocked']),
+      preservedMcpCount: nonNegInt,
+    })),
+    whitelistUiOnly: z.literal(true),
+    reasonCode: safeItemKey,
+  }),
+  'serena.confirm': z.strictObject({
+    project: projectRefSchema,
+    operation: z.enum(SERENA_DESKTOP_OPERATIONS),
+    previewFingerprint: hex64,
+    outcome: z.enum(['drill-validated', 'cancelled', 'rejected']),
+    isolatedDrill: z.literal(true),
+    realExecutionEnabled: z.literal(false),
+    realEffectApplied: z.literal(false),
+    mutations: z.literal(0),
+    desiredStatePreserved: z.boolean(),
+    reasonCode: safeItemKey,
+    notice: safeLabel,
+  }),
 } as const;
 
 export type DesktopActionName = keyof typeof desktopDataSchemas;
@@ -247,6 +292,12 @@ export interface DesktopActionHandlers {
   readonly focusOrigin?: (
     params: Extract<Request, { action: 'board.focus' }>['params'],
   ) => Promise<DesktopActionOutcome<'board.focus'>>;
+  readonly previewSerena?: (
+    params: Extract<Request, { action: 'serena.preview' }>['params'],
+  ) => Promise<DesktopActionOutcome<'serena.preview'>>;
+  readonly confirmSerena?: (
+    params: Extract<Request, { action: 'serena.confirm' }>['params'],
+  ) => Promise<DesktopActionOutcome<'serena.confirm'>>;
 }
 
 export interface ServeWorkbenchOptions {
@@ -365,6 +416,24 @@ function buildDesktopActionMap(
         return { ok: false, code: 'invalid-response' };
       }
     }
+    if (action === 'serena.preview') {
+      const spParams = params as Extract<Request, { action: 'serena.preview' }>['params'];
+      const spData = parsed as DesktopActionDataMap['serena.preview'];
+      if (spData.operation !== spParams.operation
+        || (spData.confirmable && spData.fileCount !== undefined && spData.fileCount > 30_000)
+        || (spData.confirmable && spData.requiredChecks.length === 0)) {
+        return { ok: false, code: 'invalid-response' };
+      }
+    }
+    if (action === 'serena.confirm') {
+      const scParams = params as Extract<Request, { action: 'serena.confirm' }>['params'];
+      const scData = parsed as DesktopActionDataMap['serena.confirm'];
+      if (scData.operation !== scParams.operation
+        || scData.previewFingerprint !== scParams.previewFingerprint
+        || (scParams.decision === 'cancel' && scData.outcome !== 'cancelled')) {
+        return { ok: false, code: 'invalid-response' };
+      }
+    }
     return { ok: true, data: parsed };
   };
 
@@ -412,6 +481,8 @@ function buildDesktopActionMap(
     'resource.apply': params => runDesktop('resource.apply', params, desktop?.applyResource ? () => desktop.applyResource!(params) : undefined),
     'review.start': params => runDesktop('review.start', params, desktop?.startReview ? () => desktop.startReview!(params) : undefined),
     'board.focus': params => runDesktop('board.focus', params, desktop?.focusOrigin ? () => desktop.focusOrigin!(params) : undefined),
+    'serena.preview': params => runDesktop('serena.preview', params, desktop?.previewSerena ? () => desktop.previewSerena!(params) : undefined),
+    'serena.confirm': params => runDesktop('serena.confirm', params, desktop?.confirmSerena ? () => desktop.confirmSerena!(params) : undefined),
   };
 }
 

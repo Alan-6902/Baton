@@ -19,6 +19,19 @@ export const DESKTOP_ACTIONS = Object.freeze([
   'resource.apply',
   'review.start',
   'board.focus',
+  'serena.preview',
+  'serena.confirm',
+] as const);
+
+export const SERENA_DESKTOP_OPERATIONS = Object.freeze([
+  'register',
+  'start',
+  'stop',
+  'restart',
+  'unregister',
+  'reconcile-hosts',
+  'exempt-add',
+  'exempt-remove',
 ] as const);
 
 export const DESKTOP_ERROR_CODES = Object.freeze([
@@ -37,6 +50,12 @@ export const DESKTOP_ERROR_CODES = Object.freeze([
   'duplicate-request',
   'request-conflict',
   'invalid-response',
+  'over-limit',
+  'not-stopped',
+  'concurrent-write',
+  'real-management-disabled',
+  'cancelled',
+  'invalid-root',
 ] as const);
 
 export type DesktopErrorCode = (typeof DESKTOP_ERROR_CODES)[number];
@@ -121,6 +140,25 @@ const request = z.discriminatedUnion('action', [
       attemptId: runIdSchema,
       ownerEpoch: positiveInt,
       jumpRef: runIdSchema,
+    }),
+  }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('serena.preview'),
+    params: z.strictObject({
+      ...projectParams,
+      operation: z.enum(SERENA_DESKTOP_OPERATIONS),
+    }),
+  }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('serena.confirm'),
+    params: z.strictObject({
+      ...projectParams,
+      operation: z.enum(SERENA_DESKTOP_OPERATIONS),
+      previewFingerprint: fingerprintSchema,
+      decision: z.enum(['approve', 'cancel']),
+      acknowledgedChecks: z.array(runIdSchema).max(16),
     }),
   }),
 ]);

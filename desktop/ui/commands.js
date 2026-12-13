@@ -13,6 +13,8 @@ export const ALLOWED_ACTIONS = Object.freeze([
   'resource.apply',
   'review.start',
   'board.focus',
+  'serena.preview',
+  'serena.confirm',
 ]);
 
 const ALLOWED_ACTION_SET = new Set(ALLOWED_ACTIONS);
@@ -32,6 +34,14 @@ const ALLOWED_GRAPH_STATUSES = new Set([
 ]);
 const ALLOWED_RESOURCE_RESULTS = new Set(['registered', 'applied', 'verified']);
 const ALLOWED_FOCUS_STATES = new Set(['focused-isolated', 'manual-entry-required']);
+const ALLOWED_SERENA_OPS = new Set([
+  'register', 'start', 'stop', 'restart', 'unregister', 'reconcile-hosts', 'exempt-add', 'exempt-remove',
+]);
+const ALLOWED_SERENA_DECISIONS = new Set(['approve', 'cancel']);
+const ALLOWED_SERENA_OUTCOMES = new Set(['drill-validated', 'cancelled', 'rejected']);
+const ALLOWED_SERENA_HOSTS = new Set(['claude', 'cursor', 'codex', 'kiro', 'pi', 'agy']);
+const ALLOWED_SERENA_HOST_MANAGES = new Set(['project-file', 'external-hook']);
+const ALLOWED_SERENA_HOST_ACTIONS = new Set(['set-http', 'remove-serena', 'no-change', 'external-hook-managed', 'blocked']);
 
 export const ERROR_MESSAGES = Object.freeze({
   'bridge-rejected': '请求不符合安全白名单要求，已被本地桥接拦截。',
@@ -49,6 +59,12 @@ export const ERROR_MESSAGES = Object.freeze({
   'duplicate-request': '相同操作正在处理中，已拦截重复提交。',
   'request-conflict': '请求号与已有操作冲突，请重试。',
   'invalid-response': '收到错配或过期的服务响应，已安全忽略。',
+  'over-limit': '项目文件数超过 30000 上限，已安全拒绝。',
+  'not-stopped': '目标 Serena 服务尚未停用或状态未知，禁止注销。',
+  'concurrent-write': '同一规范项目根存在并发写操作，已按互斥锁拒绝。',
+  'real-management-disabled': '缺少获准独立管理核心与运行时发布物，真实管理未启用。',
+  cancelled: '已取消确认，未发生任何变更。',
+  'invalid-root': '目标项目根不符合规范或包含软链，已安全拒绝。',
 });
 
 export const STATUS_META = Object.freeze({
@@ -316,6 +332,36 @@ export function validateActionRef(action, ref) {
         },
       };
     }
+    case 'serena.preview': {
+      if (!hasOnlyKeys(input, ['projectId', 'rootBindingId', 'operation'])
+        || typeof input.operation !== 'string' || !ALLOWED_SERENA_OPS.has(input.operation)) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      return { ok: true, projectId, rootBindingId, params: { projectId, rootBindingId, operation: input.operation } };
+    }
+    case 'serena.confirm': {
+      if (!hasOnlyKeys(input, ['projectId', 'rootBindingId', 'operation', 'previewFingerprint', 'decision', 'acknowledgedChecks'])
+        || typeof input.operation !== 'string' || !ALLOWED_SERENA_OPS.has(input.operation)
+        || !validHex64(input.previewFingerprint)
+        || typeof input.decision !== 'string' || !ALLOWED_SERENA_DECISIONS.has(input.decision)
+        || !Array.isArray(input.acknowledgedChecks) || input.acknowledgedChecks.length > 16
+        || !input.acknowledgedChecks.every(item => validId(item))) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      return {
+        ok: true,
+        projectId,
+        rootBindingId,
+        params: {
+          projectId,
+          rootBindingId,
+          operation: input.operation,
+          previewFingerprint: input.previewFingerprint,
+          decision: input.decision,
+          acknowledgedChecks: [...input.acknowledgedChecks],
+        },
+      };
+    }
     default:
       return { ok: false, code: 'bridge-rejected' };
   }
@@ -417,6 +463,59 @@ function verifyActionReplyData(action, params, data) {
         && data.ownerEpoch === params.ownerEpoch
         && data.jumpRef === params.jumpRef
         && typeof data.focusState === 'string' && ALLOWED_FOCUS_STATES.has(data.focusState);
+    case 'serena.preview':
+      return hasOnlyKeys(
+        data,
+        [
+          'project', 'operation', 'previewFingerprint', 'confirmable', 'isolatedDrill',
+          'realExecutionEnabled', 'mutations', 'maxFiles', 'languages', 'hasJava',
+          'admissionState', 'desiredState', 'processState', 'loopbackTrustNotice',
+          'missingSources', 'requiredChecks', 'hostBindings', 'whitelistUiOnly', 'reasonCode',
+        ],
+        ['fileCount', 'javaCostNotice'],
+      )
+        && data.operation === params.operation
+        && validHex64(data.previewFingerprint)
+        && typeof data.confirmable === 'boolean'
+        && data.isolatedDrill === true
+        && data.realExecutionEnabled === false
+        && data.mutations === 0
+        && data.maxFiles === 30000
+        && data.whitelistUiOnly === true
+        && typeof data.loopbackTrustNotice === 'string' && data.loopbackTrustNotice.length > 0
+        && Array.isArray(data.languages)
+        && typeof data.hasJava === 'boolean'
+        && (data.fileCount === undefined || (Number.isSafeInteger(data.fileCount) && data.fileCount >= 0 && (!data.confirmable || data.fileCount <= 30000)))
+        && Array.isArray(data.missingSources) && data.missingSources.length > 0
+        && Array.isArray(data.requiredChecks)
+        && (!data.confirmable || data.requiredChecks.length > 0)
+        && data.requiredChecks.every((/** @type {any} */ c) => (
+          c && typeof c === 'object' && hasOnlyKeys(c, ['id', 'label']) && validId(c.id) && typeof c.label === 'string' && c.label.length > 0
+        ))
+        && Array.isArray(data.hostBindings)
+        && data.hostBindings.every((/** @type {any} */ h) => (
+          h && typeof h === 'object' && hasOnlyKeys(h, ['host', 'management', 'action', 'preservedMcpCount'])
+          && ALLOWED_SERENA_HOSTS.has(h.host)
+          && ALLOWED_SERENA_HOST_MANAGES.has(h.management)
+          && ALLOWED_SERENA_HOST_ACTIONS.has(h.action)
+          && Number.isSafeInteger(h.preservedMcpCount) && h.preservedMcpCount >= 0
+        ));
+    case 'serena.confirm':
+      return hasOnlyKeys(data, [
+        'project', 'operation', 'previewFingerprint', 'outcome', 'isolatedDrill',
+        'realExecutionEnabled', 'realEffectApplied', 'mutations', 'desiredStatePreserved',
+        'reasonCode', 'notice',
+      ])
+        && data.operation === params.operation
+        && data.previewFingerprint === params.previewFingerprint
+        && typeof data.outcome === 'string' && ALLOWED_SERENA_OUTCOMES.has(data.outcome)
+        && (params.decision !== 'cancel' || data.outcome === 'cancelled')
+        && data.isolatedDrill === true
+        && data.realExecutionEnabled === false
+        && data.realEffectApplied === false
+        && data.mutations === 0
+        && typeof data.desiredStatePreserved === 'boolean'
+        && typeof data.notice === 'string' && data.notice.length > 0;
     default:
       return false;
   }

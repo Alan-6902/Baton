@@ -24,7 +24,9 @@
       "team.apply",
       "resource.apply",
       "review.start",
-      "board.focus"
+      "board.focus",
+      "serena.preview",
+      "serena.confirm"
     ],
     "bridgeMethod": "main.Bridge.Call"
   },

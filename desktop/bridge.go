@@ -42,6 +42,8 @@ const (
 	actionResourceApply  = "resource.apply"
 	actionReviewStart    = "review.start"
 	actionBoardFocus     = "board.focus"
+	actionSerenaPreview  = "serena.preview"
+	actionSerenaConfirm  = "serena.confirm"
 	privateDirMode       = 0o700
 	privateFileMode      = 0o600
 	ioTimeout            = 5 * time.Second
@@ -77,6 +79,8 @@ var (
 		actionResourceApply,
 		actionReviewStart,
 		actionBoardFocus,
+		actionSerenaPreview,
+		actionSerenaConfirm,
 	}
 
 	allowedModes         = map[string]bool{"real": true, "demo": true}
@@ -92,22 +96,33 @@ var (
 	}
 	allowedResourceResultStates = map[string]bool{"registered": true, "applied": true, "verified": true}
 	allowedFocusStates          = map[string]bool{"focused-isolated": true, "manual-entry-required": true}
+	allowedSerenaDecisions      = map[string]bool{"approve": true, "cancel": true}
+	allowedSerenaOutcomes       = map[string]bool{"drill-validated": true, "cancelled": true, "rejected": true}
+	allowedSerenaHostManages    = map[string]bool{"project-file": true, "external-hook": true}
+	allowedSerenaHostActions    = map[string]bool{"set-http": true, "remove-serena": true, "no-change": true, "external-hook-managed": true, "blocked": true}
+	allowedSerenaHosts          = map[string]bool{"claude": true, "cursor": true, "codex": true, "kiro": true, "pi": true, "agy": true}
 	allowedErrorCodes           = map[string]bool{
-		"bridge-rejected":        true,
-		"service-unavailable":    true,
-		"service-rejected":       true,
-		"action-unavailable":     true,
-		"workflow-not-connected": true,
-		"project-mismatch":       true,
-		"dependency-missing":     true,
-		"permission-denied":      true,
-		"source-unavailable":     true,
-		"session-not-found":      true,
-		"stale-preview":          true,
-		"invalid-config":         true,
-		"duplicate-request":      true,
-		"request-conflict":       true,
-		"invalid-response":       true,
+		"bridge-rejected":          true,
+		"service-unavailable":      true,
+		"service-rejected":         true,
+		"action-unavailable":       true,
+		"workflow-not-connected":   true,
+		"project-mismatch":         true,
+		"dependency-missing":       true,
+		"permission-denied":        true,
+		"source-unavailable":       true,
+		"session-not-found":        true,
+		"stale-preview":            true,
+		"invalid-config":           true,
+		"duplicate-request":        true,
+		"request-conflict":         true,
+		"invalid-response":         true,
+		"over-limit":               true,
+		"not-stopped":              true,
+		"concurrent-write":         true,
+		"real-management-disabled": true,
+		"cancelled":                true,
+		"invalid-root":             true,
 	}
 )
 
@@ -203,9 +218,17 @@ func openShell(rt serviceRuntime) (*shell, error) {
 
 // Bridge 是窗口唯一能调用的入口：只放行固定动作，再经逐连接鉴别的 socket 转给独立运行的服务。
 type Bridge struct {
-	runtime serviceRuntime
-	mu      sync.Mutex
-	session *session
+	runtime       serviceRuntime
+	mu            sync.Mutex
+	session       *session
+	serenaConfirm *ConfirmGate
+}
+
+func (b *Bridge) confirmGate() *ConfirmGate {
+	if b.serenaConfirm == nil {
+		b.serenaConfirm = NewConfirmGate()
+	}
+	return b.serenaConfirm
 }
 
 type session struct {
@@ -221,20 +244,23 @@ type serviceRequest struct {
 }
 
 type parsedWindowRequest struct {
-	line          []byte
-	id            string
-	action        string
-	projectID     string
-	rootBindingID string
-	mode          string
-	sourceKind    string
-	templateID    string
-	backend       string
-	runID         string
-	taskID        string
-	attemptID     string
-	ownerEpoch    int
-	jumpRef       string
+	line              []byte
+	id                string
+	action            string
+	projectID         string
+	rootBindingID     string
+	mode              string
+	sourceKind        string
+	templateID        string
+	backend           string
+	runID             string
+	taskID            string
+	attemptID         string
+	ownerEpoch        int
+	jumpRef           string
+	serenaOperation   string
+	serenaFingerprint string
+	serenaDecision    string
 }
 
 type healthReply struct {
@@ -265,6 +291,16 @@ func (b *Bridge) Call(request []byte) ([]byte, error) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if parsed.action == actionSerenaConfirm {
+		if err := b.confirmGate().ConsumeBridgePreview(
+			parsed.projectID,
+			parsed.rootBindingID,
+			parsed.serenaOperation,
+			parsed.serenaFingerprint,
+		); err != nil {
+			return nil, errBridgeRejected
+		}
+	}
 	if b.session == nil {
 		if b.session, err = b.attach(); err != nil {
 			return nil, err
@@ -274,6 +310,23 @@ func (b *Bridge) Call(request []byte) ([]byte, error) {
 	if err != nil {
 		b.drop()
 		return nil, err
+	}
+	if parsed.action == actionSerenaPreview {
+		var envelope struct {
+			OK   bool `json:"ok"`
+			Data struct {
+				Confirmable        bool   `json:"confirmable"`
+				PreviewFingerprint string `json:"previewFingerprint"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(reply, &envelope) == nil && envelope.OK && envelope.Data.Confirmable {
+			b.confirmGate().RegisterBridgePreview(
+				parsed.projectID,
+				parsed.rootBindingID,
+				parsed.serenaOperation,
+				envelope.Data.PreviewFingerprint,
+			)
+		}
 	}
 	return reply, nil
 }
@@ -872,6 +925,92 @@ func verifyAndProjectResponse(req parsedWindowRequest, raw json.RawMessage) (jso
 			return nil, false
 		}
 		return encoded, true
+	case actionSerenaPreview:
+		if !hasOnlyAllowedKeys(data,
+			[]string{
+				"project", "operation", "previewFingerprint", "confirmable", "isolatedDrill",
+				"realExecutionEnabled", "mutations", "maxFiles", "languages", "hasJava",
+				"admissionState", "desiredState", "processState", "loopbackTrustNotice",
+				"missingSources", "requiredChecks", "hostBindings", "whitelistUiOnly", "reasonCode",
+			},
+			[]string{"fileCount", "javaCostNotice"}) {
+			return nil, false
+		}
+		if jsonString(data["operation"]) != req.serenaOperation ||
+			!fingerprintPattern.MatchString(jsonString(data["previewFingerprint"])) ||
+			string(bytes.TrimSpace(data["isolatedDrill"])) != "true" ||
+			string(bytes.TrimSpace(data["realExecutionEnabled"])) != "false" ||
+			string(bytes.TrimSpace(data["whitelistUiOnly"])) != "true" ||
+			jsonString(data["loopbackTrustNotice"]) == "" {
+			return nil, false
+		}
+		muts, mutsOK := jsonInt(data["mutations"])
+		maxF, maxFOK := jsonInt(data["maxFiles"])
+		if !mutsOK || muts != 0 || !maxFOK || maxF != maxSerenaProjectFiles {
+			return nil, false
+		}
+		confirmable := string(bytes.TrimSpace(data["confirmable"])) == "true"
+		if fcRaw, hasFC := data["fileCount"]; hasFC && string(bytes.TrimSpace(fcRaw)) != "null" {
+			fc, fcOK := jsonInt(fcRaw)
+			if !fcOK || fc < 0 || (confirmable && fc > maxSerenaProjectFiles) {
+				return nil, false
+			}
+		}
+		if bytes.Contains(data["loopbackTrustNotice"], []byte("/Users/")) {
+			return nil, false
+		}
+		if jcRaw, hasJC := data["javaCostNotice"]; hasJC && bytes.Contains(jcRaw, []byte("/Users/")) {
+			return nil, false
+		}
+		var missing []string
+		if json.Unmarshal(data["missingSources"], &missing) != nil || len(missing) == 0 {
+			return nil, false
+		}
+		var checks []map[string]json.RawMessage
+		if json.Unmarshal(data["requiredChecks"], &checks) != nil {
+			return nil, false
+		}
+		if confirmable && len(checks) == 0 {
+			return nil, false
+		}
+		for _, c := range checks {
+			if !hasKeys(c, "id", "label") || !idPattern.MatchString(jsonString(c["id"])) || jsonString(c["label"]) == "" || bytes.Contains(c["label"], []byte("/Users/")) {
+				return nil, false
+			}
+		}
+		var hosts []map[string]json.RawMessage
+		if json.Unmarshal(data["hostBindings"], &hosts) != nil {
+			return nil, false
+		}
+		for _, h := range hosts {
+			if !hasKeys(h, "host", "management", "action", "preservedMcpCount") {
+				return nil, false
+			}
+			preserved, okPres := jsonInt(h["preservedMcpCount"])
+			if !allowedSerenaHosts[jsonString(h["host"])] || !allowedSerenaHostManages[jsonString(h["management"])] ||
+				!allowedSerenaHostActions[jsonString(h["action"])] || !okPres || preserved < 0 {
+				return nil, false
+			}
+		}
+	case actionSerenaConfirm:
+		if !hasKeys(data,
+			"project", "operation", "previewFingerprint", "outcome", "isolatedDrill",
+			"realExecutionEnabled", "realEffectApplied", "mutations", "desiredStatePreserved",
+			"reasonCode", "notice") {
+			return nil, false
+		}
+		outcome := jsonString(data["outcome"])
+		muts, mutsOK := jsonInt(data["mutations"])
+		if jsonString(data["operation"]) != req.serenaOperation ||
+			jsonString(data["previewFingerprint"]) != req.serenaFingerprint ||
+			!allowedSerenaOutcomes[outcome] ||
+			(req.serenaDecision == "cancel" && outcome != "cancelled") ||
+			string(bytes.TrimSpace(data["isolatedDrill"])) != "true" ||
+			string(bytes.TrimSpace(data["realExecutionEnabled"])) != "false" ||
+			string(bytes.TrimSpace(data["realEffectApplied"])) != "false" ||
+			!mutsOK || muts != 0 || jsonString(data["notice"]) == "" || bytes.Contains(data["notice"], []byte("/Users/")) {
+			return nil, false
+		}
 	default:
 		return nil, false
 	}
@@ -905,18 +1044,21 @@ func parseWindowRequest(raw []byte) (parsedWindowRequest, error) {
 	}
 
 	var (
-		canonicalParams any
-		projectID       string
-		rootBindingID   string
-		reqMode         string
-		reqSourceKind   string
-		reqTemplateID   string
-		reqBackend      string
-		reqRunID        string
-		reqTaskID       string
-		reqAttemptID    string
-		reqOwnerEpoch   int
-		reqJumpRef      string
+		canonicalParams   any
+		projectID         string
+		rootBindingID     string
+		reqMode           string
+		reqSourceKind     string
+		reqTemplateID     string
+		reqBackend        string
+		reqRunID          string
+		reqTaskID         string
+		reqAttemptID      string
+		reqOwnerEpoch     int
+		reqJumpRef        string
+		reqSerenaOp       string
+		reqSerenaFP       string
+		reqSerenaDecision string
 	)
 
 	requireProject := func() bool {
@@ -1067,6 +1209,47 @@ func parseWindowRequest(raw []byte) (parsedWindowRequest, error) {
 			OwnerEpoch    int    `json:"ownerEpoch"`
 			JumpRef       string `json:"jumpRef"`
 		}{projectID, rootBindingID, reqRunID, reqTaskID, reqAttemptID, reqOwnerEpoch, reqJumpRef}
+	case actionSerenaPreview:
+		if !hasKeys(params, "projectId", "rootBindingId", "operation") || !requireProject() {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		reqSerenaOp = jsonString(params["operation"])
+		if !allowedSerenaOperations[reqSerenaOp] {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		canonicalParams = struct {
+			ProjectID     string `json:"projectId"`
+			RootBindingID string `json:"rootBindingId"`
+			Operation     string `json:"operation"`
+		}{projectID, rootBindingID, reqSerenaOp}
+	case actionSerenaConfirm:
+		if !hasKeys(params, "projectId", "rootBindingId", "operation", "previewFingerprint", "decision", "acknowledgedChecks") || !requireProject() {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		reqSerenaOp = jsonString(params["operation"])
+		reqSerenaFP = jsonString(params["previewFingerprint"])
+		reqSerenaDecision = jsonString(params["decision"])
+		var checks []string
+		if !allowedSerenaOperations[reqSerenaOp] || !fingerprintPattern.MatchString(reqSerenaFP) ||
+			!allowedSerenaDecisions[reqSerenaDecision] || json.Unmarshal(params["acknowledgedChecks"], &checks) != nil || len(checks) > 16 {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		for _, c := range checks {
+			if !idPattern.MatchString(c) {
+				return parsedWindowRequest{}, errBridgeRejected
+			}
+		}
+		if checks == nil {
+			checks = []string{}
+		}
+		canonicalParams = struct {
+			ProjectID          string   `json:"projectId"`
+			RootBindingID      string   `json:"rootBindingId"`
+			Operation          string   `json:"operation"`
+			PreviewFingerprint string   `json:"previewFingerprint"`
+			Decision           string   `json:"decision"`
+			AcknowledgedChecks []string `json:"acknowledgedChecks"`
+		}{projectID, rootBindingID, reqSerenaOp, reqSerenaFP, reqSerenaDecision, checks}
 	default:
 		return parsedWindowRequest{}, errBridgeRejected
 	}
@@ -1076,19 +1259,22 @@ func parseWindowRequest(raw []byte) (parsedWindowRequest, error) {
 		return parsedWindowRequest{}, errBridgeRejected
 	}
 	return parsedWindowRequest{
-		line:          line,
-		id:            id,
-		action:        action,
-		projectID:     projectID,
-		rootBindingID: rootBindingID,
-		mode:          reqMode,
-		sourceKind:    reqSourceKind,
-		templateID:    reqTemplateID,
-		backend:       reqBackend,
-		runID:         reqRunID,
-		taskID:        reqTaskID,
-		attemptID:     reqAttemptID,
-		ownerEpoch:    reqOwnerEpoch,
-		jumpRef:       reqJumpRef,
+		line:              line,
+		id:                id,
+		action:            action,
+		projectID:         projectID,
+		rootBindingID:     rootBindingID,
+		mode:              reqMode,
+		sourceKind:        reqSourceKind,
+		templateID:        reqTemplateID,
+		backend:           reqBackend,
+		runID:             reqRunID,
+		taskID:            reqTaskID,
+		attemptID:         reqAttemptID,
+		ownerEpoch:        reqOwnerEpoch,
+		jumpRef:           reqJumpRef,
+		serenaOperation:   reqSerenaOp,
+		serenaFingerprint: reqSerenaFP,
+		serenaDecision:    reqSerenaDecision,
 	}, nil
 }

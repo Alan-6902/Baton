@@ -13,6 +13,7 @@ import {
 import { renderFlow } from './flow.js';
 import { renderSetup } from './onboarding.js';
 import { renderResources } from './resources.js';
+import { renderSerena } from './serena.js';
 import { renderTeam } from './team.js';
 
 const STATES = Object.freeze({
@@ -27,6 +28,7 @@ const VIEWS = Object.freeze([
   { id: 'flow', label: '工作流说明' },
   { id: 'resources', label: '资源中心' },
   { id: 'board', label: '待办与评审' },
+  { id: 'serena', label: 'Serena 管理' },
 ]);
 
 /**
@@ -139,6 +141,8 @@ function captureFocusSelector(root, active) {
     ['data-confirm-resource', 'input'],
     ['data-apply-resource', 'button'],
     ['data-focus-attempt', 'button'],
+    ['data-serena-op', 'button'],
+    ['data-confirm-serena', 'input'],
   ];
   for (const [key, tag] of pairs) {
     const val = attr(key);
@@ -182,6 +186,17 @@ function makeTeamConfirmToken(proj, preview, idx) {
 function makeResourceConfirmToken(proj, revision, entry, operation) {
   const ref = entry.ref;
   return `${projectScopeKey(proj.projectId, proj.rootBindingId)}::r${revision}::${ref.kind}:${ref.id}:${ref.agent}::${entry.state}::${operation}`;
+}
+
+/**
+ * 生成 Serena 原生逐项确认令牌（绑定完整项目、动作、预览指纹与核对项 ID）。
+ * @param {{ projectId: string, rootBindingId: string }} proj
+ * @param {any} preview
+ * @param {string} checkId
+ * @returns {string}
+ */
+function makeSerenaConfirmToken(proj, preview, checkId) {
+  return `${projectScopeKey(proj.projectId, proj.rootBindingId)}::${preview.operation}::${preview.previewFingerprint}::${checkId}`;
 }
 
 /**
@@ -237,6 +252,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     viewToken: 0,
     stateRefreshToken: 0,
     teamPreviewToken: 0,
+    serenaPreviewToken: 0,
     projectSyncState: 'unverified',
     inflight: new Set(),
     syncedProjects: new Set(),
@@ -247,6 +263,9 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     teamConfirmedTokens: new Set(),
     graphConfirmedToken: /** @type {string | null} */ (null),
     resourceConfirmedTokens: new Set(),
+    serenaPreview: /** @type {any} */ (null),
+    serenaOutcome: /** @type {any} */ (null),
+    serenaConfirmedTokens: new Set(),
     reviewBackend: 'local',
     focusOutcome: /** @type {any} */ (null),
     banner: /** @type {any} */ (null),
@@ -296,6 +315,12 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     isResourceConfirmed(/** @type {number} */ revision, /** @type {any} */ entry, /** @type {'distribute' | 'restore'} */ operation) {
       return state.resourceConfirmedTokens.has(makeResourceConfirmToken(state.snapshot.project, revision, entry, operation));
     },
+    serenaConfirmToken(/** @type {any} */ preview, /** @type {string} */ checkId) {
+      return makeSerenaConfirmToken(state.snapshot.project, preview, checkId);
+    },
+    isSerenaCheckConfirmed(/** @type {any} */ preview, /** @type {string} */ checkId) {
+      return state.serenaConfirmedTokens.has(makeSerenaConfirmToken(state.snapshot.project, preview, checkId));
+    },
   });
 
   function currentProjectRef() {
@@ -307,10 +332,13 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     state.teamConfirmedTokens.clear();
     state.graphConfirmedToken = null;
     state.resourceConfirmedTokens.clear();
+    state.serenaConfirmedTokens.clear();
   }
 
   function resetTransientSelection() {
     state.teamPreview = null;
+    state.serenaPreview = null;
+    state.serenaOutcome = null;
     clearPendingConfirmations();
     state.focusOutcome = null;
   }
@@ -373,6 +401,8 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     if (result.ok && result.data) {
       state.realSnapshot = result.data;
       state.teamPreview = null;
+      state.serenaPreview = null;
+      state.serenaPreviewToken += 1;
       state.projectSyncState = 'synced';
       state.syncedProjects.add(projectScopeKey(proj.projectId, proj.rootBindingId));
       const templates = result.data.templates ?? [];
@@ -383,6 +413,8 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     } else if (!result.ok) {
       state.projectSyncState = 'failed';
       state.teamPreview = null;
+      state.serenaPreview = null;
+      state.serenaPreviewToken += 1;
       state.syncedProjects.delete(projectScopeKey(proj.projectId, proj.rootBindingId));
       state.realSnapshot = createUnverifiedProjectSnapshot(proj, state.realSnapshot.projects ?? []);
       setBanner('warn', result.message);
@@ -412,7 +444,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       const moveFocus = Boolean(viewRest[0]);
       state.view = nextView;
       renderApp(moveFocus ? `[role="tab"][data-view="${nextView}"]` : undefined);
-      if (nextView === 'team' || nextView === 'resources' || nextView === 'board') {
+      if (nextView === 'team' || nextView === 'resources' || nextView === 'board' || nextView === 'serena') {
         await ensureSyncedForCurrentProject();
       }
     },
@@ -422,6 +454,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       if (proj.projectId === cur.projectId && proj.rootBindingId === cur.rootBindingId) return;
       state.viewToken += 1;
       state.teamPreviewToken += 1;
+      state.serenaPreviewToken += 1;
       resetTransientSelection();
       state.selectedTemplateId = undefined;
       state.projectSyncState = 'unverified';
@@ -439,6 +472,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     toggleDemoMode() {
       state.viewToken += 1;
       state.teamPreviewToken += 1;
+      state.serenaPreviewToken += 1;
       resetTransientSelection();
       state.mode = state.mode === 'demo' ? 'real' : 'demo';
       state.selectedTemplateId = state.snapshot.templates?.[0]?.id;
@@ -844,6 +878,176 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       }
       renderApp();
     },
+    async previewSerena(/** @type {string} */ operation) {
+      if (state.mode === 'demo') {
+        const proj = currentProjectRef();
+        state.serenaPreviewToken += 1;
+        state.serenaConfirmedTokens.clear();
+        state.serenaOutcome = null;
+        state.serenaPreview = {
+          project: proj,
+          operation,
+          previewFingerprint: 'a'.repeat(64),
+          confirmable: true,
+          isolatedDrill: true,
+          realExecutionEnabled: false,
+          mutations: 0,
+          fileCount: 42,
+          maxFiles: 30000,
+          languages: ['typescript', 'java'],
+          hasJava: true,
+          admissionState: 'unregistered',
+          desiredState: 'unknown',
+          processState: 'unverified',
+          loopbackTrustNotice: '可信本机模式（仅合成演练样例）：仅监听 127.0.0.1 回环，无 Bearer 网关。',
+          javaCostNotice: '检测到 Java 语言（合成样例）：JDTLS 内存占用较高。',
+          missingSources: ['managementSource', 'python313', 'serena', 'certificates', 'arm64Dependencies', 'hostCompatibility'],
+          requiredChecks: [
+            { id: 'loopback-trust', label: '确认本机回环信任边界（合成样例）' },
+            { id: 'isolated-drill', label: '确认仅本地合成演练，无真实写入' },
+            { id: 'host-boundary', label: '确认五类项目内配置与 Antigravity 外部 Hook 边界' },
+            { id: 'java-memory-cost', label: '确认已知晓 Java JDTLS 内存成本' },
+          ],
+          hostBindings: [
+            { host: 'claude', management: 'project-file', action: 'set-http', preservedMcpCount: 1 },
+            { host: 'cursor', management: 'project-file', action: 'set-http', preservedMcpCount: 1 },
+            { host: 'codex', management: 'project-file', action: 'set-http', preservedMcpCount: 1 },
+            { host: 'kiro', management: 'project-file', action: 'set-http', preservedMcpCount: 0 },
+            { host: 'pi', management: 'project-file', action: 'set-http', preservedMcpCount: 0 },
+            { host: 'agy', management: 'external-hook', action: 'external-hook-managed', preservedMcpCount: 1 },
+          ],
+          whitelistUiOnly: true,
+          reasonCode: 'preview-ready',
+        };
+        setBanner('info', '隔离演练模式：已生成本地合成 Serena 预览，未触碰真实服务或配置。');
+        renderApp();
+        return;
+      }
+      if (!guardAuthorizedRealAction()) return;
+      const proj = currentProjectRef();
+      const token = state.viewToken;
+      state.serenaPreviewToken += 1;
+      const previewToken = state.serenaPreviewToken;
+      state.serenaPreview = null;
+      state.serenaOutcome = null;
+      state.serenaConfirmedTokens.clear();
+      const lockKey = scopedLockKey('serena.preview', operation);
+      const promise = dispatchAction(
+        'serena.preview',
+        { projectId: proj.projectId, rootBindingId: proj.rootBindingId, operation },
+        { bridge, expectedProject: proj, inflight: state.inflight, lockKey },
+      );
+      renderApp();
+      const result = await promise;
+      if (!stillCurrent(token, 'real', proj) || state.serenaPreviewToken !== previewToken) return;
+      state.serenaConfirmedTokens.clear();
+      if (result.ok && result.data) {
+        state.serenaPreview = result.data;
+        setBanner(
+          result.data.confirmable ? 'info' : 'warn',
+          result.data.confirmable
+            ? '已生成 Serena 隔离演练预览，请逐项勾选确认或取消。'
+            : `Serena 预览已安全阻断（${result.data.reasonCode}）。`,
+        );
+      } else if (!result.ok) {
+        state.serenaPreview = null;
+        setBanner('warn', result.message);
+      }
+      renderApp();
+    },
+    toggleSerenaConfirm(/** @type {string} */ token) {
+      if (state.serenaConfirmedTokens.has(token)) state.serenaConfirmedTokens.delete(token);
+      else state.serenaConfirmedTokens.add(token);
+      renderApp();
+    },
+    async confirmSerena(/** @type {'approve' | 'cancel'} */ decision) {
+      const preview = state.serenaPreview;
+      if (!preview) {
+        setBanner('warn', messageForCode('stale-preview'));
+        renderApp();
+        return;
+      }
+      const checks = Array.isArray(preview.requiredChecks) ? preview.requiredChecks : [];
+      if (decision === 'approve') {
+        const allConfirmed = Boolean(preview.confirmable)
+          && checks.length > 0
+          && checks.every((/** @type {any} */ item) => state.isSerenaCheckConfirmed(preview, item.id));
+        if (!allConfirmed) {
+          setBanner('warn', messageForCode('permission-denied'));
+          renderApp();
+          return;
+        }
+      }
+      const acknowledgedChecks = decision === 'approve'
+        ? checks.map((/** @type {any} */ item) => item.id)
+        : [];
+      if (state.mode === 'demo') {
+        state.serenaOutcome = {
+          project: currentProjectRef(),
+          operation: preview.operation,
+          previewFingerprint: preview.previewFingerprint,
+          outcome: decision === 'cancel' ? 'cancelled' : 'drill-validated',
+          isolatedDrill: true,
+          realExecutionEnabled: false,
+          realEffectApplied: false,
+          mutations: 0,
+          desiredStatePreserved: true,
+          reasonCode: decision === 'cancel' ? 'cancelled' : 'isolated-drill-only',
+          notice: decision === 'cancel'
+            ? '隔离演练样例：已取消确认，未发生任何变更。'
+            : '隔离演练样例通过门禁（未真实执行，零写入）。',
+        };
+        state.serenaPreview = null;
+        state.serenaConfirmedTokens.clear();
+        setBanner('info', state.serenaOutcome.notice);
+        renderApp();
+        return;
+      }
+      if (!guardAuthorizedRealAction()) return;
+      const proj = currentProjectRef();
+      const token = state.viewToken;
+      const previewToken = state.serenaPreviewToken;
+      state.serenaConfirmedTokens.clear();
+      const promise = dispatchAction(
+        'serena.confirm',
+        {
+          projectId: proj.projectId,
+          rootBindingId: proj.rootBindingId,
+          operation: preview.operation,
+          previewFingerprint: preview.previewFingerprint,
+          decision,
+          acknowledgedChecks,
+        },
+        { bridge, expectedProject: proj, inflight: state.inflight, lockKey: scopedLockKey('serena.confirm') },
+      );
+      renderApp();
+      const result = await promise;
+      if (!stillCurrent(token, 'real', proj)) return;
+      if (state.serenaPreviewToken === previewToken) {
+        state.serenaPreview = null;
+      }
+      state.serenaConfirmedTokens.clear();
+      if (result.ok && result.data) {
+        state.serenaOutcome = result.data;
+        setBanner(result.data.outcome === 'drill-validated' ? 'ok' : 'info', result.data.notice);
+      } else if (!result.ok) {
+        state.serenaOutcome = {
+          project: proj,
+          operation: preview.operation,
+          previewFingerprint: preview.previewFingerprint,
+          outcome: 'rejected',
+          isolatedDrill: true,
+          realExecutionEnabled: false,
+          realEffectApplied: false,
+          mutations: 0,
+          desiredStatePreserved: true,
+          reasonCode: result.code,
+          notice: result.message,
+        };
+        setBanner('warn', result.message);
+      }
+      renderApp();
+    },
   };
 
   function handleTabKeydown(/** @type {any} */ event, /** @type {number} */ index) {
@@ -950,6 +1154,9 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         break;
       case 'board':
         renderBoard(mainRegion, state, handlers);
+        break;
+      case 'serena':
+        renderSerena(mainRegion, state, handlers);
         break;
       default:
         renderSetup(mainRegion, state, handlers);
