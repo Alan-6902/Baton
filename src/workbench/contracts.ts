@@ -86,3 +86,10 @@ export function parseReceipt(raw: unknown): Receipt {
     throw new Error('invalid-receipt');
   }
 }
+
+// 只描述批准的范围；一次性使用权由签发它的服务持有，复制字段不产生授权。
+export interface Approval {
+  readonly action: string;
+  readonly target: string;
+  readonly fingerprint: string;
+}
