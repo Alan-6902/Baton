@@ -340,7 +340,8 @@ export function validateActionRef(action, ref) {
       return { ok: true, projectId, rootBindingId, params: { projectId, rootBindingId, operation: input.operation } };
     }
     case 'serena.confirm': {
-      if (!hasOnlyKeys(input, ['projectId', 'rootBindingId', 'operation', 'previewFingerprint', 'decision', 'acknowledgedChecks'])
+      if (!hasOnlyKeys(input, ['projectId', 'rootBindingId', 'previewId', 'operation', 'previewFingerprint', 'decision', 'acknowledgedChecks'])
+        || !validId(input.previewId)
         || typeof input.operation !== 'string' || !ALLOWED_SERENA_OPS.has(input.operation)
         || !validHex64(input.previewFingerprint)
         || typeof input.decision !== 'string' || !ALLOWED_SERENA_DECISIONS.has(input.decision)
@@ -355,6 +356,7 @@ export function validateActionRef(action, ref) {
         params: {
           projectId,
           rootBindingId,
+          previewId: input.previewId,
           operation: input.operation,
           previewFingerprint: input.previewFingerprint,
           decision: input.decision,
@@ -463,59 +465,93 @@ function verifyActionReplyData(action, params, data) {
         && data.ownerEpoch === params.ownerEpoch
         && data.jumpRef === params.jumpRef
         && typeof data.focusState === 'string' && ALLOWED_FOCUS_STATES.has(data.focusState);
-    case 'serena.preview':
-      return hasOnlyKeys(
+    case 'serena.preview': {
+      if (!hasOnlyKeys(
         data,
         [
-          'project', 'operation', 'previewFingerprint', 'confirmable', 'isolatedDrill',
+          'previewId', 'project', 'operation', 'previewFingerprint', 'confirmable', 'isolatedDrill',
           'realExecutionEnabled', 'mutations', 'maxFiles', 'languages', 'hasJava',
           'admissionState', 'desiredState', 'processState', 'loopbackTrustNotice',
           'missingSources', 'requiredChecks', 'hostBindings', 'whitelistUiOnly', 'reasonCode',
         ],
         ['fileCount', 'javaCostNotice'],
-      )
-        && data.operation === params.operation
-        && validHex64(data.previewFingerprint)
-        && typeof data.confirmable === 'boolean'
-        && data.isolatedDrill === true
-        && data.realExecutionEnabled === false
-        && data.mutations === 0
-        && data.maxFiles === 30000
-        && data.whitelistUiOnly === true
-        && typeof data.loopbackTrustNotice === 'string' && data.loopbackTrustNotice.length > 0
-        && Array.isArray(data.languages)
-        && typeof data.hasJava === 'boolean'
-        && (data.fileCount === undefined || (Number.isSafeInteger(data.fileCount) && data.fileCount >= 0 && (!data.confirmable || data.fileCount <= 30000)))
-        && Array.isArray(data.missingSources) && data.missingSources.length > 0
-        && Array.isArray(data.requiredChecks)
-        && (!data.confirmable || data.requiredChecks.length > 0)
-        && data.requiredChecks.every((/** @type {any} */ c) => (
-          c && typeof c === 'object' && hasOnlyKeys(c, ['id', 'label']) && validId(c.id) && typeof c.label === 'string' && c.label.length > 0
-        ))
-        && Array.isArray(data.hostBindings)
-        && data.hostBindings.every((/** @type {any} */ h) => (
-          h && typeof h === 'object' && hasOnlyKeys(h, ['host', 'management', 'action', 'preservedMcpCount'])
-          && ALLOWED_SERENA_HOSTS.has(h.host)
-          && ALLOWED_SERENA_HOST_MANAGES.has(h.management)
-          && ALLOWED_SERENA_HOST_ACTIONS.has(h.action)
-          && Number.isSafeInteger(h.preservedMcpCount) && h.preservedMcpCount >= 0
-        ));
+      )) return false;
+      if (!validId(data.previewId)
+        || data.operation !== params.operation
+        || !validHex64(data.previewFingerprint)
+        || typeof data.confirmable !== 'boolean'
+        || data.isolatedDrill !== true
+        || data.realExecutionEnabled !== false
+        || data.mutations !== 0
+        || data.maxFiles !== 30000
+        || data.whitelistUiOnly !== true
+        || typeof data.loopbackTrustNotice !== 'string' || data.loopbackTrustNotice.length === 0 || data.loopbackTrustNotice.includes('/Users/')
+        || !Array.isArray(data.languages)
+        || typeof data.hasJava !== 'boolean'
+        || !Array.isArray(data.missingSources) || data.missingSources.length === 0
+        || !Array.isArray(data.requiredChecks)
+        || !Array.isArray(data.hostBindings)) {
+        return false;
+      }
+      if (data.fileCount !== undefined && (!Number.isSafeInteger(data.fileCount) || data.fileCount < 0)) return false;
+      if (!data.requiredChecks.every((/** @type {any} */ c) => (
+        c && typeof c === 'object' && hasOnlyKeys(c, ['id', 'label']) && validId(c.id) && typeof c.label === 'string' && c.label.length > 0 && !c.label.includes('/Users/')
+      ))) return false;
+      if (!data.hostBindings.every((/** @type {any} */ h) => (
+        h && typeof h === 'object' && hasOnlyKeys(h, ['host', 'management', 'action', 'preservedMcpCount'])
+        && ALLOWED_SERENA_HOSTS.has(h.host)
+        && ALLOWED_SERENA_HOST_MANAGES.has(h.management)
+        && ALLOWED_SERENA_HOST_ACTIONS.has(h.action)
+        && Number.isSafeInteger(h.preservedMcpCount) && h.preservedMcpCount >= 0
+      ))) return false;
+      if (data.confirmable) {
+        if (data.fileCount === undefined || data.fileCount > 30000 || data.languages.length === 0) return false;
+        const detectedJava = data.languages.some((/** @type {any} */ l) => typeof l === 'string' && l.toLowerCase() === 'java');
+        if (data.hasJava !== detectedJava) return false;
+        if (data.hasJava && (typeof data.javaCostNotice !== 'string' || data.javaCostNotice.length === 0 || data.javaCostNotice.includes('/Users/'))) return false;
+        if (data.desiredState === 'stopped' && data.processState === 'running') return false;
+        const op = data.operation;
+        if ((op === 'register' || op === 'exempt-add') && data.admissionState !== 'unregistered') return false;
+        if ((op === 'start' || op === 'stop' || op === 'restart') && (data.admissionState !== 'registered' || (data.processState !== 'running' && data.processState !== 'stopped'))) return false;
+        if (op === 'reconcile-hosts' && data.admissionState !== 'registered') return false;
+        if (op === 'unregister' && (data.admissionState !== 'registered' || data.desiredState !== 'stopped' || data.processState !== 'stopped')) return false;
+        if (op === 'exempt-remove' && data.admissionState !== 'exempted') return false;
+        const expected = ['loopback-trust', 'isolated-drill', 'host-boundary'];
+        if (data.hasJava) expected.push('java-memory-cost');
+        if (op === 'exempt-add' || op === 'exempt-remove') expected.push('whitelist-ui-boundary');
+        if (op === 'unregister') expected.push('stopped-before-unregister');
+        const actualIds = data.requiredChecks.map((/** @type {any} */ c) => c.id);
+        if (actualIds.length !== expected.length || new Set(actualIds).size !== expected.length || !expected.every(id => actualIds.includes(id))) {
+          return false;
+        }
+        const hostNames = new Set(data.hostBindings.map((/** @type {any} */ h) => h.host));
+        if (data.hostBindings.length !== 6 || hostNames.size !== 6) return false;
+        if (data.hostBindings.some((/** @type {any} */ h) => (
+          h.action === 'blocked'
+          || (h.host === 'agy' ? (h.management !== 'external-hook' || h.action !== 'external-hook-managed') : h.management !== 'project-file')
+        ))) return false;
+      }
+      return true;
+    }
     case 'serena.confirm':
       return hasOnlyKeys(data, [
-        'project', 'operation', 'previewFingerprint', 'outcome', 'isolatedDrill',
+        'previewId', 'project', 'operation', 'previewFingerprint', 'outcome', 'isolatedDrill',
         'realExecutionEnabled', 'realEffectApplied', 'mutations', 'desiredStatePreserved',
         'reasonCode', 'notice',
       ])
+        && data.previewId === params.previewId
         && data.operation === params.operation
         && data.previewFingerprint === params.previewFingerprint
         && typeof data.outcome === 'string' && ALLOWED_SERENA_OUTCOMES.has(data.outcome)
-        && (params.decision !== 'cancel' || data.outcome === 'cancelled')
         && data.isolatedDrill === true
         && data.realExecutionEnabled === false
         && data.realEffectApplied === false
         && data.mutations === 0
         && typeof data.desiredStatePreserved === 'boolean'
-        && typeof data.notice === 'string' && data.notice.length > 0;
+        && typeof data.notice === 'string' && data.notice.length > 0 && !data.notice.includes('/Users/')
+        && (params.decision === 'cancel'
+          ? (data.outcome === 'cancelled' && data.reasonCode === 'cancelled' && data.desiredStatePreserved === true)
+          : (data.outcome !== 'drill-validated' || (data.desiredStatePreserved === true && data.reasonCode === 'isolated-drill-only')));
     default:
       return false;
   }

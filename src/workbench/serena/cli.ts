@@ -61,25 +61,30 @@ function parseNativeArgv(argv: readonly string[]): { ok: true; value: ParsedArgs
       return { ok: false, code: 'invalid-argv', message: '参数包含非法控制字符。' };
     }
     if (FORBIDDEN_FLAGS.has(token)) {
-      return { ok: false, code: 'forbidden-flag', message: `禁止使用越权或绕过确认参数：${token}` };
+      return { ok: false, code: 'forbidden-flag', message: '检测到禁止使用的越权或绕过确认参数。' };
     }
     if (token === '--json') {
+      if (json) return { ok: false, code: 'duplicate-flag', message: '检测到重复的命令行标志。' };
       json = true;
     } else if (token === '--confirm') {
+      if (confirmFlag) return { ok: false, code: 'duplicate-flag', message: '检测到重复的命令行标志。' };
       confirmFlag = true;
     } else if (token === '--root') {
+      if (root !== undefined) return { ok: false, code: 'duplicate-flag', message: '检测到重复的 --root 目标参数。' };
       const next = argv[++i];
       if (!next || next.startsWith('--')) {
         return { ok: false, code: 'missing-root', message: '--root 缺少项目绝对路径参数。' };
       }
       root = next;
     } else if (token === '--action') {
+      if (action !== undefined) return { ok: false, code: 'duplicate-flag', message: '检测到重复的 --action 参数。' };
       const next = argv[++i];
       if (!next || !OPERATION_SET.has(next)) {
-        return { ok: false, code: 'invalid-action', message: `--action 参数非法：${next ?? ''}` };
+        return { ok: false, code: 'invalid-action', message: '--action 参数不在受控白名单内。' };
       }
       action = next as SerenaManagementOperation;
     } else if (token === '--languages') {
+      if (languages !== undefined) return { ok: false, code: 'duplicate-flag', message: '检测到重复的 --languages 参数。' };
       const next = argv[++i];
       if (!next || next.startsWith('--')) {
         return { ok: false, code: 'invalid-languages', message: '--languages 缺少逗号分隔语言列表。' };
@@ -90,8 +95,17 @@ function parseNativeArgv(argv: readonly string[]): { ok: true; value: ParsedArgs
       }
       languages = parsedLangs;
     } else {
-      return { ok: false, code: 'unknown-flag', message: `不支持的参数：${token}` };
+      return { ok: false, code: 'unknown-flag', message: '检测到不支持的命令行参数。' };
     }
+  }
+
+  // 非 preview 子命令不允许再携带 --action，防止相互矛盾的双重动作声明
+  if (command !== 'preview' && action !== undefined) {
+    return { ok: false, code: 'conflicting-action', message: '具体动作子命令不可同时指定 --action 参数。' };
+  }
+  // preview 子命令不接受 --confirm
+  if (command === 'preview' && confirmFlag) {
+    return { ok: false, code: 'conflicting-action', message: '只读预览子命令不接受 --confirm 标志。' };
   }
 
   return {
@@ -130,11 +144,10 @@ export async function runNative(argv: string[], context?: NativeCliContext): Pro
   const { command, root, action, languages, json } = parsed.value;
 
   if (WHITELIST_COMMANDS.has(command)) {
-    // 经由同一 SerenaManager 策略统一裁决白名单 CLI 越权
+    // 直接走 SerenaManager 策略门禁拒绝白名单 CLI 越权（零磁盘探测，不传占位路径，无同分支三元式）
     const mappedOp: SerenaManagementOperation = command === 'exempt-remove' ? 'exempt-remove' : 'exempt-add';
-    const check = await manager.preview(root ?? '/invalid-unselected', { action: mappedOp, origin: 'cli' });
-    const code = check.reasonCode === 'ui-approval-required' ? 'ui-approval-required' : 'ui-approval-required';
-    stderr(`${code}: 白名单仅允许通过受权桌面 UI 逐项确认展示边界，CLI 命令不可越权修改。`);
+    const check = await manager.preview('', { action: mappedOp, origin: 'cli' });
+    stderr(`${check.reasonCode}: 白名单仅允许通过受权桌面 UI 逐项确认展示边界，CLI 命令不可越权修改。`);
     return 3;
   }
 
@@ -154,12 +167,12 @@ export async function runNative(argv: string[], context?: NativeCliContext): Pro
   }
 
   if (!OPERATION_SET.has(command)) {
-    stderr(`unknown-command: 不支持的子命令 ${command}。`);
+    stderr('unknown-command: 不支持的子命令。');
     return 2;
   }
 
   if (!root) {
-    stderr(`missing-root: ${command} 子命令必须显式指定 --root <规范绝对路径>。`);
+    stderr('missing-root: 管理动作子命令必须显式指定 --root <规范绝对路径>。');
     return 2;
   }
 

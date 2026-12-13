@@ -155,6 +155,7 @@ const request = z.discriminatedUnion('action', [
     action: z.literal('serena.confirm'),
     params: z.strictObject({
       ...projectParams,
+      previewId: runIdSchema,
       operation: z.enum(SERENA_DESKTOP_OPERATIONS),
       previewFingerprint: fingerprintSchema,
       decision: z.enum(['approve', 'cancel']),

@@ -1,4 +1,5 @@
 // Serena 宿主连接绑定只读预览：物理零写入，区分项目内五类配置与外部 Hook 管理的 Antigravity，保留所有无关 MCP。
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
@@ -41,6 +42,7 @@ const HOST_TARGETS: Readonly<Record<SerenaHostId, HostTargetMeta>> = Object.free
 
 const safeServerNameSchema = z.string().min(1).max(128).refine(v => !/[\r\n\0]/.test(v));
 const portSchema = z.number().int().min(1).max(65535);
+const LOOPBACK_SERENA_URL_PATTERN = /^http:\/\/127\.0\.0\.1:(\d{1,5})\/mcp$/;
 const serenaEntrySchema = z.strictObject({
   transport: z.enum(['http', 'stdio', 'unknown']),
   url: z.string().min(1).max(256).refine(v => !/[\r\n\0]/.test(v)).optional(),
@@ -82,6 +84,9 @@ export interface HostBindingPlanEntry {
   readonly directWriteAllowed: boolean;
   readonly action: 'set-http' | 'remove-serena' | 'no-change' | 'external-hook-managed' | 'blocked';
   readonly expectedEndpoint?: string;
+  readonly observedTransport: 'none' | 'http' | 'stdio' | 'unknown';
+  readonly observedPort?: number;
+  readonly observedEntryDigest: string;
   readonly replacesLegacyStdio: boolean;
   readonly preservedMcpServers: readonly string[];
   readonly preservesUnrelatedMcp: boolean;
@@ -138,6 +143,57 @@ function extractPreservedServers(snapshot?: HostConfigSnapshot): readonly string
   return Object.freeze(out);
 }
 
+function inspectSerenaEntry(
+  host: SerenaHostId,
+  entry?: HostConfigSnapshot['serenaEntry'],
+): {
+  readonly transport: 'none' | 'http' | 'stdio' | 'unknown';
+  readonly port?: number;
+  readonly digest: string;
+  readonly untrusted: boolean;
+} {
+  if (!entry) {
+    return {
+      transport: 'none',
+      digest: createHash('sha256').update('serena-entry:none').digest('hex'),
+      untrusted: false,
+    };
+  }
+  const digest = createHash('sha256').update(JSON.stringify({
+    transport: entry.transport,
+    port: entry.port ?? null,
+    url: entry.url ?? null,
+  })).digest('hex');
+
+  if (entry.transport === 'unknown') {
+    return { transport: 'unknown', digest, untrusted: true };
+  }
+  if (entry.transport === 'stdio') {
+    // Antigravity 外部 Hook 只接受固定回环 HTTP；项目内五类配置允许识别旧 stdio 并计划收敛。
+    return { transport: 'stdio', digest, untrusted: host === 'agy' };
+  }
+  let parsedUrlPort: number | undefined;
+  if (entry.url !== undefined) {
+    const match = LOOPBACK_SERENA_URL_PATTERN.exec(entry.url);
+    if (!match) {
+      return { transport: 'http', digest, untrusted: true };
+    }
+    const num = Number(match[1]);
+    if (!Number.isSafeInteger(num) || num < 1 || num > 65535) {
+      return { transport: 'http', digest, untrusted: true };
+    }
+    parsedUrlPort = num;
+  }
+  if (parsedUrlPort !== undefined && entry.port !== undefined && parsedUrlPort !== entry.port) {
+    return { transport: 'http', digest, untrusted: true };
+  }
+  const resolvedPort = parsedUrlPort ?? entry.port;
+  if (resolvedPort === undefined) {
+    return { transport: 'http', digest, untrusted: true };
+  }
+  return { transport: 'http', port: resolvedPort, digest, untrusted: false };
+}
+
 /**
  * 纯只读生成当前规范项目根的宿主连接预览：
  * - 项目内五类配置（claude / cursor / codex / kiro / pi）绑定本项目唯一 loopback HTTP 端点并保留所有无关 MCP；
@@ -167,6 +223,7 @@ export function previewBindings(input: HostBindingPreviewInput): HostBindingPrev
   const byHost = new Map<SerenaHostId, HostConfigSnapshot>();
   const duplicateHosts = new Set<SerenaHostId>();
 
+  const untrustedHosts = new Set<SerenaHostId>();
   for (const snap of snapshots ?? []) {
     if (byHost.has(snap.host)) {
       duplicateHosts.add(snap.host);
@@ -179,6 +236,10 @@ export function previewBindings(input: HostBindingPreviewInput): HostBindingPrev
     }
     if (snap.parseError) {
       conflictSet.add('host-config-parse-error');
+    }
+    if (inspectSerenaEntry(snap.host, snap.serenaEntry).untrusted) {
+      untrustedHosts.add(snap.host);
+      conflictSet.add('untrusted-serena-entry');
     }
   }
 
@@ -195,6 +256,7 @@ export function previewBindings(input: HostBindingPreviewInput): HostBindingPrev
     const preserved = extractPreservedServers(snap);
     for (const s of preserved) allPreserved.add(s);
 
+    const observed = inspectSerenaEntry(host, snap?.serenaEntry);
     let conflictReason: string | undefined;
     if (duplicateHosts.has(host)) {
       conflictReason = 'duplicate-host-snapshot';
@@ -202,9 +264,16 @@ export function previewBindings(input: HostBindingPreviewInput): HostBindingPrev
       conflictReason = 'cross-root-host-snapshot';
     } else if (snap?.parseError) {
       conflictReason = 'host-config-parse-error';
+    } else if (untrustedHosts.has(host) || observed.untrusted) {
+      conflictReason = 'untrusted-serena-entry';
     }
 
-    const replacesLegacyStdio = Boolean(snap?.serenaEntry && snap.serenaEntry.transport === 'stdio');
+    const observedMeta = {
+      observedTransport: observed.transport,
+      ...(observed.port !== undefined ? { observedPort: observed.port } : {}),
+      observedEntryDigest: observed.digest,
+    };
+    const replacesLegacyStdio = observed.transport === 'stdio' && meta.management === 'project-file';
 
     if (meta.management === 'external-hook') {
       return Object.freeze({
@@ -214,6 +283,7 @@ export function previewBindings(input: HostBindingPreviewInput): HostBindingPrev
         directWriteAllowed: false,
         action: conflictReason ? ('blocked' as const) : ('external-hook-managed' as const),
         ...(expectedEndpoint ? { expectedEndpoint } : {}),
+        ...observedMeta,
         replacesLegacyStdio: false,
         preservedMcpServers: preserved,
         preservesUnrelatedMcp: true,
@@ -232,6 +302,7 @@ export function previewBindings(input: HostBindingPreviewInput): HostBindingPrev
         directWriteAllowed: false,
         action: 'blocked' as const,
         ...(expectedEndpoint ? { expectedEndpoint } : {}),
+        ...observedMeta,
         replacesLegacyStdio,
         preservedMcpServers: preserved,
         preservesUnrelatedMcp: true,
@@ -248,6 +319,7 @@ export function previewBindings(input: HostBindingPreviewInput): HostBindingPrev
         directWriteAllowed: true,
         action: 'no-change' as const,
         ...(expectedEndpoint ? { expectedEndpoint } : {}),
+        ...observedMeta,
         replacesLegacyStdio: false,
         preservedMcpServers: preserved,
         preservesUnrelatedMcp: true,
@@ -262,6 +334,7 @@ export function previewBindings(input: HostBindingPreviewInput): HostBindingPrev
         management: 'project-file' as const,
         directWriteAllowed: true,
         action: 'remove-serena' as const,
+        ...observedMeta,
         replacesLegacyStdio,
         preservedMcpServers: preserved,
         preservesUnrelatedMcp: true,
@@ -276,6 +349,7 @@ export function previewBindings(input: HostBindingPreviewInput): HostBindingPrev
         management: 'project-file' as const,
         directWriteAllowed: false,
         action: 'blocked' as const,
+        ...observedMeta,
         replacesLegacyStdio,
         preservedMcpServers: preserved,
         preservesUnrelatedMcp: true,
@@ -291,6 +365,7 @@ export function previewBindings(input: HostBindingPreviewInput): HostBindingPrev
       directWriteAllowed: true,
       action: 'set-http' as const,
       expectedEndpoint,
+      ...observedMeta,
       replacesLegacyStdio,
       preservedMcpServers: preserved,
       preservesUnrelatedMcp: true,

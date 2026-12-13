@@ -1,13 +1,15 @@
 // Serena 隔离管理预览与一次性确认核心：物理零写入、无真实管理执行器、不允许任何输入解锁真实管理。
 // CLI 与桌面 UI 共用本类的 preview / confirm / execute 受控策略路径。
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { lstat, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { projectSchema } from '../config/discover.js';
 import type { Approval, ProjectRef } from '../contracts.js';
+import type { DesktopErrorCode } from '../ipc.js';
+import type { DesktopActionHandlers } from '../service.js';
 import {
   hostConfigSnapshotSchema,
   previewBindings,
@@ -84,6 +86,7 @@ export interface Preview {
   readonly isolatedDrill: true;
   readonly realExecutionEnabled: false;
   readonly confirmable: boolean;
+  readonly previewId: string;
   readonly action: SerenaManagementOperation;
   readonly origin: ActionOrigin;
   readonly canonicalRoot?: string;
@@ -165,8 +168,17 @@ type RootCheck =
   | { readonly ok: false; readonly reasonCode: 'invalid-root' | 'wrong-root' | 'symlink-root-rejected' | 'permission-denied' | 'offline-volume' };
 
 type MetaCheck =
-  | { readonly ok: true; readonly files: number; readonly languages: readonly string[]; readonly hostSnapshots?: readonly HostConfigSnapshot[] }
-  | { readonly ok: false; readonly reasonCode: 'invalid-file-count' | 'over-limit' | 'wrong-root' | 'invalid-project-meta' };
+  | {
+      readonly ok: true;
+      readonly files: number;
+      readonly languages: readonly string[];
+      readonly detectedLanguages: readonly string[];
+      readonly hostSnapshots?: readonly HostConfigSnapshot[];
+    }
+  | {
+      readonly ok: false;
+      readonly reasonCode: 'invalid-file-count' | 'over-limit' | 'wrong-root' | 'invalid-project-meta' | 'language-mismatch';
+    };
 
 function isErrno(error: unknown, ...codes: string[]): boolean {
   return Boolean(error && typeof error === 'object' && 'code' in error && codes.includes(String((error as NodeJS.ErrnoException).code)));
@@ -205,10 +217,29 @@ async function checkChainNoSymlinks(targetPath: string): Promise<'ok' | 'missing
   return 'ok';
 }
 
+async function checkRelativeChainNoSymlinks(baseDir: string, targetPath: string): Promise<'ok' | 'symlink' | 'other'> {
+  const rel = relative(baseDir, targetPath);
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return 'other';
+  const parts = rel.split(sep).filter(Boolean);
+  let cursor = baseDir;
+  for (let i = 0; i < parts.length; i++) {
+    cursor = join(cursor, parts[i]!);
+    try {
+      const info = await lstat(cursor, { bigint: true });
+      if (info.isSymbolicLink()) return 'symlink';
+      if (i < parts.length - 1 && !info.isDirectory()) return 'other';
+    } catch {
+      return 'other';
+    }
+  }
+  return 'ok';
+}
+
 async function inspectCanonicalProjectRoot(
   input: string,
   selectedRoot: string,
   volumeState?: 'online' | 'offline',
+  sandboxRoot?: string,
 ): Promise<RootCheck> {
   if (!isCanonicalAbsolutePath(input) || !isCanonicalAbsolutePath(selectedRoot)) {
     return { ok: false, reasonCode: 'invalid-root' };
@@ -217,19 +248,30 @@ async function inspectCanonicalProjectRoot(
     return { ok: false, reasonCode: 'invalid-root' };
   }
 
-  const chain = await checkChainNoSymlinks(input);
+  // 先按已选规范根做词法门禁，绝不向隔离边界之外的未授权路径发出 lstat / realpath 探测。
+  if (input !== selectedRoot) {
+    if (sandboxRoot && isCanonicalAbsolutePath(sandboxRoot) && !isForbiddenNonProjectRoot(sandboxRoot)) {
+      const rel = relative(sandboxRoot, input);
+      if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
+        const sandboxChain = await checkChainNoSymlinks(sandboxRoot);
+        if (sandboxChain === 'ok') {
+          const inner = await checkRelativeChainNoSymlinks(sandboxRoot, input);
+          if (inner === 'symlink') return { ok: false, reasonCode: 'symlink-root-rejected' };
+        }
+      }
+    }
+    return { ok: false, reasonCode: 'wrong-root' };
+  }
+
+  const chain = await checkChainNoSymlinks(selectedRoot);
   if (chain === 'symlink') return { ok: false, reasonCode: 'symlink-root-rejected' };
-  if (chain === 'permission-denied') {
-    return input === selectedRoot ? { ok: false, reasonCode: 'permission-denied' } : { ok: false, reasonCode: 'wrong-root' };
-  }
-  if (chain === 'missing') {
-    return input === selectedRoot ? { ok: false, reasonCode: 'offline-volume' } : { ok: false, reasonCode: 'wrong-root' };
-  }
+  if (chain === 'permission-denied') return { ok: false, reasonCode: 'permission-denied' };
+  if (chain === 'missing') return { ok: false, reasonCode: 'offline-volume' };
   if (chain !== 'ok') return { ok: false, reasonCode: 'invalid-root' };
 
   let dirStat;
   try {
-    dirStat = await lstat(input, { bigint: true });
+    dirStat = await lstat(selectedRoot, { bigint: true });
   } catch (error) {
     if (isErrno(error, 'EACCES', 'EPERM')) return { ok: false, reasonCode: 'permission-denied' };
     return { ok: false, reasonCode: 'invalid-root' };
@@ -239,7 +281,7 @@ async function inspectCanonicalProjectRoot(
 
   let canonicalRoot: string;
   try {
-    canonicalRoot = await realpath(input);
+    canonicalRoot = await realpath(selectedRoot);
   } catch (error) {
     if (isErrno(error, 'EACCES', 'EPERM')) return { ok: false, reasonCode: 'permission-denied' };
     return { ok: false, reasonCode: 'invalid-root' };
@@ -301,26 +343,58 @@ function parseProjectMeta(raw: unknown, canonicalRoot: string, overrideLanguages
   if (obj.files > MAX_SERENA_PROJECT_FILES) {
     return { ok: false, reasonCode: 'over-limit' };
   }
-  const rawLangs = overrideLanguages ?? obj.languages;
-  const parsedLangs = languagesSchema.safeParse(rawLangs);
-  if (!parsedLangs.success) {
+  // 始终先严格验证原项目元数据语言列表，绝不允许 --languages 覆盖跳过原语言检验或隐去 Java 成本提示。
+  const parsedDetected = languagesSchema.safeParse(obj.languages);
+  if (!parsedDetected.success) {
     return { ok: false, reasonCode: 'invalid-project-meta' };
   }
-  const uniqueLangs: string[] = [];
-  const seen = new Set<string>();
-  for (const lang of parsedLangs.data) {
-    if (!seen.has(lang)) {
-      seen.add(lang);
-      uniqueLangs.push(lang);
+  const detectedUnique: string[] = [];
+  const detectedLower = new Set<string>();
+  for (const lang of parsedDetected.data) {
+    const lower = lang.toLowerCase();
+    if (!detectedLower.has(lower)) {
+      detectedLower.add(lower);
+      detectedUnique.push(lang);
     }
   }
+
+  let effectiveLangs: readonly string[] = Object.freeze(detectedUnique);
+  if (overrideLanguages !== undefined) {
+    const parsedOverride = languagesSchema.safeParse(overrideLanguages);
+    if (!parsedOverride.success) {
+      return { ok: false, reasonCode: 'invalid-project-meta' };
+    }
+    const overrideUnique: string[] = [];
+    const overrideLower = new Set<string>();
+    for (const lang of parsedOverride.data) {
+      const lower = lang.toLowerCase();
+      if (!overrideLower.has(lower)) {
+        overrideLower.add(lower);
+        overrideUnique.push(lang);
+      }
+    }
+    // 禁止通过 --languages 省略或隐藏项目已检测到的语言（尤其是 Java）。
+    for (const reqLang of detectedLower) {
+      if (!overrideLower.has(reqLang)) {
+        return { ok: false, reasonCode: 'language-mismatch' };
+      }
+    }
+    effectiveLangs = Object.freeze(overrideUnique);
+  }
+
   let hostSnapshots: readonly HostConfigSnapshot[] | undefined;
   if (obj.hostSnapshots !== undefined) {
     const parsedHosts = z.array(hostConfigSnapshotSchema).safeParse(obj.hostSnapshots);
     if (!parsedHosts.success) return { ok: false, reasonCode: 'invalid-project-meta' };
     hostSnapshots = Object.freeze(parsedHosts.data);
   }
-  return { ok: true, files: obj.files, languages: Object.freeze(uniqueLangs), hostSnapshots };
+  return {
+    ok: true,
+    files: obj.files,
+    languages: effectiveLangs,
+    detectedLanguages: Object.freeze(detectedUnique),
+    hostSnapshots,
+  };
 }
 
 function buildRequiredChecks(
@@ -370,12 +444,13 @@ function computePreviewFingerprint(payload: {
   readonly origin: ActionOrigin;
   readonly fileCount: number;
   readonly languages: readonly string[];
+  readonly detectedLanguages: readonly string[];
   readonly facts: SerenaFacts;
   readonly hostBindings: HostBindingPreview;
   readonly lockStatus: string;
 }): string {
   return createHash('sha256').update(JSON.stringify({
-    v: 1,
+    v: 2,
     canonicalRoot: payload.canonicalRoot,
     rootIdentity: payload.rootIdentity,
     project: payload.project,
@@ -383,6 +458,7 @@ function computePreviewFingerprint(payload: {
     origin: payload.origin,
     fileCount: payload.fileCount,
     languages: payload.languages,
+    detectedLanguages: payload.detectedLanguages,
     facts: {
       rootState: payload.facts.rootState,
       overall: payload.facts.overall,
@@ -398,11 +474,19 @@ function computePreviewFingerprint(payload: {
         host: h.host,
         action: h.action,
         expectedEndpoint: h.expectedEndpoint ?? null,
+        observedTransport: h.observedTransport,
+        observedPort: h.observedPort ?? null,
+        observedEntryDigest: h.observedEntryDigest,
+        replacesLegacyStdio: h.replacesLegacyStdio,
         preservedMcpServers: h.preservedMcpServers,
       })),
       externalHookHosts: payload.hostBindings.externalHookHosts.map(h => ({
         host: h.host,
         action: h.action,
+        expectedEndpoint: h.expectedEndpoint ?? null,
+        observedTransport: h.observedTransport,
+        observedPort: h.observedPort ?? null,
+        observedEntryDigest: h.observedEntryDigest,
         preservedMcpServers: h.preservedMcpServers,
       })),
       hasConflict: payload.hostBindings.hasConflict,
@@ -519,6 +603,7 @@ function makeBlockedPreview(params: {
     isolatedDrill: true,
     realExecutionEnabled: false,
     confirmable: false,
+    previewId: `prv-${randomBytes(16).toString('hex')}`,
     action: params.action,
     origin: params.origin,
     ...(params.canonicalRoot ? { canonicalRoot: params.canonicalRoot } : {}),
@@ -598,6 +683,11 @@ export class SerenaManager {
     }
     const missingSources = collectMissingLockSources(lock);
 
+    // 零磁盘探测前置门禁：CLI 越权白名单直接拒绝，绝不探测任意路径。
+    if ((action === 'exempt-add' || action === 'exempt-remove') && origin !== 'ui') {
+      return { ok: false, reasonCode: 'ui-approval-required', missingSources };
+    }
+
     const access = this.#access;
     if (!access || typeof access.inspectProjectMeta !== 'function' || !access.serena) {
       return { ok: false, reasonCode: 'no-trusted-source', missingSources };
@@ -606,11 +696,30 @@ export class SerenaManager {
     const serena = access.serena;
     const inspectMeta = access.inspectProjectMeta;
     const proposedPort = access.proposedPort;
+    if (proposedPort !== undefined && !portSchema.safeParse(proposedPort).success) {
+      return { ok: false, reasonCode: 'invalid-port', missingSources };
+    }
+
     const {
       selectedRoot, projectId, stateDir, registryFile, exemptionsFile,
       volumeState, sandboxRoot, knownRoots, probeProcess, probeHosts, probeSemantics,
     } = serena;
-    const knownRootsCopy = knownRoots ? [...knownRoots] : undefined;
+    const knownRootsCopy = knownRoots ? Object.freeze([...knownRoots]) : undefined;
+    // 固定不可变受信只读来源快照，确保后续 inspectReadOnly 绝不读取异步期间被篡改的路径。
+    const frozenSerena: SerenaReadOnlyAccess = Object.freeze({
+      selectedRoot,
+      projectId,
+      stateDir,
+      registryFile,
+      ...(exemptionsFile !== undefined ? { exemptionsFile } : {}),
+      ...(volumeState !== undefined ? { volumeState } : {}),
+      ...(sandboxRoot !== undefined ? { sandboxRoot } : {}),
+      ...(knownRootsCopy !== undefined ? { knownRoots: knownRootsCopy } : {}),
+      ...(probeProcess !== undefined ? { probeProcess } : {}),
+      ...(probeHosts !== undefined ? { probeHosts } : {}),
+      ...(probeSemantics !== undefined ? { probeSemantics } : {}),
+    });
+
     const accessUnchanged = () => access.serena === serena
       && access.inspectProjectMeta === inspectMeta
       && access.proposedPort === proposedPort
@@ -626,7 +735,7 @@ export class SerenaManager {
       && serena.probeHosts === probeHosts
       && serena.probeSemantics === probeSemantics;
 
-    const rootCheck = await inspectCanonicalProjectRoot(root, selectedRoot, volumeState);
+    const rootCheck = await inspectCanonicalProjectRoot(root, selectedRoot, volumeState, sandboxRoot);
     if (!rootCheck.ok) {
       return { ok: false, reasonCode: rootCheck.reasonCode, missingSources };
     }
@@ -644,16 +753,20 @@ export class SerenaManager {
     } catch {
       return { ok: false, reasonCode: 'invalid-project-meta', missingSources, canonicalRoot, project };
     }
+    // 读库存前先行核验受信来源未被回调篡改，绝不先读篡改后的路径再报错。
+    if (!accessUnchanged()) {
+      return { ok: false, reasonCode: 'facts-drifted', missingSources, canonicalRoot, project };
+    }
     const metaCheck = parseProjectMeta(rawMeta, canonicalRoot, overrideLanguages);
     if (!metaCheck.ok) {
       return { ok: false, reasonCode: metaCheck.reasonCode, missingSources, canonicalRoot, project };
     }
 
-    const facts = await inspectReadOnly(canonicalRoot, serena);
+    const facts = await inspectReadOnly(canonicalRoot, frozenSerena);
     if (!accessUnchanged()) {
       return { ok: false, reasonCode: 'facts-drifted', missingSources, canonicalRoot, project, fileCount: metaCheck.files, languages: metaCheck.languages, facts };
     }
-    const afterRoot = await inspectCanonicalProjectRoot(root, selectedRoot, volumeState);
+    const afterRoot = await inspectCanonicalProjectRoot(root, selectedRoot, volumeState, sandboxRoot);
     if (!afterRoot.ok) {
       return { ok: false, reasonCode: afterRoot.reasonCode, missingSources, canonicalRoot, project, fileCount: metaCheck.files, languages: metaCheck.languages, facts };
     }
@@ -661,10 +774,7 @@ export class SerenaManager {
       return { ok: false, reasonCode: 'root-changed', missingSources, canonicalRoot, project, fileCount: metaCheck.files, languages: metaCheck.languages, facts };
     }
 
-    const validProposedPort = proposedPort !== undefined && portSchema.safeParse(proposedPort).success
-      ? proposedPort
-      : DEFAULT_PREVIEW_PORT;
-    const portForPreview = facts.admission.port ?? (action === 'register' ? validProposedPort : undefined);
+    const portForPreview = facts.admission.port ?? (action === 'register' ? (proposedPort ?? DEFAULT_PREVIEW_PORT) : undefined);
     const hostBindings = previewBindings({
       project,
       canonicalRoot,
@@ -688,7 +798,8 @@ export class SerenaManager {
       };
     }
 
-    const hasJava = metaCheck.languages.some(l => l.toLowerCase() === 'java');
+    const hasJava = metaCheck.detectedLanguages.some(l => l.toLowerCase() === 'java')
+      || metaCheck.languages.some(l => l.toLowerCase() === 'java');
     const requiredChecks = buildRequiredChecks(action, hasJava);
     const fingerprint = computePreviewFingerprint({
       canonicalRoot,
@@ -698,6 +809,7 @@ export class SerenaManager {
       origin,
       fileCount: metaCheck.files,
       languages: metaCheck.languages,
+      detectedLanguages: metaCheck.detectedLanguages,
       facts,
       hostBindings,
       lockStatus: lock.status,
@@ -763,12 +875,14 @@ export class SerenaManager {
       });
     }
 
+    const previewId = `prv-${randomBytes(16).toString('hex')}`;
     const preview: Preview = Object.freeze({
       readOnly: true,
       mutations: 0,
       isolatedDrill: true,
       realExecutionEnabled: false,
       confirmable: true,
+      previewId,
       action,
       origin,
       canonicalRoot: evaluated.canonicalRoot,
@@ -980,6 +1094,7 @@ export class SerenaManager {
         req.root,
         this.#access.serena.selectedRoot,
         this.#access.serena.volumeState,
+        this.#access.serena.sandboxRoot,
       );
       if (!liveRoot.ok) {
         return reject(liveRoot.reasonCode, '执行前核验目标规范根失败（软链或根无效），已安全中止。', {
@@ -1047,4 +1162,249 @@ export class SerenaManager {
       this.#activeRoots.delete(record.canonicalRoot);
     }
   }
+}
+
+export interface SerenaProjectBinding {
+  readonly projectId: string;
+  readonly rootBindingId: string;
+  readonly root: string;
+  readonly manager: SerenaManager;
+}
+
+const MAX_PENDING_DESKTOP_PREVIEWS = 128;
+const MAX_CONSUMED_DESKTOP_PREVIEWS = 256;
+
+function mapSerenaReasonToDesktopCode(reasonCode: string): DesktopErrorCode {
+  switch (reasonCode) {
+    case 'over-limit':
+      return 'over-limit';
+    case 'not-stopped':
+      return 'not-stopped';
+    case 'concurrent-write':
+      return 'concurrent-write';
+    case 'real-management-disabled':
+      return 'real-management-disabled';
+    case 'cancelled':
+      return 'cancelled';
+    case 'invalid-root':
+    case 'symlink-root-rejected':
+    case 'root-changed':
+      return 'invalid-root';
+    case 'project-mismatch':
+    case 'wrong-root':
+    case 'cross-root-approval':
+    case 'invalid-project-ref':
+      return 'project-mismatch';
+    case 'stale-preview':
+    case 'facts-drifted':
+    case 'approval-replayed':
+      return 'stale-preview';
+    case 'no-trusted-source':
+    case 'unverified-facts':
+    case 'offline-volume':
+      return 'source-unavailable';
+    default:
+      return 'permission-denied';
+  }
+}
+
+/**
+ * 交付层受控桌面适配器：将无真实执行后端的独立 SerenaManager 实例绑定到桌面服务动作，
+ * 与 CLI runNative 共用完全同一套策略与一次性确认签发；
+ * 按独立 previewId 维护有界待确认表与有界已消费环，重复预览、取消或拒绝绝不复活旧批准。
+ */
+export function createSerenaDesktopHandlers(
+  bindings: readonly SerenaProjectBinding[],
+): Pick<DesktopActionHandlers, 'previewSerena' | 'confirmSerena'> {
+  if (!Array.isArray(bindings)) {
+    throw new Error('invalid-serena-bindings');
+  }
+  const byScope = new Map<string, SerenaProjectBinding>();
+  for (const item of bindings) {
+    if (!item || typeof item !== 'object' || !(item.manager instanceof SerenaManager)) {
+      throw new Error('invalid-serena-bindings');
+    }
+    if (!isCanonicalAbsolutePath(item.root) || isForbiddenNonProjectRoot(item.root)) {
+      throw new Error('invalid-serena-bindings');
+    }
+    const expectedBinding = `root-${createHash('sha256').update(item.root).digest('hex')}`;
+    const parsedProj = projectSchema.safeParse({ projectId: item.projectId, rootBindingId: item.rootBindingId });
+    if (!parsedProj.success || item.rootBindingId !== expectedBinding) {
+      throw new Error('invalid-serena-bindings');
+    }
+    const scopeKey = `${item.projectId}::${item.rootBindingId}`;
+    if (byScope.has(scopeKey)) {
+      throw new Error('duplicate-serena-binding');
+    }
+    byScope.set(scopeKey, Object.freeze({ ...item }));
+  }
+
+  interface PendingDesktopPreview {
+    readonly preview: Preview;
+    readonly binding: SerenaProjectBinding;
+    readonly scopeOpKey: string;
+  }
+
+  const pending = new Map<string, PendingDesktopPreview>();
+  const consumedRing: string[] = [];
+  const consumedSet = new Set<string>();
+
+  const recordConsumed = (id: string): void => {
+    if (consumedSet.has(id)) return;
+    consumedSet.add(id);
+    consumedRing.push(id);
+    while (consumedRing.length > MAX_CONSUMED_DESKTOP_PREVIEWS) {
+      const oldest = consumedRing.shift()!;
+      consumedSet.delete(oldest);
+    }
+  };
+
+  return Object.freeze({
+    async previewSerena(params) {
+      const scopeKey = `${params.projectId}::${params.rootBindingId}`;
+      const binding = byScope.get(scopeKey);
+      if (!binding) {
+        return { ok: false, code: 'project-mismatch' };
+      }
+      const preview = await binding.manager.preview(binding.root, { action: params.operation, origin: 'ui' });
+      const proj = preview.project ?? { projectId: binding.projectId, rootBindingId: binding.rootBindingId };
+      if (proj.projectId !== params.projectId || proj.rootBindingId !== params.rootBindingId) {
+        return { ok: false, code: 'project-mismatch' };
+      }
+
+      const scopeOpKey = `${scopeKey}::${params.operation}`;
+      // 同一工作区同动作重新预览时，立即失效之前的未消费活跃预览并记入有界已消费环，绝不复活旧批准。
+      for (const [oldId, oldRec] of pending) {
+        if (oldRec.scopeOpKey === scopeOpKey) {
+          pending.delete(oldId);
+          recordConsumed(oldId);
+        }
+      }
+
+      if (preview.confirmable) {
+        pending.set(preview.previewId, { preview, binding, scopeOpKey });
+        while (pending.size > MAX_PENDING_DESKTOP_PREVIEWS) {
+          const oldestId = pending.keys().next().value!;
+          pending.delete(oldestId);
+          recordConsumed(oldestId);
+        }
+      }
+
+      return {
+        ok: true,
+        data: {
+          previewId: preview.previewId,
+          project: proj,
+          operation: preview.action,
+          previewFingerprint: preview.fingerprint,
+          confirmable: preview.confirmable,
+          isolatedDrill: true,
+          realExecutionEnabled: false,
+          mutations: 0,
+          ...(preview.fileCount !== undefined ? { fileCount: preview.fileCount } : {}),
+          maxFiles: MAX_SERENA_PROJECT_FILES,
+          languages: [...preview.languages],
+          hasJava: preview.hasJava,
+          admissionState: preview.facts.admission.state,
+          desiredState: preview.facts.admission.desiredState ?? 'unknown',
+          processState: preview.facts.process.state,
+          loopbackTrustNotice: preview.loopbackTrustNotice,
+          ...(preview.javaCostNotice ? { javaCostNotice: preview.javaCostNotice } : {}),
+          missingSources: [...preview.missingSources],
+          requiredChecks: preview.requiredChecks.map(c => ({ id: c.id, label: c.label })),
+          hostBindings: [
+            ...(preview.hostBindings?.projectManagedHosts ?? []),
+            ...(preview.hostBindings?.externalHookHosts ?? []),
+          ].map(h => ({
+            host: h.host,
+            management: h.management,
+            action: h.action,
+            preservedMcpCount: h.preservedMcpServers.length,
+          })),
+          whitelistUiOnly: true,
+          reasonCode: preview.reasonCode,
+        },
+      };
+    },
+
+    async confirmSerena(params) {
+      const scopeKey = `${params.projectId}::${params.rootBindingId}`;
+      const binding = byScope.get(scopeKey);
+      if (!binding) {
+        return { ok: false, code: 'project-mismatch' };
+      }
+      const entry = pending.get(params.previewId);
+      if (!entry || consumedSet.has(params.previewId)) {
+        return { ok: false, code: 'stale-preview' };
+      }
+      // 在任何 await 前立即消费该 previewId，杜绝重放与并发竞争。
+      pending.delete(params.previewId);
+      recordConsumed(params.previewId);
+
+      const { preview } = entry;
+      if (
+        !preview.project
+        || preview.project.projectId !== params.projectId
+        || preview.project.rootBindingId !== params.rootBindingId
+        || preview.action !== params.operation
+        || preview.fingerprint !== params.previewFingerprint
+      ) {
+        return { ok: false, code: 'stale-preview' };
+      }
+
+      if (params.decision === 'cancel') {
+        await binding.manager.confirm(preview, { approved: false, cancelled: true });
+        return {
+          ok: true,
+          data: {
+            previewId: params.previewId,
+            project: preview.project,
+            operation: params.operation,
+            previewFingerprint: params.previewFingerprint,
+            outcome: 'cancelled',
+            isolatedDrill: true,
+            realExecutionEnabled: false,
+            realEffectApplied: false,
+            mutations: 0,
+            desiredStatePreserved: true,
+            reasonCode: 'cancelled',
+            notice: '已取消本次 Serena 管理确认，未执行任何变更。',
+          },
+        };
+      }
+
+      const issued = await binding.manager.confirm(preview, {
+        approved: true,
+        acknowledgedChecks: params.acknowledgedChecks,
+      });
+      if (!issued.ok) {
+        return { ok: false, code: mapSerenaReasonToDesktopCode(issued.reasonCode) };
+      }
+
+      const exec = await binding.manager.execute(
+        { kind: params.operation, root: binding.root, project: preview.project, origin: 'ui' },
+        issued.approval,
+      );
+      if (!exec.ok) {
+        return { ok: false, code: mapSerenaReasonToDesktopCode(exec.reasonCode) };
+      }
+      return {
+        ok: true,
+        data: {
+          previewId: params.previewId,
+          project: preview.project,
+          operation: params.operation,
+          previewFingerprint: params.previewFingerprint,
+          outcome: 'drill-validated',
+          isolatedDrill: true,
+          realExecutionEnabled: false,
+          realEffectApplied: false,
+          mutations: 0,
+          desiredStatePreserved: exec.desiredStatePreserved,
+          reasonCode: exec.reasonCode,
+          notice: exec.notice,
+        },
+      };
+    },
+  });
 }

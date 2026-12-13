@@ -258,9 +258,11 @@ type parsedWindowRequest struct {
 	attemptID         string
 	ownerEpoch        int
 	jumpRef           string
+	serenaPreviewID   string
 	serenaOperation   string
 	serenaFingerprint string
 	serenaDecision    string
+	serenaAckChecks   []string
 }
 
 type healthReply struct {
@@ -292,11 +294,14 @@ func (b *Bridge) Call(request []byte) ([]byte, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if parsed.action == actionSerenaConfirm {
-		if err := b.confirmGate().ConsumeBridgePreview(
+		if err := b.confirmGate().VerifyAndConsumeBridgeConfirm(
+			parsed.serenaPreviewID,
 			parsed.projectID,
 			parsed.rootBindingID,
 			parsed.serenaOperation,
 			parsed.serenaFingerprint,
+			parsed.serenaDecision,
+			parsed.serenaAckChecks,
 		); err != nil {
 			return nil, errBridgeRejected
 		}
@@ -315,17 +320,29 @@ func (b *Bridge) Call(request []byte) ([]byte, error) {
 		var envelope struct {
 			OK   bool `json:"ok"`
 			Data struct {
+				PreviewID          string `json:"previewId"`
 				Confirmable        bool   `json:"confirmable"`
 				PreviewFingerprint string `json:"previewFingerprint"`
+				RequiredChecks     []struct {
+					ID string `json:"id"`
+				} `json:"requiredChecks"`
 			} `json:"data"`
 		}
 		if json.Unmarshal(reply, &envelope) == nil && envelope.OK && envelope.Data.Confirmable {
-			b.confirmGate().RegisterBridgePreview(
-				parsed.projectID,
-				parsed.rootBindingID,
-				parsed.serenaOperation,
-				envelope.Data.PreviewFingerprint,
-			)
+			checkIDs := make([]string, 0, len(envelope.Data.RequiredChecks))
+			for _, c := range envelope.Data.RequiredChecks {
+				checkIDs = append(checkIDs, c.ID)
+			}
+			if regErr := b.confirmGate().RegisterBridgePreview(BridgePreviewRecord{
+				PreviewID:      envelope.Data.PreviewID,
+				ProjectID:      parsed.projectID,
+				RootBindingID:  parsed.rootBindingID,
+				Operation:      parsed.serenaOperation,
+				Fingerprint:    envelope.Data.PreviewFingerprint,
+				RequiredChecks: checkIDs,
+			}); regErr != nil {
+				return nil, errServiceUnavailable
+			}
 		}
 	}
 	return reply, nil
@@ -343,6 +360,9 @@ func (b *Bridge) drop() {
 	if b.session != nil {
 		_ = b.session.conn.Close()
 		b.session = nil
+	}
+	if b.serenaConfirm != nil {
+		b.serenaConfirm.ResetBridgePreviews()
 	}
 }
 
@@ -928,7 +948,7 @@ func verifyAndProjectResponse(req parsedWindowRequest, raw json.RawMessage) (jso
 	case actionSerenaPreview:
 		if !hasOnlyAllowedKeys(data,
 			[]string{
-				"project", "operation", "previewFingerprint", "confirmable", "isolatedDrill",
+				"previewId", "project", "operation", "previewFingerprint", "confirmable", "isolatedDrill",
 				"realExecutionEnabled", "mutations", "maxFiles", "languages", "hasJava",
 				"admissionState", "desiredState", "processState", "loopbackTrustNotice",
 				"missingSources", "requiredChecks", "hostBindings", "whitelistUiOnly", "reasonCode",
@@ -936,7 +956,8 @@ func verifyAndProjectResponse(req parsedWindowRequest, raw json.RawMessage) (jso
 			[]string{"fileCount", "javaCostNotice"}) {
 			return nil, false
 		}
-		if jsonString(data["operation"]) != req.serenaOperation ||
+		if !idPattern.MatchString(jsonString(data["previewId"])) ||
+			jsonString(data["operation"]) != req.serenaOperation ||
 			!fingerprintPattern.MatchString(jsonString(data["previewFingerprint"])) ||
 			string(bytes.TrimSpace(data["isolatedDrill"])) != "true" ||
 			string(bytes.TrimSpace(data["realExecutionEnabled"])) != "false" ||
@@ -949,13 +970,45 @@ func verifyAndProjectResponse(req parsedWindowRequest, raw json.RawMessage) (jso
 		if !mutsOK || muts != 0 || !maxFOK || maxF != maxSerenaProjectFiles {
 			return nil, false
 		}
-		confirmable := string(bytes.TrimSpace(data["confirmable"])) == "true"
+		confirmRaw := string(bytes.TrimSpace(data["confirmable"]))
+		if confirmRaw != "true" && confirmRaw != "false" {
+			return nil, false
+		}
+		confirmable := confirmRaw == "true"
+		hasJavaRaw := string(bytes.TrimSpace(data["hasJava"]))
+		if hasJavaRaw != "true" && hasJavaRaw != "false" {
+			return nil, false
+		}
+		hasJava := hasJavaRaw == "true"
+
 		if fcRaw, hasFC := data["fileCount"]; hasFC && string(bytes.TrimSpace(fcRaw)) != "null" {
 			fc, fcOK := jsonInt(fcRaw)
 			if !fcOK || fc < 0 || (confirmable && fc > maxSerenaProjectFiles) {
 				return nil, false
 			}
+		} else if confirmable {
+			return nil, false
 		}
+
+		var langs []string
+		if json.Unmarshal(data["languages"], &langs) != nil {
+			return nil, false
+		}
+		for _, lang := range langs {
+			if !serenaLangPattern.MatchString(lang) {
+				return nil, false
+			}
+		}
+
+		admissionState := jsonString(data["admissionState"])
+		desiredState := jsonString(data["desiredState"])
+		processState := jsonString(data["processState"])
+		_, isConflictAdm := conflictAdmissionStates[admissionState]
+		if (!validAdmissionStates[admissionState] && !isConflictAdm) ||
+			!allowedDesiredState[desiredState] || !allowedProcessState[processState] {
+			return nil, false
+		}
+
 		if bytes.Contains(data["loopbackTrustNotice"], []byte("/Users/")) {
 			return nil, false
 		}
@@ -970,46 +1023,95 @@ func verifyAndProjectResponse(req parsedWindowRequest, raw json.RawMessage) (jso
 		if json.Unmarshal(data["requiredChecks"], &checks) != nil {
 			return nil, false
 		}
-		if confirmable && len(checks) == 0 {
-			return nil, false
-		}
+		checkIDs := make([]string, 0, len(checks))
 		for _, c := range checks {
-			if !hasKeys(c, "id", "label") || !idPattern.MatchString(jsonString(c["id"])) || jsonString(c["label"]) == "" || bytes.Contains(c["label"], []byte("/Users/")) {
+			cid := jsonString(c["id"])
+			if !hasKeys(c, "id", "label") || !idPattern.MatchString(cid) || jsonString(c["label"]) == "" || bytes.Contains(c["label"], []byte("/Users/")) {
 				return nil, false
 			}
+			checkIDs = append(checkIDs, cid)
 		}
 		var hosts []map[string]json.RawMessage
 		if json.Unmarshal(data["hostBindings"], &hosts) != nil {
 			return nil, false
 		}
+		seenHosts := make(map[string]bool, len(hosts))
 		for _, h := range hosts {
 			if !hasKeys(h, "host", "management", "action", "preservedMcpCount") {
 				return nil, false
 			}
+			hostName := jsonString(h["host"])
+			mgmt := jsonString(h["management"])
+			act := jsonString(h["action"])
 			preserved, okPres := jsonInt(h["preservedMcpCount"])
-			if !allowedSerenaHosts[jsonString(h["host"])] || !allowedSerenaHostManages[jsonString(h["management"])] ||
-				!allowedSerenaHostActions[jsonString(h["action"])] || !okPres || preserved < 0 {
+			if !allowedSerenaHosts[hostName] || !allowedSerenaHostManages[mgmt] ||
+				!allowedSerenaHostActions[act] || !okPres || preserved < 0 {
+				return nil, false
+			}
+			if confirmable {
+				if seenHosts[hostName] || act == "blocked" {
+					return nil, false
+				}
+				if hostName == "agy" && (mgmt != "external-hook" || act != "external-hook-managed") {
+					return nil, false
+				}
+				if serenaProjectHosts[hostName] && mgmt != "project-file" {
+					return nil, false
+				}
+			}
+			seenHosts[hostName] = true
+		}
+
+		if confirmable {
+			if len(langs) == 0 || hasJava != hasJavaLanguage(langs) {
+				return nil, false
+			}
+			if hasJava && jsonString(data["javaCostNotice"]) == "" {
+				return nil, false
+			}
+			if validateOperationStateMatrix(req.serenaOperation, admissionState, desiredState, processState) != "" {
+				return nil, false
+			}
+			if !exactChecksMatch(requiredConfirmChecksFor(req.serenaOperation, hasJava), checkIDs) {
+				return nil, false
+			}
+			if len(seenHosts) != 6 {
 				return nil, false
 			}
 		}
 	case actionSerenaConfirm:
 		if !hasKeys(data,
-			"project", "operation", "previewFingerprint", "outcome", "isolatedDrill",
+			"previewId", "project", "operation", "previewFingerprint", "outcome", "isolatedDrill",
 			"realExecutionEnabled", "realEffectApplied", "mutations", "desiredStatePreserved",
 			"reasonCode", "notice") {
 			return nil, false
 		}
 		outcome := jsonString(data["outcome"])
+		reason := jsonString(data["reasonCode"])
+		preservedRaw := string(bytes.TrimSpace(data["desiredStatePreserved"]))
+		if preservedRaw != "true" && preservedRaw != "false" {
+			return nil, false
+		}
+		preserved := preservedRaw == "true"
 		muts, mutsOK := jsonInt(data["mutations"])
-		if jsonString(data["operation"]) != req.serenaOperation ||
+		if jsonString(data["previewId"]) != req.serenaPreviewID ||
+			jsonString(data["operation"]) != req.serenaOperation ||
 			jsonString(data["previewFingerprint"]) != req.serenaFingerprint ||
 			!allowedSerenaOutcomes[outcome] ||
-			(req.serenaDecision == "cancel" && outcome != "cancelled") ||
 			string(bytes.TrimSpace(data["isolatedDrill"])) != "true" ||
 			string(bytes.TrimSpace(data["realExecutionEnabled"])) != "false" ||
 			string(bytes.TrimSpace(data["realEffectApplied"])) != "false" ||
 			!mutsOK || muts != 0 || jsonString(data["notice"]) == "" || bytes.Contains(data["notice"], []byte("/Users/")) {
 			return nil, false
+		}
+		if req.serenaDecision == "cancel" {
+			if outcome != "cancelled" || reason != "cancelled" || !preserved {
+				return nil, false
+			}
+		} else if outcome == "drill-validated" {
+			if !preserved || reason != "isolated-drill-only" {
+				return nil, false
+			}
 		}
 	default:
 		return nil, false
@@ -1056,9 +1158,11 @@ func parseWindowRequest(raw []byte) (parsedWindowRequest, error) {
 		reqAttemptID      string
 		reqOwnerEpoch     int
 		reqJumpRef        string
+		reqSerenaPID      string
 		reqSerenaOp       string
 		reqSerenaFP       string
 		reqSerenaDecision string
+		reqSerenaChecks   []string
 	)
 
 	requireProject := func() bool {
@@ -1223,14 +1327,15 @@ func parseWindowRequest(raw []byte) (parsedWindowRequest, error) {
 			Operation     string `json:"operation"`
 		}{projectID, rootBindingID, reqSerenaOp}
 	case actionSerenaConfirm:
-		if !hasKeys(params, "projectId", "rootBindingId", "operation", "previewFingerprint", "decision", "acknowledgedChecks") || !requireProject() {
+		if !hasKeys(params, "projectId", "rootBindingId", "previewId", "operation", "previewFingerprint", "decision", "acknowledgedChecks") || !requireProject() {
 			return parsedWindowRequest{}, errBridgeRejected
 		}
+		reqSerenaPID = jsonString(params["previewId"])
 		reqSerenaOp = jsonString(params["operation"])
 		reqSerenaFP = jsonString(params["previewFingerprint"])
 		reqSerenaDecision = jsonString(params["decision"])
 		var checks []string
-		if !allowedSerenaOperations[reqSerenaOp] || !fingerprintPattern.MatchString(reqSerenaFP) ||
+		if !idPattern.MatchString(reqSerenaPID) || !allowedSerenaOperations[reqSerenaOp] || !fingerprintPattern.MatchString(reqSerenaFP) ||
 			!allowedSerenaDecisions[reqSerenaDecision] || json.Unmarshal(params["acknowledgedChecks"], &checks) != nil || len(checks) > 16 {
 			return parsedWindowRequest{}, errBridgeRejected
 		}
@@ -1242,14 +1347,16 @@ func parseWindowRequest(raw []byte) (parsedWindowRequest, error) {
 		if checks == nil {
 			checks = []string{}
 		}
+		reqSerenaChecks = checks
 		canonicalParams = struct {
 			ProjectID          string   `json:"projectId"`
 			RootBindingID      string   `json:"rootBindingId"`
+			PreviewID          string   `json:"previewId"`
 			Operation          string   `json:"operation"`
 			PreviewFingerprint string   `json:"previewFingerprint"`
 			Decision           string   `json:"decision"`
 			AcknowledgedChecks []string `json:"acknowledgedChecks"`
-		}{projectID, rootBindingID, reqSerenaOp, reqSerenaFP, reqSerenaDecision, checks}
+		}{projectID, rootBindingID, reqSerenaPID, reqSerenaOp, reqSerenaFP, reqSerenaDecision, checks}
 	default:
 		return parsedWindowRequest{}, errBridgeRejected
 	}
@@ -1273,8 +1380,10 @@ func parseWindowRequest(raw []byte) (parsedWindowRequest, error) {
 		attemptID:         reqAttemptID,
 		ownerEpoch:        reqOwnerEpoch,
 		jumpRef:           reqJumpRef,
+		serenaPreviewID:   reqSerenaPID,
 		serenaOperation:   reqSerenaOp,
 		serenaFingerprint: reqSerenaFP,
 		serenaDecision:    reqSerenaDecision,
+		serenaAckChecks:   reqSerenaChecks,
 	}, nil
 }

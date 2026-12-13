@@ -32,6 +32,208 @@ function missingSourceLabel(key) {
     : key;
 }
 
+const DEMO_MISSING_SOURCES = Object.freeze([
+  'managementSource', 'python313', 'serena', 'certificates', 'arm64Dependencies', 'hostCompatibility',
+]);
+const DEMO_LOOPBACK_NOTICE = '可信本机模式（仅合成演练样例）：仅监听 127.0.0.1 回环，无 Bearer 网关，非多用户隔离。';
+const DEMO_JAVA_NOTICE = '检测到 Java 语言（合成样例）：JDTLS 内存占用较高，请确认本机内存余量。';
+
+/**
+ * 为本地演练模式计算确定性 64 位十六进制摘要（仅用于无外部依赖的前端合成样例，不接触真实服务）。
+ * @param {string} seed
+ * @returns {string}
+ */
+function demoHex64(seed) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  let h3 = 0x85ebca6b;
+  let h4 = 0xc2b2ae35;
+  for (let i = 0; i < seed.length; i++) {
+    const ch = seed.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b) >>> 0;
+    h3 = Math.imul(h3 ^ (ch * 31 + i), 0xc2b2ae35) >>> 0;
+    h4 = Math.imul(h4 ^ (ch + 17 * i), 0x27d4eb2d) >>> 0;
+  }
+  const part = (/** @type {number} */ n) => n.toString(16).padStart(8, '0');
+  return `${part(h1)}${part(h2)}${part(h3)}${part(h4)}${part(h1 ^ h3)}${part(h2 ^ h4)}${part((h1 + h2) >>> 0)}${part((h3 + h4) >>> 0)}`;
+}
+
+/**
+ * 与 SerenaManager / ConfirmAction 同口径的本地演练策略评估：
+ * 绝不对未登记或未证实停止的合成样例放行不适用动作，确保白名单与 Java 成本核对项完整匹配。
+ * @param {any} snap
+ * @param {string} operation
+ * @param {number} seq
+ * @returns {any}
+ */
+export function evaluateDemoSerenaPreview(snap, operation, seq) {
+  const proj = { projectId: snap.project.projectId, rootBindingId: snap.project.rootBindingId };
+  const fact = snap.serenaDemoFact ?? {
+    admissionState: 'unregistered',
+    desiredState: 'unknown',
+    processState: 'unverified',
+    fileCount: 42,
+    languages: ['typescript', 'java'],
+  };
+  const languages = Array.isArray(fact.languages) ? [...fact.languages] : ['typescript', 'java'];
+  const hasJava = languages.some((/** @type {any} */ l) => typeof l === 'string' && l.toLowerCase() === 'java');
+  const fileCount = typeof fact.fileCount === 'number' ? fact.fileCount : 42;
+  const admissionState = String(fact.admissionState ?? 'unregistered');
+  const desiredState = String(fact.desiredState ?? 'unknown');
+  const processState = String(fact.processState ?? 'unverified');
+
+  const blockReason = (() => {
+    if (!Number.isSafeInteger(fileCount) || fileCount < 0) return 'invalid-file-count';
+    if (fileCount > 30000) return 'over-limit';
+    if (desiredState === 'stopped' && processState === 'running') return 'desired-state-conflict';
+    switch (operation) {
+      case 'register':
+      case 'exempt-add':
+        if (admissionState === 'registered') return 'already-registered';
+        if (admissionState === 'exempted') return 'already-exempted';
+        if (admissionState !== 'unregistered') return 'unverified-facts';
+        return null;
+      case 'start':
+      case 'stop':
+      case 'restart':
+        if (admissionState !== 'registered') return 'not-registered';
+        if (processState !== 'running' && processState !== 'stopped') return 'unverified-facts';
+        return null;
+      case 'reconcile-hosts':
+        return admissionState !== 'registered' ? 'not-registered' : null;
+      case 'unregister':
+        if (admissionState !== 'registered') return 'not-registered';
+        if (desiredState !== 'stopped' || processState !== 'stopped') return 'not-stopped';
+        return null;
+      case 'exempt-remove':
+        return admissionState !== 'exempted' ? 'not-exempted' : null;
+      default:
+        return 'invalid-action';
+    }
+  })();
+
+  const confirmable = blockReason === null;
+  const requiredChecks = confirmable
+    ? [
+        { id: 'loopback-trust', label: '确认已知晓本机回环信任边界（仅 127.0.0.1，无 Bearer 网关，非多用户隔离）' },
+        { id: 'isolated-drill', label: '确认本次仅为本地合成演练（无真实写入、无外部连接）' },
+        { id: 'host-boundary', label: '确认仅针对当前样例工作区，区分五类项目内配置与 Antigravity 外部 Hook 且保留无关 MCP' },
+        ...(hasJava ? [{ id: 'java-memory-cost', label: '确认已知晓 Java 项目 JDTLS 内存占用成本' }] : []),
+        ...(operation === 'exempt-add' || operation === 'exempt-remove'
+          ? [{ id: 'whitelist-ui-boundary', label: '确认白名单仅由受权 UI 逐项确认展示边界（CLI 不可越权，且本次不真实写入）' }]
+          : []),
+        ...(operation === 'unregister'
+          ? [{ id: 'stopped-before-unregister', label: '确认服务已停止且保留停用意图后再执行受控注销演练' }]
+          : []),
+      ]
+    : [];
+
+  const hostAction = !confirmable
+    ? 'blocked'
+    : (operation === 'stop' || operation === 'exempt-add' || operation === 'exempt-remove'
+        ? 'no-change'
+        : (operation === 'unregister' ? 'remove-serena' : 'set-http'));
+  const hostBindings = [
+    { host: 'claude', management: 'project-file', action: hostAction, preservedMcpCount: 1 },
+    { host: 'cursor', management: 'project-file', action: hostAction, preservedMcpCount: 1 },
+    { host: 'codex', management: 'project-file', action: hostAction, preservedMcpCount: 1 },
+    { host: 'kiro', management: 'project-file', action: hostAction, preservedMcpCount: 0 },
+    { host: 'pi', management: 'project-file', action: hostAction, preservedMcpCount: 0 },
+    { host: 'agy', management: 'external-hook', action: confirmable ? 'external-hook-managed' : 'blocked', preservedMcpCount: 1 },
+  ];
+
+  const fp = demoHex64(JSON.stringify({
+    proj, operation, fileCount, languages, admissionState, desiredState, processState, confirmable, blockReason,
+  }));
+
+  return Object.assign({
+    previewId: `demo-prv-${seq}-${fp.slice(0, 12)}`,
+    project: proj,
+    operation,
+    previewFingerprint: fp,
+    confirmable,
+    isolatedDrill: true,
+    realExecutionEnabled: false,
+    mutations: 0,
+    fileCount,
+    maxFiles: 30000,
+    languages,
+    hasJava,
+    admissionState,
+    desiredState,
+    processState,
+    loopbackTrustNotice: DEMO_LOOPBACK_NOTICE,
+    missingSources: [...DEMO_MISSING_SOURCES],
+    requiredChecks,
+    hostBindings,
+    whitelistUiOnly: true,
+    reasonCode: confirmable ? 'preview-ready' : blockReason,
+  }, hasJava ? { javaCostNotice: DEMO_JAVA_NOTICE } : {});
+}
+
+/**
+ * 与受控门禁一致校验本地演练确认决策，绝不无条件自报通过。
+ * @param {any} preview
+ * @param {'approve' | 'cancel'} decision
+ * @param {readonly string[]} acknowledgedChecks
+ * @returns {any}
+ */
+export function validateDemoSerenaConfirm(preview, decision, acknowledgedChecks) {
+  if (decision === 'cancel') {
+    return {
+      previewId: preview.previewId,
+      project: preview.project,
+      operation: preview.operation,
+      previewFingerprint: preview.previewFingerprint,
+      outcome: 'cancelled',
+      isolatedDrill: true,
+      realExecutionEnabled: false,
+      realEffectApplied: false,
+      mutations: 0,
+      desiredStatePreserved: true,
+      reasonCode: 'cancelled',
+      notice: '隔离演练样例：已取消确认，未发生任何变更。',
+    };
+  }
+  const reqIds = Array.isArray(preview.requiredChecks) ? preview.requiredChecks.map((/** @type {any} */ c) => c.id) : [];
+  const ackSet = new Set(Array.isArray(acknowledgedChecks) ? acknowledgedChecks : []);
+  const exactMatch = preview.confirmable === true
+    && reqIds.length > 0
+    && ackSet.size === reqIds.length
+    && reqIds.every((/** @type {string} */ id) => ackSet.has(id));
+  if (!exactMatch) {
+    return {
+      previewId: preview.previewId,
+      project: preview.project,
+      operation: preview.operation,
+      previewFingerprint: preview.previewFingerprint,
+      outcome: 'rejected',
+      isolatedDrill: true,
+      realExecutionEnabled: false,
+      realEffectApplied: false,
+      mutations: 0,
+      desiredStatePreserved: true,
+      reasonCode: preview.confirmable ? 'permission-denied' : (preview.reasonCode || 'permission-denied'),
+      notice: `隔离演练已按策略安全拒绝（${preview.confirmable ? 'permission-denied' : preview.reasonCode}），未发生任何变更。`,
+    };
+  }
+  return {
+    previewId: preview.previewId,
+    project: preview.project,
+    operation: preview.operation,
+    previewFingerprint: preview.previewFingerprint,
+    outcome: 'drill-validated',
+    isolatedDrill: true,
+    realExecutionEnabled: false,
+    realEffectApplied: false,
+    mutations: 0,
+    desiredStatePreserved: true,
+    reasonCode: 'isolated-drill-only',
+    notice: `隔离演练样例通过策略校验（动作 ${preview.operation}，未真实执行，零写入，停用意图保留）。`,
+  };
+}
+
 /**
  * @param {any} container
  * @param {any} state

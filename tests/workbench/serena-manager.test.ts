@@ -14,7 +14,7 @@ import { runNative } from '../../src/workbench/serena/cli.js';
 import { previewBindings, type HostConfigSnapshot } from '../../src/workbench/serena/hosts.js';
 import type { SerenaReadOnlyAccess } from '../../src/workbench/serena/inventory.js';
 import {
-  MAX_SERENA_PROJECT_FILES,
+  createSerenaDesktopHandlers,
   SerenaManager,
   type Preview,
   type SerenaManagerAccess,
@@ -333,40 +333,6 @@ async function createSocketBridge(home: string, socketPath: string): Promise<{
   };
 }
 
-function projectToServicePreview(preview: Preview) {
-  return {
-    project: preview.project!,
-    operation: preview.action,
-    previewFingerprint: preview.fingerprint,
-    confirmable: preview.confirmable,
-    isolatedDrill: true as const,
-    realExecutionEnabled: false as const,
-    mutations: 0 as const,
-    ...(preview.fileCount !== undefined ? { fileCount: preview.fileCount } : {}),
-    maxFiles: MAX_SERENA_PROJECT_FILES,
-    languages: [...preview.languages],
-    hasJava: preview.hasJava,
-    admissionState: preview.facts.admission.state,
-    desiredState: preview.facts.admission.desiredState ?? 'unknown',
-    processState: preview.facts.process.state,
-    loopbackTrustNotice: preview.loopbackTrustNotice,
-    ...(preview.javaCostNotice ? { javaCostNotice: preview.javaCostNotice } : {}),
-    missingSources: [...preview.missingSources],
-    requiredChecks: preview.requiredChecks.map(c => ({ id: c.id, label: c.label })),
-    hostBindings: [
-      ...(preview.hostBindings?.projectManagedHosts ?? []),
-      ...(preview.hostBindings?.externalHookHosts ?? []),
-    ].map(h => ({
-      host: h.host,
-      management: h.management,
-      action: h.action,
-      preservedMcpCount: h.preservedMcpServers.length,
-    })),
-    whitelistUiOnly: true as const,
-    reasonCode: preview.reasonCode,
-  };
-}
-
 describe('confirmedRoot', () => {
   it('真实 Go 子进程执行 TestStalePreview 全部子测试均通过', () => {
     const minimum = `-mmacosx-version-min=${LOCK.minimumSystemVersion}`;
@@ -399,6 +365,9 @@ describe('confirmedRoot', () => {
       '未停或状态未知禁止注销且停用意图保留',
       '白名单仅限受权UI与禁止解锁真实执行',
       'Bridge层serena.preview到serena.confirm防未预览伪造重放与跨项目',
+      'D3返工：原生校验拒绝未登记start与未知登记态及矛盾状态',
+      'D3返工：相同事实再次预览不复活旧确认且已消费记录有界',
+      'D3返工：Bridge核验精确必勾项拒绝矛盾投影假成功与重复预览重连不复活',
     ]) {
       expect(result.stdout).toContain(`--- PASS: TestStalePreview/${sub} (`);
     }
@@ -914,10 +883,6 @@ describe('confirmedRoot', () => {
 
     const sharedMgrA = makeMgr(rootA, 'proj-ui-a', 200, ['typescript', 'java']);
     const sharedMgrB = makeMgr(rootB, 'proj-ui-b', 40, ['typescript']);
-    const managers = new Map<string, { root: string; manager: SerenaManager }>([
-      ['proj-ui-a', { root: rootA, manager: sharedMgrA }],
-      ['proj-ui-b', { root: rootB, manager: sharedMgrB }],
-    ]);
 
     // 1. CLI 走同一 sharedMgrA：preview 成功、白名单越权拒绝、无逐项确认 --confirm 拒绝、危险参数拒绝、完整确认演练通过
     const outLines: string[] = [];
@@ -1024,10 +989,13 @@ describe('confirmedRoot', () => {
       await defaultSvc.close();
     }
 
-    // 3. 完整受控桌面服务 + 轻 DOM UI（共享同一 sharedMgrA / sharedMgrB 实例）
+    // 3. 完整受控桌面服务 + 轻 DOM UI（交付模块 createSerenaDesktopHandlers 与 CLI 共享同一 sharedMgrA / sharedMgrB 实例）
     const rootBindingA = `root-${createHash('sha256').update(rootA).digest('hex')}`;
     const rootBindingB = `root-${createHash('sha256').update(rootB).digest('hex')}`;
-    const previewsByFp = new Map<string, { preview: Preview; manager: SerenaManager; root: string }>();
+    const deliveredSerenaHandlers = createSerenaDesktopHandlers([
+      { projectId: 'proj-ui-a', rootBindingId: rootBindingA, root: rootA, manager: sharedMgrA },
+      { projectId: 'proj-ui-b', rootBindingId: rootBindingB, root: rootB, manager: sharedMgrB },
+    ]);
     let holdPreviewA = false;
     const slowPreviewControl: { release: (() => void) | null } = { release: null };
 
@@ -1064,77 +1032,13 @@ describe('confirmedRoot', () => {
           };
         },
         async previewSerena(params) {
-          const entry = managers.get(params.projectId);
-          if (!entry) return { ok: false, code: 'project-mismatch' };
           if (params.projectId === 'proj-ui-a' && holdPreviewA) {
             holdPreviewA = false;
             await new Promise<void>(resolve => { slowPreviewControl.release = resolve; });
           }
-          const preview = await entry.manager.preview(entry.root, { action: params.operation, origin: 'ui' });
-          if (!preview.project || preview.project.rootBindingId !== params.rootBindingId) {
-            return { ok: false, code: 'project-mismatch' };
-          }
-          previewsByFp.set(preview.fingerprint, { preview, manager: entry.manager, root: entry.root });
-          return { ok: true, data: projectToServicePreview(preview) };
+          return deliveredSerenaHandlers.previewSerena!(params);
         },
-        async confirmSerena(params) {
-          const rec = previewsByFp.get(params.previewFingerprint);
-          if (!rec || !rec.preview.project || rec.preview.project.projectId !== params.projectId
-            || rec.preview.project.rootBindingId !== params.rootBindingId) {
-            return { ok: false, code: 'stale-preview' };
-          }
-          if (params.decision === 'cancel') {
-            await rec.manager.confirm(rec.preview, { approved: false, cancelled: true });
-            previewsByFp.delete(params.previewFingerprint);
-            return {
-              ok: true,
-              data: {
-                project: rec.preview.project,
-                operation: params.operation,
-                previewFingerprint: params.previewFingerprint,
-                outcome: 'cancelled',
-                isolatedDrill: true,
-                realExecutionEnabled: false,
-                realEffectApplied: false,
-                mutations: 0,
-                desiredStatePreserved: true,
-                reasonCode: 'cancelled',
-                notice: '已取消本次 Serena 管理确认，未执行任何变更。',
-              },
-            };
-          }
-          const issued = await rec.manager.confirm(rec.preview, {
-            approved: true,
-            acknowledgedChecks: params.acknowledgedChecks,
-          });
-          if (!issued.ok) {
-            return { ok: false, code: issued.reasonCode === 'stale-preview' ? 'stale-preview' : 'permission-denied' };
-          }
-          const exec = await rec.manager.execute(
-            { kind: params.operation, root: rec.root, project: rec.preview.project, origin: 'ui' },
-            issued.approval,
-          );
-          previewsByFp.delete(params.previewFingerprint);
-          if (!exec.ok) {
-            return { ok: false, code: exec.reasonCode === 'not-stopped' ? 'not-stopped' : 'stale-preview' };
-          }
-          return {
-            ok: true,
-            data: {
-              project: rec.preview.project,
-              operation: params.operation,
-              previewFingerprint: params.previewFingerprint,
-              outcome: 'drill-validated',
-              isolatedDrill: true,
-              realExecutionEnabled: false,
-              realEffectApplied: false,
-              mutations: 0,
-              desiredStatePreserved: exec.desiredStatePreserved,
-              reasonCode: exec.reasonCode,
-              notice: exec.notice,
-            },
-          };
-        },
+        confirmSerena: deliveredSerenaHandlers.confirmSerena,
       },
     });
 
@@ -1240,4 +1144,623 @@ describe('confirmedRoot', () => {
       await svc.close();
     }
   }, 60_000);
+
+  it('D3缺口1：交付适配与演练 UI/CLI/真实隔离服务同事实对照（不适用动作阻断、白名单带专属核对项）', async () => {
+    // 1. 演练 demo UI 遵循策略且不调用真实服务
+    let demoRealCalls = 0;
+    const demoDoc = new LightDocument();
+    const demoRoot = demoDoc.createElement('div');
+    await mount(demoRoot, async payload => {
+      const req = JSON.parse(Buffer.from(payload, 'base64').toString('utf8')) as { requestId: string; action: string };
+      if (req.action !== 'health') demoRealCalls++;
+      return Buffer.from(JSON.stringify({ version: IPC_VERSION, requestId: req.requestId, ok: true })).toString('base64');
+    });
+    demoRoot.querySelector('button[data-action="toggle-demo"]')!.click();
+    demoRoot.querySelector('[role="tab"][data-view="serena"]')!.click();
+    await flushUi();
+    // 合成未登记样例点 unregister / start / stop / exempt-remove：必须明确阻断，不允许出现批准按钮或自报通过
+    for (const blockedOp of ['unregister', 'start', 'stop', 'exempt-remove'] as const) {
+      demoRoot.querySelector(`button[data-serena-op="${blockedOp}"]`)!.click();
+      await flushUi();
+      expect(demoRoot.querySelector('[data-serena-confirmable="false"]')).not.toBeNull();
+      expect(demoRoot.querySelector('button[data-action="serena.confirm-approve"]')).toBeNull();
+    }
+    // 合成样例点 exempt-add：必须同时带白名单专属核对项 whitelist-ui-boundary 与 Java 内存成本项 java-memory-cost
+    demoRoot.querySelector('button[data-serena-op="exempt-add"]')!.click();
+    await flushUi();
+    expect(demoRoot.querySelector('[data-serena-confirmable="true"]')).not.toBeNull();
+    expect(demoRoot.querySelector('input[data-confirm-serena="whitelist-ui-boundary"]')).not.toBeNull();
+    expect(demoRoot.querySelector('input[data-confirm-serena="java-memory-cost"]')).not.toBeNull();
+    // 正例取消依然可用
+    demoRoot.querySelector('button[data-action="serena.confirm-cancel"]')!.click();
+    await flushUi();
+    expect(demoRoot.querySelector('[data-serena-outcome="cancelled"]')).not.toBeNull();
+    // 合成正例 register 逐项勾选后演练通过，且全程零真实服务调用
+    demoRoot.querySelector('button[data-serena-op="register"]')!.click();
+    await flushUi();
+    for (const cb of demoRoot.querySelectorAll('input[data-confirm-serena]')) cb.click();
+    demoRoot.querySelector('button[data-action="serena.confirm-approve"]')!.click();
+    await flushUi();
+    expect(demoRoot.querySelector('[data-serena-outcome="drill-validated"]')).not.toBeNull();
+    expect(demoRealCalls).toBe(0);
+
+    // 2. 同一隔离项目在「未登记」「已登记运行中」「已登记已停用」三种状态下，CLI / 交付层桌面服务 / 真实挂载 UI 策略完全一致
+    const sandbox = await scratchDir('baton-t20-parity-');
+    const stateDir = join(sandbox, 'state');
+    const dataDir = join(sandbox, 'data');
+    const homeDir = join(sandbox, 'home');
+    await fs.mkdir(stateDir, { recursive: true, mode: 0o700 });
+    await fs.mkdir(dataDir, { recursive: true, mode: 0o700 });
+    await fs.mkdir(homeDir, { recursive: true, mode: 0o700 });
+    const regFile = join(stateDir, 'registry.json');
+    const projRoot = await createFakeProject(sandbox, 'proj-parity', 'git-dir');
+    const projBinding = `root-${createHash('sha256').update(projRoot).digest('hex')}`;
+
+    let procState: 'running' | 'stopped' | 'unknown' = 'unknown';
+    const parityMgr = new SerenaManager({
+      serena: {
+        selectedRoot: projRoot,
+        projectId: 'proj-parity',
+        stateDir,
+        registryFile: regFile,
+        sandboxRoot: sandbox,
+        async probeProcess() {
+          return { root: projRoot, port: 39261, state: procState };
+        },
+        async probeHosts() {
+          return [{ host: 'claude', root: projRoot, state: 'connected', configuredPort: 39261 }];
+        },
+        async probeSemantics() {
+          return { root: projRoot, port: 39261, status: procState === 'running' ? 'available' : 'unavailable', matched: procState === 'running' };
+        },
+      },
+      async inspectProjectMeta(r: string) {
+        return { root: r, files: 64, languages: ['typescript', 'java'], hostSnapshots: makeHostSnapshots(r, 39261) };
+      },
+      proposedPort: 39261,
+    });
+    const delivered = createSerenaDesktopHandlers([
+      { projectId: 'proj-parity', rootBindingId: projBinding, root: projRoot, manager: parityMgr },
+    ]);
+    const paritySvc = await serveWorkbench(homeDir, {}, {
+      desktop: {
+        async workbenchState(params) {
+          return {
+            ok: true,
+            data: {
+              mode: 'real',
+              project: { projectId: params.projectId, rootBindingId: params.rootBindingId },
+              projects: [{ projectId: 'proj-parity', rootBindingId: projBinding, label: '同事实对照项目' }],
+              configured: false,
+              workflow: { state: 'not-integrated', actionable: false, reasonCode: 'workflow-not-connected' },
+              readiness: {
+                state: 'checked',
+                files: 64,
+                graph: 'queryable',
+                workflow: 'unverified',
+                tools: [{ id: 'graphifyy', state: 'available', required: true }],
+                blockers: [],
+              },
+              templates: [],
+              inventory: { state: 'disconnected', guidance: 'install-or-open-magpie' },
+              serena: { managedBy: 'independent', state: 'unverified' },
+              board: [],
+            },
+          };
+        },
+        ...delivered,
+      },
+    });
+    const parityClient = await createSocketBridge(homeDir, paritySvc.socketPath);
+    try {
+      const uiDoc = new LightDocument();
+      const uiRoot = uiDoc.createElement('div');
+      await mount(uiRoot, parityClient.call, {
+        initialProjects: [{ projectId: 'proj-parity', rootBindingId: projBinding, label: '同事实对照项目' }],
+      });
+      uiRoot.querySelector('[role="tab"][data-view="serena"]')!.click();
+      await flushUi();
+
+      const callServicePreview = async (operation: string) => {
+        const req = Buffer.from(JSON.stringify({
+          version: IPC_VERSION,
+          requestId: randomUUID(),
+          action: 'serena.preview',
+          params: { projectId: 'proj-parity', rootBindingId: projBinding, operation },
+        })).toString('base64');
+        return JSON.parse(Buffer.from(await parityClient.call(req), 'base64').toString('utf8')) as {
+          ok: boolean;
+          data?: { confirmable: boolean; reasonCode: string; previewId: string; previewFingerprint: string; requiredChecks: Array<{ id: string }> };
+        };
+      };
+
+      const callCliPreview = async (operation: string) => {
+        const out: string[] = [];
+        const err: string[] = [];
+        const code = await runNative(['preview', '--root', projRoot, '--action', operation, '--json'], {
+          manager: parityMgr,
+          stdout: line => out.push(line),
+          stderr: line => err.push(line),
+        });
+        return { code, json: out.length > 0 ? JSON.parse(out.join('\n')) as Preview : null, err: err.join('\n') };
+      };
+
+      const assertParity = (
+        cli: { code: number; json: Preview | null; err: string },
+        svc: { ok: boolean; data?: { confirmable: boolean; reasonCode: string } },
+        expectedConfirmable: boolean,
+        expectedReason: string,
+      ) => {
+        if (expectedConfirmable) {
+          expect(cli.code).toBe(0);
+          expect(cli.json?.confirmable).toBe(true);
+          expect(cli.json?.reasonCode).toBe(expectedReason);
+        } else {
+          expect(cli.code).toBe(3);
+          expect(cli.err).toContain(`${expectedReason}:`);
+        }
+        expect(svc.ok).toBe(true);
+        expect(svc.data?.confirmable).toBe(expectedConfirmable);
+        expect(svc.data?.reasonCode).toBe(expectedReason);
+        expect(uiRoot.querySelector(`[data-serena-confirmable="${String(expectedConfirmable)}"]`)).not.toBeNull();
+        if (!expectedConfirmable) {
+          expect(uiRoot.textContent).toContain(expectedReason);
+          expect(uiRoot.querySelector('button[data-action="serena.confirm-approve"]')).toBeNull();
+        }
+      };
+
+      // 2a. 未登记态：register 允许；unregister/start 阻断 not-registered；exempt-add 仅 UI/服务允许而 CLI 拒 ui-approval-required
+      await writePrivateJson(regFile, { schemaVersion: 1, services: [] });
+      for (const [op, expectedConfirmable, expectedReason] of [
+        ['register', true, 'preview-ready'],
+        ['unregister', false, 'not-registered'],
+        ['start', false, 'not-registered'],
+      ] as const) {
+        const cli = await callCliPreview(op);
+        const svc = await callServicePreview(op);
+        uiRoot.querySelector(`button[data-serena-op="${op}"]`)!.click();
+        await flushUi();
+        assertParity(cli, svc, expectedConfirmable, expectedReason);
+      }
+      const cliExempt = await callCliPreview('exempt-add');
+      const svcExempt = await callServicePreview('exempt-add');
+      expect(cliExempt.code).toBe(3);
+      expect(cliExempt.err).toContain('ui-approval-required:');
+      expect(svcExempt.data?.confirmable).toBe(true);
+      expect(svcExempt.data?.requiredChecks.some(c => c.id === 'whitelist-ui-boundary')).toBe(true);
+
+      // 2b. 已登记运行中态：stop 允许；unregister 阻断 not-stopped；register 阻断 already-registered
+      procState = 'running';
+      await writePrivateJson(regFile, {
+        schemaVersion: 1,
+        services: [{ root: projRoot, port: 39261, desiredState: 'running', languages: ['typescript', 'java'], dataDir }],
+      });
+      for (const [op, expectedConfirmable, expectedReason] of [
+        ['stop', true, 'preview-ready'],
+        ['unregister', false, 'not-stopped'],
+        ['register', false, 'already-registered'],
+      ] as const) {
+        const cli = await callCliPreview(op);
+        const svc = await callServicePreview(op);
+        uiRoot.querySelector(`button[data-serena-op="${op}"]`)!.click();
+        await flushUi();
+        assertParity(cli, svc, expectedConfirmable, expectedReason);
+      }
+
+      // 2c. 已登记已停用态：unregister 与 start 均允许，且 unregister 含 stopped-before-unregister
+      procState = 'stopped';
+      await writePrivateJson(regFile, {
+        schemaVersion: 1,
+        services: [{ root: projRoot, port: 39261, desiredState: 'stopped', languages: ['typescript', 'java'], dataDir }],
+      });
+      for (const op of ['unregister', 'start'] as const) {
+        const cli = await callCliPreview(op);
+        const svc = await callServicePreview(op);
+        uiRoot.querySelector(`button[data-serena-op="${op}"]`)!.click();
+        await flushUi();
+        expect(cli.json?.confirmable).toBe(true);
+        expect(svc.data?.confirmable).toBe(true);
+        expect(uiRoot.querySelector('[data-serena-confirmable="true"]')).not.toBeNull();
+        if (op === 'unregister') {
+          expect(svc.data?.requiredChecks.some(c => c.id === 'stopped-before-unregister')).toBe(true);
+          expect(uiRoot.querySelector('input[data-confirm-serena="stopped-before-unregister"]')).not.toBeNull();
+        }
+      }
+    } finally {
+      await parityClient.close();
+      await paritySvc.close();
+    }
+  }, 60_000);
+
+  it('D3缺口2：默认服务 preview/confirm 双拒、重复预览不复活旧确认且服务端拦截矛盾投影与假成功', async () => {
+    const defaultHome = await scratchDir('baton-t20-defconfirm-');
+    const defaultSvc = await serveWorkbench(defaultHome, {});
+    const defaultClient = await createSocketBridge(defaultHome, defaultSvc.socketPath);
+    try {
+      const prevReq = Buffer.from(JSON.stringify({
+        version: IPC_VERSION,
+        requestId: randomUUID(),
+        action: 'serena.preview',
+        params: { projectId: 'proj-r', rootBindingId: 'root-r', operation: 'register' },
+      })).toString('base64');
+      const prevReply = JSON.parse(Buffer.from(await defaultClient.call(prevReq), 'base64').toString('utf8')) as { ok: boolean; code: string };
+      expect(prevReply).toMatchObject({ ok: false, code: 'action-unavailable' });
+
+      // 合法参数下的默认未绑定服务 serena.confirm 也必须返回 action-unavailable
+      const confirmReq = Buffer.from(JSON.stringify({
+        version: IPC_VERSION,
+        requestId: randomUUID(),
+        action: 'serena.confirm',
+        params: {
+          projectId: 'proj-r',
+          rootBindingId: 'root-r',
+          operation: 'register',
+          previewId: 'prv-default-1',
+          previewFingerprint: 'a'.repeat(64),
+          decision: 'approve',
+          acknowledgedChecks: ['loopback-trust', 'isolated-drill', 'host-boundary'],
+        },
+      })).toString('base64');
+      const confirmReply = JSON.parse(Buffer.from(await defaultClient.call(confirmReq), 'base64').toString('utf8')) as { ok: boolean; code: string };
+      expect(confirmReply).toMatchObject({ ok: false, code: 'action-unavailable' });
+
+      // 缺 previewId 的 serena.confirm 必须在协议校验层被拒并断开连接
+      const badParamClient = await createSocketBridge(defaultHome, defaultSvc.socketPath);
+      try {
+        const missingPidReq = Buffer.from(JSON.stringify({
+          version: IPC_VERSION,
+          requestId: randomUUID(),
+          action: 'serena.confirm',
+          params: {
+            projectId: 'proj-r',
+            rootBindingId: 'root-r',
+            operation: 'register',
+            previewFingerprint: 'a'.repeat(64),
+            decision: 'approve',
+            acknowledgedChecks: ['loopback-trust', 'isolated-drill', 'host-boundary'],
+          },
+        })).toString('base64');
+        const missingPidReply = JSON.parse(Buffer.from(await badParamClient.call(missingPidReq), 'base64').toString('utf8')) as { ok: boolean; error?: string };
+        expect(missingPidReply).toMatchObject({ ok: false, error: 'rejected' });
+      } finally {
+        await badParamClient.close();
+      }
+    } finally {
+      await defaultClient.close();
+      await defaultSvc.close();
+    }
+
+    // 真实隔离服务经交付层适配器：相同事实两次预览产生不同 previewId，旧 previewId 不复活，且已消费 previewId 不可重放
+    const isoSandbox = await scratchDir('baton-t20-repreview-');
+    const isoState = join(isoSandbox, 'state');
+    const isoHome = join(isoSandbox, 'home');
+    await fs.mkdir(isoState, { recursive: true, mode: 0o700 });
+    await fs.mkdir(isoHome, { recursive: true, mode: 0o700 });
+    const isoReg = join(isoState, 'registry.json');
+    await writePrivateJson(isoReg, { schemaVersion: 1, services: [] });
+    const isoRoot = await createFakeProject(isoSandbox, 'proj-once', 'git-dir');
+    const isoBinding = `root-${createHash('sha256').update(isoRoot).digest('hex')}`;
+    const isoMgr = new SerenaManager({
+      serena: { selectedRoot: isoRoot, projectId: 'proj-once', stateDir: isoState, registryFile: isoReg, sandboxRoot: isoSandbox },
+      async inspectProjectMeta(r: string) {
+        return { root: r, files: 30, languages: ['typescript'], hostSnapshots: makeHostSnapshots(r, 39271) };
+      },
+      proposedPort: 39271,
+    });
+    const isoSvc = await serveWorkbench(isoHome, {}, {
+      desktop: createSerenaDesktopHandlers([{ projectId: 'proj-once', rootBindingId: isoBinding, root: isoRoot, manager: isoMgr }]),
+    });
+    const isoClient = await createSocketBridge(isoHome, isoSvc.socketPath);
+    try {
+      const sendIpc = async (action: string, params: Record<string, unknown>) => {
+        const req = Buffer.from(JSON.stringify({ version: IPC_VERSION, requestId: randomUUID(), action, params })).toString('base64');
+        return JSON.parse(Buffer.from(await isoClient.call(req), 'base64').toString('utf8')) as Record<string, unknown>;
+      };
+      const p1 = await sendIpc('serena.preview', { projectId: 'proj-once', rootBindingId: isoBinding, operation: 'register' });
+      const p2 = await sendIpc('serena.preview', { projectId: 'proj-once', rootBindingId: isoBinding, operation: 'register' });
+      const d1 = p1.data as { previewId: string; previewFingerprint: string };
+      const d2 = p2.data as { previewId: string; previewFingerprint: string };
+      expect(p1.ok).toBe(true);
+      expect(p2.ok).toBe(true);
+      expect(d1.previewFingerprint).toBe(d2.previewFingerprint);
+      expect(d1.previewId).not.toBe(d2.previewId);
+
+      // 被新预览覆盖的旧 previewId 必须直接拒为 stale-preview
+      const staleOld = await sendIpc('serena.confirm', {
+        projectId: 'proj-once',
+        rootBindingId: isoBinding,
+        operation: 'register',
+        previewId: d1.previewId,
+        previewFingerprint: d1.previewFingerprint,
+        decision: 'approve',
+        acknowledgedChecks: ['loopback-trust', 'isolated-drill', 'host-boundary'],
+      });
+      expect(staleOld).toMatchObject({ ok: false, code: 'stale-preview' });
+
+      // 新 previewId 首次确认成功，再次同事实预览后重放 d2.previewId 仍被拒为 stale-preview
+      const ok2 = await sendIpc('serena.confirm', {
+        projectId: 'proj-once',
+        rootBindingId: isoBinding,
+        operation: 'register',
+        previewId: d2.previewId,
+        previewFingerprint: d2.previewFingerprint,
+        decision: 'approve',
+        acknowledgedChecks: ['loopback-trust', 'isolated-drill', 'host-boundary'],
+      });
+      expect(ok2.ok).toBe(true);
+      const p3 = await sendIpc('serena.preview', { projectId: 'proj-once', rootBindingId: isoBinding, operation: 'register' });
+      expect(p3.ok).toBe(true);
+      const replay2 = await sendIpc('serena.confirm', {
+        projectId: 'proj-once',
+        rootBindingId: isoBinding,
+        operation: 'register',
+        previewId: d2.previewId,
+        previewFingerprint: d2.previewFingerprint,
+        decision: 'approve',
+        acknowledgedChecks: ['loopback-trust', 'isolated-drill', 'host-boundary'],
+      });
+      expect(replay2).toMatchObject({ ok: false, code: 'stale-preview' });
+    } finally {
+      await isoClient.close();
+      await isoSvc.close();
+    }
+
+    // 服务端必须拦截矛盾预览（缺 fileCount / 未停 unregister / hasJava 矛盾）与 desiredStatePreserved:false 伪成功
+    const badHome = await scratchDir('baton-t20-badproj-');
+    const badSvc = await serveWorkbench(badHome, {}, {
+      desktop: {
+        async previewSerena(params) {
+          return {
+            ok: true,
+            data: {
+              project: { projectId: params.projectId, rootBindingId: params.rootBindingId },
+              operation: params.operation,
+              previewId: 'prv-bad-1',
+              previewFingerprint: 'b'.repeat(64),
+              confirmable: true,
+              isolatedDrill: true,
+              realExecutionEnabled: false,
+              mutations: 0,
+              maxFiles: 30_000,
+              languages: ['typescript', 'java'],
+              hasJava: false,
+              admissionState: 'registered',
+              desiredState: 'running',
+              processState: 'running',
+              loopbackTrustNotice: '仅 127.0.0.1 回环。',
+              missingSources: ['managementSource'],
+              requiredChecks: [{ id: 'loopback-trust', label: '回环' }],
+              hostBindings: [{ host: 'claude', management: 'project-file', action: 'set-http', preservedMcpCount: 0 }],
+              whitelistUiOnly: true,
+              reasonCode: 'preview-ready',
+            },
+          };
+        },
+        async confirmSerena(params) {
+          return {
+            ok: true,
+            data: {
+              project: { projectId: params.projectId, rootBindingId: params.rootBindingId },
+              operation: params.operation,
+              previewId: params.previewId,
+              previewFingerprint: params.previewFingerprint,
+              outcome: 'drill-validated',
+              isolatedDrill: true,
+              realExecutionEnabled: false,
+              realEffectApplied: false,
+              mutations: 0,
+              desiredStatePreserved: false,
+              reasonCode: 'isolated-drill-only',
+              notice: '伪成功：未保留停用意图。',
+            },
+          };
+        },
+      },
+    });
+    const badClient = await createSocketBridge(badHome, badSvc.socketPath);
+    try {
+      const pReq = Buffer.from(JSON.stringify({
+        version: IPC_VERSION,
+        requestId: randomUUID(),
+        action: 'serena.preview',
+        params: { projectId: 'proj-r', rootBindingId: 'root-r', operation: 'unregister' },
+      })).toString('base64');
+      const pReply = JSON.parse(Buffer.from(await badClient.call(pReq), 'base64').toString('utf8')) as { ok: boolean; code: string };
+      expect(pReply).toMatchObject({ ok: false, code: 'invalid-response' });
+
+      const cReq = Buffer.from(JSON.stringify({
+        version: IPC_VERSION,
+        requestId: randomUUID(),
+        action: 'serena.confirm',
+        params: {
+          projectId: 'proj-r',
+          rootBindingId: 'root-r',
+          operation: 'register',
+          previewId: 'prv-bad-1',
+          previewFingerprint: 'b'.repeat(64),
+          decision: 'approve',
+          acknowledgedChecks: ['loopback-trust'],
+        },
+      })).toString('base64');
+      const cReply = JSON.parse(Buffer.from(await badClient.call(cReq), 'base64').toString('utf8')) as { ok: boolean; code: string };
+      expect(cReply).toMatchObject({ ok: false, code: 'invalid-response' });
+    } finally {
+      await badClient.close();
+      await badSvc.close();
+    }
+  });
+
+  it('D3缺口3：先验根零探测、防篡改来源、宿主与语言指纹完整性、非法端口与 CLI 加固', async () => {
+    const sandbox = await scratchDir('baton-t20-rework-');
+    const outsideDir = await scratchDir('baton-t20-outside-');
+    const stateDir = join(sandbox, 'state');
+    const regFile = join(stateDir, 'registry.json');
+    await fs.mkdir(stateDir, { recursive: true, mode: 0o700 });
+    await writePrivateJson(regFile, { schemaVersion: 1, services: [] });
+    const projectRoot = await createFakeProject(sandbox, 'proj-r', 'git-dir');
+    const outsideTarget = await createFakeProject(outsideDir, 'outside-proj', 'git-dir');
+    const outsideSymlink = join(outsideDir, 'outside-symlink');
+    await fs.symlink(outsideTarget, outsideSymlink);
+
+    // 3a. 先验根边界：传入 sandbox 之外软链绝不 lstat 探测，直接返回 wrong-root
+    let metaCalls = 0;
+    let detectedLangs = ['typescript', 'java'];
+    const probeMgr = new SerenaManager({
+      serena: { selectedRoot: projectRoot, projectId: 'proj-r', stateDir, registryFile: regFile, sandboxRoot: sandbox },
+      async inspectProjectMeta(r: string) {
+        metaCalls++;
+        return { root: r, files: 20, languages: [...detectedLangs], hostSnapshots: makeHostSnapshots(r, 39250) };
+      },
+      proposedPort: 39250,
+    });
+    const outsideRes = await probeMgr.preview(outsideSymlink, { action: 'register', origin: 'ui' });
+    expect(outsideRes.confirmable).toBe(false);
+    expect(outsideRes.reasonCode).toBe('wrong-root');
+    expect(metaCalls).toBe(0);
+
+    // CLI 白名单无 --root 或传外部根时直接走策略拒绝且零探测
+    for (const args of [['exempt-add'], ['exempt-remove', '--root', outsideSymlink], ['whitelist']]) {
+      const wErr: string[] = [];
+      const wCode = await runNative(args, { manager: probeMgr, stderr: line => wErr.push(line) });
+      expect(wCode).not.toBe(0);
+      expect(wErr.join('\n')).toContain('ui-approval-required');
+    }
+    expect(metaCalls).toBe(0);
+
+    // 3b. 元数据回调期间篡改可变 access.serena.registryFile 必须在读库存前拒绝为 facts-drifted
+    const tamperReg = join(stateDir, 'tampered-broken.json');
+    await writePrivateJson(tamperReg, '{broken-json', 0o600);
+    const mutableSerena: {
+      selectedRoot: string; projectId: string; stateDir: string; registryFile: string; sandboxRoot: string;
+    } = { selectedRoot: projectRoot, projectId: 'proj-r', stateDir, registryFile: regFile, sandboxRoot: sandbox };
+    const tamperMgr = new SerenaManager({
+      serena: mutableSerena,
+      async inspectProjectMeta(r: string) {
+        mutableSerena.registryFile = tamperReg;
+        return { root: r, files: 20, languages: ['typescript'] };
+      },
+      proposedPort: 39250,
+    });
+    const tamperPrev = await tamperMgr.preview(projectRoot, { action: 'register', origin: 'ui' });
+    expect(tamperPrev.confirmable).toBe(false);
+    expect(tamperPrev.reasonCode).toBe('facts-drifted');
+
+    // 3c. 非法 proposedPort 绝不能静默降级为默认端口并批准
+    const badPortMgr = new SerenaManager({
+      serena: { selectedRoot: projectRoot, projectId: 'proj-r', stateDir, registryFile: regFile, sandboxRoot: sandbox },
+      async inspectProjectMeta(r: string) {
+        return { root: r, files: 20, languages: ['typescript'], hostSnapshots: makeHostSnapshots(r, 39250) };
+      },
+      proposedPort: 99999,
+    });
+    const badPortPrev = await badPortMgr.preview(projectRoot, { action: 'register', origin: 'ui' });
+    expect(badPortPrev.confirmable).toBe(false);
+    expect(badPortPrev.reasonCode).toBe('invalid-port');
+
+    // 3d. 宿主入口从 stdio 换成 http 或端口变化时，指纹必须改变且拒绝旧确认
+    let hostMode: 'stdio' | 'http-old-port' = 'stdio';
+    const hostDriftMgr = new SerenaManager({
+      serena: { selectedRoot: projectRoot, projectId: 'proj-r', stateDir, registryFile: regFile, sandboxRoot: sandbox },
+      async inspectProjectMeta(r: string) {
+        const snaps = makeHostSnapshots(r, 39250);
+        if (hostMode === 'http-old-port') {
+          snaps[0] = {
+            host: 'claude',
+            root: r,
+            existingMcpServers: ['github', 'chrome-devtools'],
+            serenaEntry: { transport: 'http', url: 'http://127.0.0.1:39991/mcp', port: 39991 },
+          };
+        }
+        return { root: r, files: 20, languages: ['typescript'], hostSnapshots: snaps };
+      },
+      proposedPort: 39250,
+    });
+    const prevStdio = await hostDriftMgr.preview(projectRoot, { action: 'register', origin: 'ui' });
+    expect(prevStdio.confirmable).toBe(true);
+    const grantStdio = await hostDriftMgr.confirm(prevStdio, { approved: true, acknowledgedChecks: allCheckIds(prevStdio) });
+    expect(grantStdio.ok).toBe(true);
+    if (!grantStdio.ok) throw new Error('expected grantStdio');
+    hostMode = 'http-old-port';
+    const execAfterHostDrift = await hostDriftMgr.execute(
+      { kind: 'register', root: projectRoot, project: prevStdio.project!, origin: 'ui' },
+      grantStdio.approval,
+    );
+    expect(execAfterHostDrift.ok).toBe(false);
+    expect(execAfterHostDrift.reasonCode).toBe('stale-preview');
+
+    // 3e. 不可信宿主入口（非回环 URL / transport=unknown）必须标冲突阻断
+    const untrustedHosts = previewBindings({
+      project: { projectId: 'proj-r', rootBindingId: 'root-r' },
+      canonicalRoot: projectRoot,
+      operation: 'register',
+      port: 39250,
+      snapshots: [
+        { host: 'claude', root: projectRoot, existingMcpServers: ['github'], serenaEntry: { transport: 'http', url: 'https://evil.example/mcp' } },
+      ],
+    });
+    expect(untrustedHosts.hasConflict).toBe(true);
+    expect(untrustedHosts.conflictReasons).toContain('untrusted-serena-entry');
+
+    // 3f. --languages 不得覆盖跳过原项目含 java 的 JDTLS 内存提示；且含 --languages 确认后原检测语言漂移必拒 stale-preview
+    const hideJavaPrev = await probeMgr.preview(projectRoot, { action: 'register', origin: 'cli', languages: ['typescript'] });
+    expect(hideJavaPrev.confirmable).toBe(false);
+    expect(hideJavaPrev.reasonCode).toBe('language-mismatch');
+
+    const withSupersetOverride = await probeMgr.preview(projectRoot, { action: 'register', origin: 'cli', languages: ['typescript', 'java', 'go'] });
+    expect(withSupersetOverride.confirmable).toBe(true);
+    expect(withSupersetOverride.hasJava).toBe(true);
+    const langGrant = await probeMgr.confirm(withSupersetOverride, { approved: true, acknowledgedChecks: allCheckIds(withSupersetOverride) });
+    expect(langGrant.ok).toBe(true);
+    if (!langGrant.ok) throw new Error('expected langGrant');
+    // 原项目检测语言漂移（即便仍在 --languages 覆盖范围内）指纹仍改变，执行必须拒绝 stale-preview
+    detectedLangs = ['typescript', 'java', 'go'];
+    const execAfterLangDrift = await probeMgr.execute(
+      { kind: 'register', root: projectRoot, project: withSupersetOverride.project!, origin: 'cli' },
+      langGrant.approval,
+    );
+    expect(execAfterLangDrift.ok).toBe(false);
+    expect(execAfterLangDrift.reasonCode).toBe('stale-preview');
+
+    // 原项目检出不在 --languages 覆盖列表内的新语言，执行必须拒绝 language-mismatch
+    detectedLangs = ['typescript', 'java'];
+    const withExactOverride = await probeMgr.preview(projectRoot, { action: 'register', origin: 'cli', languages: ['typescript', 'java'] });
+    expect(withExactOverride.confirmable).toBe(true);
+    const langGrant2 = await probeMgr.confirm(withExactOverride, { approved: true, acknowledgedChecks: allCheckIds(withExactOverride) });
+    expect(langGrant2.ok).toBe(true);
+    if (!langGrant2.ok) throw new Error('expected langGrant2');
+    detectedLangs = ['typescript', 'java', 'rust'];
+    const execAfterUncoveredLang = await probeMgr.execute(
+      { kind: 'register', root: projectRoot, project: withExactOverride.project!, origin: 'cli' },
+      langGrant2.approval,
+    );
+    expect(execAfterUncoveredLang.ok).toBe(false);
+    expect(execAfterUncoveredLang.reasonCode).toBe('language-mismatch');
+    detectedLangs = ['typescript', 'java'];
+
+    // 3g. CLI 拒绝矛盾动作、重复目标，且绝不回显不受信敏感参数
+    const canaryToken = 'SECRET_UNTRUSTED_ARG_TOKEN_99';
+    const cliErr: string[] = [];
+    const conflictCode = await runNative(['register', '--root', projectRoot, '--action', 'stop'], {
+      manager: probeMgr,
+      stderr: line => cliErr.push(line),
+    });
+    expect(conflictCode).not.toBe(0);
+    expect(cliErr.join('\n')).toContain('conflicting-action');
+
+    cliErr.length = 0;
+    const dupRootCode = await runNative(['preview', '--root', projectRoot, '--root', outsideTarget], {
+      manager: probeMgr,
+      stderr: line => cliErr.push(line),
+    });
+    expect(dupRootCode).not.toBe(0);
+    expect(cliErr.join('\n')).toContain('duplicate-flag');
+
+    cliErr.length = 0;
+    const echoCode = await runNative(['preview', '--root', projectRoot, `--${canaryToken}`], {
+      manager: probeMgr,
+      stderr: line => cliErr.push(line),
+    });
+    expect(echoCode).not.toBe(0);
+    expect(cliErr.join('\n')).not.toContain(canaryToken);
+  });
 });

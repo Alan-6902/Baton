@@ -214,6 +214,7 @@ const desktopDataSchemas = {
     focusState: z.enum(['focused-isolated', 'manual-entry-required']),
   }),
   'serena.preview': z.strictObject({
+    previewId: runIdSchema,
     project: projectRefSchema,
     operation: z.enum(SERENA_DESKTOP_OPERATIONS),
     previewFingerprint: hex64,
@@ -245,6 +246,7 @@ const desktopDataSchemas = {
     reasonCode: safeItemKey,
   }),
   'serena.confirm': z.strictObject({
+    previewId: runIdSchema,
     project: projectRefSchema,
     operation: z.enum(SERENA_DESKTOP_OPERATIONS),
     previewFingerprint: hex64,
@@ -343,6 +345,74 @@ function isDesktopAction(action: Request['action']): action is DesktopActionName
   return action !== 'health' && action !== 'subscribe';
 }
 
+const SERENA_PROJECT_HOSTS = new Set(['claude', 'cursor', 'codex', 'kiro', 'pi']);
+
+function expectedSerenaCheckIds(operation: string, hasJava: boolean): readonly string[] {
+  const ids = ['loopback-trust', 'isolated-drill', 'host-boundary'];
+  if (hasJava) ids.push('java-memory-cost');
+  if (operation === 'exempt-add' || operation === 'exempt-remove') ids.push('whitelist-ui-boundary');
+  if (operation === 'unregister') ids.push('stopped-before-unregister');
+  return ids;
+}
+
+function isConsistentConfirmableSerenaPreview(data: DesktopActionDataMap['serena.preview']): boolean {
+  if (!data.confirmable) return true;
+  if (data.fileCount === undefined || data.fileCount > 30_000) return false;
+  if (data.languages.length === 0) return false;
+  const detectedJava = data.languages.some(l => l.toLowerCase() === 'java');
+  if (data.hasJava !== detectedJava) return false;
+  if (data.hasJava && !data.javaCostNotice) return false;
+  if (data.desiredState === 'stopped' && data.processState === 'running') return false;
+
+  switch (data.operation) {
+    case 'register':
+    case 'exempt-add':
+      if (data.admissionState !== 'unregistered') return false;
+      break;
+    case 'start':
+    case 'stop':
+    case 'restart':
+      if (data.admissionState !== 'registered') return false;
+      if (data.processState !== 'running' && data.processState !== 'stopped') return false;
+      break;
+    case 'reconcile-hosts':
+      if (data.admissionState !== 'registered') return false;
+      break;
+    case 'unregister':
+      if (data.admissionState !== 'registered' || data.desiredState !== 'stopped' || data.processState !== 'stopped') {
+        return false;
+      }
+      break;
+    case 'exempt-remove':
+      if (data.admissionState !== 'exempted') return false;
+      break;
+    default:
+      return false;
+  }
+
+  const expectedChecks = expectedSerenaCheckIds(data.operation, data.hasJava);
+  const actualCheckIds = data.requiredChecks.map(c => c.id);
+  if (actualCheckIds.length !== expectedChecks.length || new Set(actualCheckIds).size !== expectedChecks.length) {
+    return false;
+  }
+  for (const id of expectedChecks) {
+    if (!actualCheckIds.includes(id)) return false;
+  }
+
+  if (data.hostBindings.length !== 6) return false;
+  const seenHosts = new Set<string>();
+  for (const h of data.hostBindings) {
+    if (seenHosts.has(h.host) || h.action === 'blocked') return false;
+    seenHosts.add(h.host);
+    if (h.host === 'agy') {
+      if (h.management !== 'external-hook' || h.action !== 'external-hook-managed') return false;
+    } else if (!SERENA_PROJECT_HOSTS.has(h.host) || h.management !== 'project-file') {
+      return false;
+    }
+  }
+  return seenHosts.size === 6;
+}
+
 function buildDesktopActionMap(
   handlers: ActionMap,
   options?: ServeWorkbenchOptions,
@@ -419,19 +489,26 @@ function buildDesktopActionMap(
     if (action === 'serena.preview') {
       const spParams = params as Extract<Request, { action: 'serena.preview' }>['params'];
       const spData = parsed as DesktopActionDataMap['serena.preview'];
-      if (spData.operation !== spParams.operation
-        || (spData.confirmable && spData.fileCount !== undefined && spData.fileCount > 30_000)
-        || (spData.confirmable && spData.requiredChecks.length === 0)) {
+      if (spData.operation !== spParams.operation || !isConsistentConfirmableSerenaPreview(spData)) {
         return { ok: false, code: 'invalid-response' };
       }
     }
     if (action === 'serena.confirm') {
       const scParams = params as Extract<Request, { action: 'serena.confirm' }>['params'];
       const scData = parsed as DesktopActionDataMap['serena.confirm'];
-      if (scData.operation !== scParams.operation
-        || scData.previewFingerprint !== scParams.previewFingerprint
-        || (scParams.decision === 'cancel' && scData.outcome !== 'cancelled')) {
+      if (scData.previewId !== scParams.previewId
+        || scData.operation !== scParams.operation
+        || scData.previewFingerprint !== scParams.previewFingerprint) {
         return { ok: false, code: 'invalid-response' };
+      }
+      if (scParams.decision === 'cancel') {
+        if (scData.outcome !== 'cancelled' || scData.reasonCode !== 'cancelled' || !scData.desiredStatePreserved) {
+          return { ok: false, code: 'invalid-response' };
+        }
+      } else if (scData.outcome === 'drill-validated') {
+        if (!scData.desiredStatePreserved || scData.reasonCode !== 'isolated-drill-only') {
+          return { ok: false, code: 'invalid-response' };
+        }
       }
     }
     return { ok: true, data: parsed };

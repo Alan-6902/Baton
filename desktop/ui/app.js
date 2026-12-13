@@ -13,7 +13,7 @@ import {
 import { renderFlow } from './flow.js';
 import { renderSetup } from './onboarding.js';
 import { renderResources } from './resources.js';
-import { renderSerena } from './serena.js';
+import { evaluateDemoSerenaPreview, renderSerena, validateDemoSerenaConfirm } from './serena.js';
 import { renderTeam } from './team.js';
 
 const STATES = Object.freeze({
@@ -196,7 +196,7 @@ function makeResourceConfirmToken(proj, revision, entry, operation) {
  * @returns {string}
  */
 function makeSerenaConfirmToken(proj, preview, checkId) {
-  return `${projectScopeKey(proj.projectId, proj.rootBindingId)}::${preview.operation}::${preview.previewFingerprint}::${checkId}`;
+  return `${projectScopeKey(proj.projectId, proj.rootBindingId)}::${preview.previewId ?? ''}::${preview.operation}::${preview.previewFingerprint}::${checkId}`;
 }
 
 /**
@@ -880,46 +880,17 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     },
     async previewSerena(/** @type {string} */ operation) {
       if (state.mode === 'demo') {
-        const proj = currentProjectRef();
         state.serenaPreviewToken += 1;
         state.serenaConfirmedTokens.clear();
         state.serenaOutcome = null;
-        state.serenaPreview = {
-          project: proj,
-          operation,
-          previewFingerprint: 'a'.repeat(64),
-          confirmable: true,
-          isolatedDrill: true,
-          realExecutionEnabled: false,
-          mutations: 0,
-          fileCount: 42,
-          maxFiles: 30000,
-          languages: ['typescript', 'java'],
-          hasJava: true,
-          admissionState: 'unregistered',
-          desiredState: 'unknown',
-          processState: 'unverified',
-          loopbackTrustNotice: '可信本机模式（仅合成演练样例）：仅监听 127.0.0.1 回环，无 Bearer 网关。',
-          javaCostNotice: '检测到 Java 语言（合成样例）：JDTLS 内存占用较高。',
-          missingSources: ['managementSource', 'python313', 'serena', 'certificates', 'arm64Dependencies', 'hostCompatibility'],
-          requiredChecks: [
-            { id: 'loopback-trust', label: '确认本机回环信任边界（合成样例）' },
-            { id: 'isolated-drill', label: '确认仅本地合成演练，无真实写入' },
-            { id: 'host-boundary', label: '确认五类项目内配置与 Antigravity 外部 Hook 边界' },
-            { id: 'java-memory-cost', label: '确认已知晓 Java JDTLS 内存成本' },
-          ],
-          hostBindings: [
-            { host: 'claude', management: 'project-file', action: 'set-http', preservedMcpCount: 1 },
-            { host: 'cursor', management: 'project-file', action: 'set-http', preservedMcpCount: 1 },
-            { host: 'codex', management: 'project-file', action: 'set-http', preservedMcpCount: 1 },
-            { host: 'kiro', management: 'project-file', action: 'set-http', preservedMcpCount: 0 },
-            { host: 'pi', management: 'project-file', action: 'set-http', preservedMcpCount: 0 },
-            { host: 'agy', management: 'external-hook', action: 'external-hook-managed', preservedMcpCount: 1 },
-          ],
-          whitelistUiOnly: true,
-          reasonCode: 'preview-ready',
-        };
-        setBanner('info', '隔离演练模式：已生成本地合成 Serena 预览，未触碰真实服务或配置。');
+        const demoPreview = evaluateDemoSerenaPreview(state.demoSnapshot, operation, state.serenaPreviewToken);
+        state.serenaPreview = demoPreview;
+        setBanner(
+          demoPreview.confirmable ? 'info' : 'warn',
+          demoPreview.confirmable
+            ? '隔离演练模式：已生成本地合成 Serena 预览，请逐项勾选确认或取消（未触碰真实服务）。'
+            : `隔离演练模式：动作 ${operation} 已按策略安全阻断（${demoPreview.reasonCode}），未触碰真实服务。`,
+        );
         renderApp();
         return;
       }
@@ -982,24 +953,10 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         ? checks.map((/** @type {any} */ item) => item.id)
         : [];
       if (state.mode === 'demo') {
-        state.serenaOutcome = {
-          project: currentProjectRef(),
-          operation: preview.operation,
-          previewFingerprint: preview.previewFingerprint,
-          outcome: decision === 'cancel' ? 'cancelled' : 'drill-validated',
-          isolatedDrill: true,
-          realExecutionEnabled: false,
-          realEffectApplied: false,
-          mutations: 0,
-          desiredStatePreserved: true,
-          reasonCode: decision === 'cancel' ? 'cancelled' : 'isolated-drill-only',
-          notice: decision === 'cancel'
-            ? '隔离演练样例：已取消确认，未发生任何变更。'
-            : '隔离演练样例通过门禁（未真实执行，零写入）。',
-        };
+        state.serenaOutcome = validateDemoSerenaConfirm(preview, decision, acknowledgedChecks);
         state.serenaPreview = null;
         state.serenaConfirmedTokens.clear();
-        setBanner('info', state.serenaOutcome.notice);
+        setBanner(state.serenaOutcome.outcome === 'rejected' ? 'warn' : 'info', state.serenaOutcome.notice);
         renderApp();
         return;
       }
@@ -1013,6 +970,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         {
           projectId: proj.projectId,
           rootBindingId: proj.rootBindingId,
+          previewId: preview.previewId,
           operation: preview.operation,
           previewFingerprint: preview.previewFingerprint,
           decision,
