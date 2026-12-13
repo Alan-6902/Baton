@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { accessSync, constants as fsConstants, realpathSync, statSync } from 'node:fs';
 import { basename, isAbsolute, join, relative } from 'node:path';
 import { z } from 'zod';
@@ -18,6 +18,7 @@ import {
   readPrivateFile,
   writePrivateFileAtomic,
 } from '../storage.js';
+import { isOpaqueHandle } from './handoff.js';
 import {
   bindAttempt,
   restoreAttemptBinding,
@@ -149,6 +150,10 @@ export interface CliLaunchContext {
   readonly attemptKeyFilePath: string;
   readonly bindingId: string;
   readonly processEpoch: number;
+  readonly roleInstanceId?: string;
+  readonly contextId?: string;
+  readonly workspaceBindingId?: string;
+  readonly approvedArtifacts?: readonly string[];
 }
 
 export interface CliResumeContext {
@@ -172,6 +177,35 @@ export interface CliAdapter {
   buildResumeCommand?(ctx: CliResumeContext): RegisteredCommand;
 }
 
+export interface LocalLaunchPreparation {
+  readonly claim: Readonly<Claim>;
+  readonly workspaceRoot: string;
+  readonly sessionId: string;
+  readonly instanceId: string;
+  readonly processEpoch: number;
+}
+
+export interface LocalLaunchPreparationResult {
+  readonly approvedArtifacts?: readonly string[];
+}
+
+export interface LocalAttemptBindingInfo {
+  readonly ref: Readonly<Ref>;
+  readonly roleId: string;
+  readonly phase: string;
+  readonly ownerEpoch: number;
+  readonly workspaceBindingId: string;
+  readonly workspaceKey: string;
+  readonly bindingId?: string;
+  readonly sessionId: string;
+  readonly instanceId: string;
+  readonly processEpoch: number;
+  readonly jumpRef: string;
+  readonly receipt: Readonly<Receipt>;
+  readonly revoked: boolean;
+  readonly compromised: boolean;
+}
+
 export interface LocalExecutorOptions {
   readonly home: string;
   readonly adapters: ReadonlyMap<CliId, CliAdapter>;
@@ -183,6 +217,11 @@ export interface LocalExecutorOptions {
   readonly now?: () => number;
   readonly cancelTimeoutMs?: number;
   readonly probeProcess?: ProcessProbeFn;
+  readonly execPath?: string;
+  readonly requireStatusChannel?: boolean;
+  readonly prepareLaunch?: (
+    info: LocalLaunchPreparation,
+  ) => void | LocalLaunchPreparationResult | Promise<void | LocalLaunchPreparationResult>;
 }
 
 interface HeadlessProcessBinding {
@@ -279,6 +318,33 @@ function verifyWorkspaceRoot(
   }
 }
 
+function sanitizeExecPath(raw?: string): string {
+  const source = raw ?? SAFE_EXEC_PATH;
+  const cleaned = source
+    .split(':')
+    .map(entry => entry.trim())
+    .filter(
+      entry =>
+        entry.length > 0 &&
+        isAbsolute(entry) &&
+        !entry.includes('\0') &&
+        !entry.toLowerCase().includes('orca'),
+    );
+  return cleaned.length > 0 ? cleaned.join(':') : '/usr/bin:/bin';
+}
+
+function isDisallowedOrcaExecutable(executablePath: string): boolean {
+  const lower = executablePath.toLowerCase();
+  if (basename(lower) === 'orca' || lower.includes('/orca.app/')) return true;
+  try {
+    const resolved = realpathSync(executablePath).toLowerCase();
+    if (basename(resolved) === 'orca' || resolved.includes('/orca.app/')) return true;
+  } catch {
+    // 非法或不可解析路径将在后续 X_OK 校验中拒绝
+  }
+  return false;
+}
+
 function validateRegisteredCommand(
   command: RegisteredCommand,
   realWorkspaceRoot: string,
@@ -287,6 +353,7 @@ function validateRegisteredCommand(
 ): string | undefined {
   if (!isAbsolute(command.executable) || command.executable.includes('\0')) return undefined;
   if (DISALLOWED_SHELLS.has(basename(command.executable))) return undefined;
+  if (isDisallowedOrcaExecutable(command.executable)) return undefined;
   try {
     accessSync(command.executable, fsConstants.X_OK);
   } catch {
@@ -311,7 +378,13 @@ function validateRegisteredCommand(
   if (command.env) {
     for (const [k, v] of Object.entries(command.env)) {
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k) || v.includes('\0')) return undefined;
-      if (RESERVED_ENV_KEYS.has(k) || k.startsWith('BATON_')) return undefined;
+      if (
+        RESERVED_ENV_KEYS.has(k) ||
+        k.startsWith('BATON_') ||
+        k.toUpperCase().startsWith('ORCA_')
+      ) {
+        return undefined;
+      }
       if (v.includes(secretHex) || v.includes(secretBase64)) return undefined;
     }
   }
@@ -364,6 +437,10 @@ export class LocalExecutor implements Executor {
   readonly #now: () => number;
   readonly #cancelTimeoutMs: number;
   readonly #probeProcess: ProcessProbeFn;
+  readonly #execPath: string;
+  readonly #requireStatusChannel: boolean;
+  readonly #prepareLaunch?: LocalExecutorOptions['prepareLaunch'];
+  readonly #artifactProviders = new Set<(claim: Readonly<Claim>) => readonly string[]>();
   readonly #attempts = new Map<string, AttemptRecord>();
   readonly #starting = new Set<string>();
   #loadPromise?: Promise<void>;
@@ -382,6 +459,9 @@ export class LocalExecutor implements Executor {
     this.#now = options.now ?? (() => Date.now());
     this.#cancelTimeoutMs = options.cancelTimeoutMs ?? DEFAULT_CANCEL_TIMEOUT_MS;
     this.#probeProcess = options.probeProcess ?? probeProcess;
+    this.#execPath = sanitizeExecPath(options.execPath);
+    this.#requireStatusChannel = options.requireStatusChannel === true;
+    this.#prepareLaunch = options.prepareLaunch;
     if (options.onFrame) {
       this.#statusChannel.subscribe(options.onFrame);
     }
@@ -785,6 +865,9 @@ export class LocalExecutor implements Executor {
       if (!adapter || !adapter.capabilities.launch) {
         return this.#makeReceipt(claim, 'failed', { reasonCode: 'adapter-unavailable' });
       }
+      if (this.#requireStatusChannel && !adapter.capabilities.statusChannel) {
+        return this.#makeReceipt(claim, 'failed', { reasonCode: 'adapter-unavailable' });
+      }
       if (claim.rootSafe && !adapter.capabilities.rootSafe) {
         return this.#makeReceipt(claim, 'failed', { reasonCode: 'permission-denied' });
       }
@@ -842,6 +925,34 @@ export class LocalExecutor implements Executor {
         return this.#makeReceipt(claim, 'failed', { reasonCode: 'launch-failed' });
       }
 
+      const approvedSet = new Set<string>();
+      try {
+        const prep = await this.#prepareLaunch?.({
+          claim,
+          workspaceRoot: realWorkspaceRoot,
+          sessionId,
+          instanceId,
+          processEpoch,
+        });
+        if (prep?.approvedArtifacts) {
+          for (const handle of prep.approvedArtifacts) {
+            if (!isOpaqueHandle(handle)) throw new Error('invalid-artifact-handle');
+            approvedSet.add(handle);
+          }
+        }
+        for (const provider of this.#artifactProviders) {
+          for (const handle of provider(claim)) {
+            if (!isOpaqueHandle(handle)) throw new Error('invalid-artifact-handle');
+            approvedSet.add(handle);
+          }
+        }
+      } catch {
+        settleLaunch(undefined);
+        await binding.revoke();
+        return this.#makeReceipt(claim, 'failed', { reasonCode: 'launch-failed' });
+      }
+      const approvedArtifacts = Object.freeze([...approvedSet].sort());
+
       let command: RegisteredCommand;
       try {
         command = adapter.buildStartCommand({
@@ -856,6 +967,10 @@ export class LocalExecutor implements Executor {
           attemptKeyFilePath: binding.keyFilePath,
           bindingId: binding.bindingId,
           processEpoch,
+          roleInstanceId: claim.roleInstanceId,
+          contextId: claim.contextId,
+          workspaceBindingId: claim.workspaceBindingId,
+          approvedArtifacts,
         });
       } catch {
         settleLaunch(undefined);
@@ -871,16 +986,24 @@ export class LocalExecutor implements Executor {
       }
 
       const childEnv: Record<string, string> = {
-        PATH: SAFE_EXEC_PATH,
+        PATH: this.#execPath,
         HOME: this.#tmux.homeDir,
         LANG: 'C.UTF-8',
         ...(command.env ?? {}),
         BATON_STATUS_SOCKET: binding.socketPath,
         BATON_ATTEMPT_KEY_FILE: binding.keyFilePath,
         BATON_BINDING_ID: binding.bindingId,
+        BATON_PROJECT_ID: claim.ref.projectId,
+        BATON_RUN_ID: claim.ref.runId,
+        BATON_TASK_ID: claim.ref.taskId,
         BATON_ATTEMPT_ID: claim.ref.attemptId,
+        BATON_ROLE_ID: claim.roleId,
+        BATON_ROLE_INSTANCE_ID: claim.roleInstanceId,
+        BATON_CONTEXT_ID: claim.contextId,
+        BATON_WORKSPACE_BINDING_ID: claim.workspaceBindingId,
         BATON_SESSION_ID: sessionId,
         BATON_PROCESS_EPOCH: String(processEpoch),
+        ...(approvedArtifacts.length > 0 ? { BATON_ARTIFACT_HANDLES: approvedArtifacts.join(',') } : {}),
       };
 
       let resumeDescriptor: ResumeDescriptor | undefined;
@@ -1476,5 +1599,92 @@ export class LocalExecutor implements Executor {
       homeDir: options?.homeDir ?? this.#tmux.homeDir,
       probeProcess: options?.probeProcess ?? this.#probeProcess,
     });
+  }
+
+  getAdapterCapabilities(cli: CliId): Readonly<CliCapabilities> | undefined {
+    return this.#adapters.get(cli)?.capabilities;
+  }
+
+  registerArtifactHandleProvider(provider: (claim: Readonly<Claim>) => readonly string[]): () => void {
+    this.#artifactProviders.add(provider);
+    return () => {
+      this.#artifactProviders.delete(provider);
+    };
+  }
+
+  async getAttemptBindingInfo(ref: Ref): Promise<LocalAttemptBindingInfo | undefined> {
+    await this.#ensureLoaded();
+    const record = this.#attempts.get(attemptKeyOf(ref));
+    if (!record) return undefined;
+    return Object.freeze({
+      ref: record.ref,
+      roleId: record.roleId,
+      phase: record.phase,
+      ownerEpoch: record.ownerEpoch,
+      workspaceBindingId: record.workspaceBindingId,
+      workspaceKey: record.workspaceKey,
+      ...(record.bindingId !== undefined ? { bindingId: record.bindingId } : {}),
+      sessionId: record.sessionId,
+      instanceId: record.instanceId,
+      processEpoch: record.processEpoch,
+      jumpRef: record.jumpRef,
+      receipt: record.receipt,
+      revoked: record.revoked || Boolean(record.binding?.revoked),
+      compromised: record.compromised,
+    });
+  }
+
+  async verifyAttemptProof(input: {
+    readonly ref: Readonly<Ref>;
+    readonly bindingId: string;
+    readonly sessionId: string;
+    readonly processEpoch: number;
+    readonly payload: string;
+    readonly proofHex: string;
+  }): Promise<'valid' | 'unauthenticated' | 'replaced'> {
+    await this.#ensureLoaded();
+    if (this.#persistenceCorrupted) return 'unauthenticated';
+    if (!/^[0-9a-f]{64}$/.test(input.proofHex)) return 'unauthenticated';
+
+    const record = this.#attempts.get(attemptKeyOf(input.ref));
+    if (!record || record.revoked || record.compromised || !record.binding || record.binding.revoked) {
+      return 'unauthenticated';
+    }
+    if (
+      record.bindingId !== input.bindingId ||
+      record.sessionId !== input.sessionId ||
+      record.processEpoch !== input.processEpoch
+    ) {
+      return 'unauthenticated';
+    }
+
+    const liveVerdict = await this.#verifyLiveTarget(record);
+    if (liveVerdict === 'replaced') {
+      record.compromised = true;
+      record.revoked = true;
+      await record.binding.revoke();
+      await this.#persistBindings();
+      return 'replaced';
+    }
+    if (liveVerdict !== 'valid') {
+      return 'unauthenticated';
+    }
+
+    let key: Buffer;
+    try {
+      key = await readPrivateFile(record.binding.keyFilePath);
+    } catch {
+      return 'unauthenticated';
+    }
+    try {
+      const expected = createHmac('sha256', key).update(input.payload).digest();
+      const provided = Buffer.from(input.proofHex, 'hex');
+      if (expected.length !== provided.length || !timingSafeEqual(expected, provided)) {
+        return 'unauthenticated';
+      }
+      return 'valid';
+    } finally {
+      key.fill(0);
+    }
   }
 }

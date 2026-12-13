@@ -19,9 +19,16 @@ export interface StatusChannelAdapter {
   close(): Promise<void>;
 }
 
+export interface CoordinatorFrameSink {
+  onStatusFrame?(frame: StatusFrame): void | Promise<void>;
+  close?(): void | Promise<void>;
+}
+
 export interface ServeWorkbenchOptions {
   readonly statusChannel?: StatusChannelAdapter;
   readonly closeStatusChannelOnClose?: boolean;
+  readonly coordinator?: CoordinatorFrameSink;
+  readonly closeCoordinatorOnClose?: boolean;
 }
 
 export interface ServiceHandle {
@@ -29,6 +36,7 @@ export interface ServiceHandle {
   statusSocketPath?: string;
   publish(frame: StatusFrame): void;
   attachStatusChannel(channel: StatusChannelAdapter): () => void;
+  attachCoordinator(coordinator: CoordinatorFrameSink): () => void;
   subscriberCount(): number;
   close(): Promise<void>;
 }
@@ -130,6 +138,8 @@ export async function serveWorkbench(
     throw error;
   });
 
+  const coordinators = new Set<CoordinatorFrameSink>();
+
   function publish(raw: StatusFrame): void {
     const frame = parseFrame(raw);
     const event = encode({ event: 'status', frame });
@@ -137,6 +147,16 @@ export async function serveWorkbench(
       if (!filter || (filter.runId && filter.runId !== frame.ref.runId)) continue;
       if (socket.writableNeedDrain) socket.destroy();
       else socket.write(event);
+    }
+    for (const coordinator of coordinators) {
+      try {
+        const result = coordinator.onStatusFrame?.(frame);
+        if (result && typeof (result as Promise<void>).catch === 'function') {
+          void (result as Promise<void>).catch(() => {});
+        }
+      } catch {
+        // 单个协调监听异常不拖垮独立服务事件循环
+      }
     }
   }
 
@@ -156,8 +176,18 @@ export async function serveWorkbench(
     };
   }
 
+  function attachCoordinator(coordinator: CoordinatorFrameSink): () => void {
+    coordinators.add(coordinator);
+    return () => {
+      coordinators.delete(coordinator);
+    };
+  }
+
   if (options?.statusChannel) {
     attachStatusChannel(options.statusChannel);
+  }
+  if (options?.coordinator) {
+    attachCoordinator(options.coordinator);
   }
 
   let closing: Promise<void> | undefined;
@@ -169,6 +199,8 @@ export async function serveWorkbench(
     }
     attached.clear();
     currentStatusSocketPath = undefined;
+    const coordinatorsToClose = options?.closeCoordinatorOnClose ? [...coordinators] : [];
+    coordinators.clear();
     try {
       const current = await fs.lstat(socketPath, { bigint: true }).catch(() => undefined);
       if (current?.isSocket() && current.dev === owner.dev && current.ino === owner.ino) {
@@ -182,6 +214,9 @@ export async function serveWorkbench(
       for (const channel of channelsToClose) {
         await channel.close().catch(() => {});
       }
+      for (const coordinator of coordinatorsToClose) {
+        await Promise.resolve(coordinator.close?.()).catch(() => {});
+      }
     }
   }
   return {
@@ -191,6 +226,7 @@ export async function serveWorkbench(
     },
     publish,
     attachStatusChannel,
+    attachCoordinator,
     subscriberCount() {
       let count = 0;
       for (const filter of clients.values()) {
