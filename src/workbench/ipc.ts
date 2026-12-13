@@ -9,8 +9,46 @@ const hello = z.strictObject({
   action: z.literal('hello'),
   proof: z.string().regex(/^[0-9a-f]{64}$/),
 });
-export const runIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/);
+export const DESKTOP_ACTIONS = Object.freeze([
+  'health',
+  'workbench.state',
+  'project.check',
+  'project.prepare-graph',
+  'team.preview',
+  'team.apply',
+  'resource.apply',
+  'review.start',
+  'board.focus',
+] as const);
+
+export const DESKTOP_ERROR_CODES = Object.freeze([
+  'bridge-rejected',
+  'service-unavailable',
+  'service-rejected',
+  'action-unavailable',
+  'workflow-not-connected',
+  'project-mismatch',
+  'dependency-missing',
+  'permission-denied',
+  'source-unavailable',
+  'session-not-found',
+  'stale-preview',
+  'invalid-config',
+  'duplicate-request',
+  'request-conflict',
+  'invalid-response',
+] as const);
+
+export type DesktopErrorCode = (typeof DESKTOP_ERROR_CODES)[number];
+
+export const runIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/);
+const fingerprintSchema = z.string().regex(/^[0-9a-f]{64}$/);
+const positiveInt = z.number().int().safe().positive();
+const nonNegativeInt = z.number().int().safe().nonnegative();
+const nonSerenaResourceId = runIdSchema.refine(value => !/(^|[-_])serena([-_]|$)/i.test(value));
+const projectParams = { projectId: runIdSchema, rootBindingId: runIdSchema };
 const envelope = { version, requestId: z.string().uuid() };
+
 const request = z.discriminatedUnion('action', [
   z.strictObject({ ...envelope, action: z.literal('health'), params: z.strictObject({}) }),
   z.strictObject({
@@ -18,11 +56,78 @@ const request = z.discriminatedUnion('action', [
     action: z.literal('subscribe'),
     params: z.strictObject({ runId: runIdSchema.optional() }),
   }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('workbench.state'),
+    params: z.strictObject({ ...projectParams, mode: z.enum(['real', 'demo']) }),
+  }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('project.check'),
+    params: z.strictObject({ ...projectParams }),
+  }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('project.prepare-graph'),
+    params: z.strictObject({ ...projectParams, previewFingerprint: fingerprintSchema }),
+  }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('team.preview'),
+    params: z.strictObject({
+      ...projectParams,
+      sourceKind: z.enum(['package', 'local']),
+      templateId: runIdSchema.optional(),
+    }),
+  }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('team.apply'),
+    params: z.strictObject({
+      ...projectParams,
+      sourceKind: z.enum(['package', 'local']),
+      templateId: runIdSchema.optional(),
+      previewFingerprint: fingerprintSchema,
+    }),
+  }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('resource.apply'),
+    params: z.strictObject({
+      ...projectParams,
+      resourceKind: z.enum(['mcp', 'skill']),
+      resourceId: nonSerenaResourceId,
+      agent: z.enum(['claude', 'codex', 'pi', 'agy']),
+      operation: z.enum(['distribute', 'restore']),
+      revision: nonNegativeInt,
+    }),
+  }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('review.start'),
+    params: z.strictObject({
+      ...projectParams,
+      templateId: runIdSchema,
+      backend: z.enum(['local', 'orca']),
+    }),
+  }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('board.focus'),
+    params: z.strictObject({
+      ...projectParams,
+      runId: runIdSchema,
+      taskId: runIdSchema,
+      attemptId: runIdSchema,
+      ownerEpoch: positiveInt,
+      jumpRef: runIdSchema,
+    }),
+  }),
 ]);
 
 export type Request = z.infer<typeof request>;
 export type ActionMap = {
-  [Action in Request['action']]?: (params: Extract<Request, { action: Action }>['params']) => void | Promise<void>;
+  [Action in Request['action']]?: (params: Extract<Request, { action: Action }>['params']) => unknown | Promise<unknown>;
 };
 
 // 每次连接都必须回应新的挑战。客户提交的对象不能设置认证状态。
@@ -50,12 +155,12 @@ export function acceptRequest(raw: unknown, peer: Peer): Request {
 
 // 仅缓存本服务的只读请求；正在执行的请求不能因其他窗口的访问而被淘汰。
 const RECENT_REQUESTS = 1024;
-type Execution = { signature: string; result: Promise<void> };
+type Execution = { signature: string; result: Promise<unknown> };
 
 export function createDispatcher(handlers: ActionMap) {
   const running = new Map<string, Execution>();
   const recent = new Map<string, Execution>();
-  return async (request: Request): Promise<void> => {
+  return async (request: Request): Promise<unknown> => {
     const { requestId, action, params } = request;
     const signature = JSON.stringify([action, params]);
     const prior = running.get(requestId) ?? recent.get(requestId);
@@ -63,13 +168,14 @@ export function createDispatcher(handlers: ActionMap) {
       if (prior.signature !== signature) throw new Error('request-conflict');
       return prior.result;
     }
-    const result = Promise.resolve().then(() => handlers[action]?.(params)).catch(() => {
+    const handler = handlers[action] as ((value: unknown) => unknown | Promise<unknown>) | undefined;
+    const result = Promise.resolve().then(() => handler?.(params)).catch(() => {
       throw new Error('action-failed');
     });
     const entry = { signature, result };
     running.set(requestId, entry);
     try {
-      await result;
+      return await result;
     } finally {
       running.delete(requestId);
       recent.set(requestId, entry);

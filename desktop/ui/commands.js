@@ -1,0 +1,570 @@
+// 桌面受控命令白名单、安全编解码、原因码人话字典与零 innerHTML DOM/SVG 辅助。
+export const BRIDGE_METHOD = 'main.Bridge.Call';
+export const WAILS_RUNTIME = '/wails/runtime.js'; // 由 App 内的 Wails 运行时提供，不在源码树里
+export const IPC_VERSION = 1;
+
+export const ALLOWED_ACTIONS = Object.freeze([
+  'health',
+  'workbench.state',
+  'project.check',
+  'project.prepare-graph',
+  'team.preview',
+  'team.apply',
+  'resource.apply',
+  'review.start',
+  'board.focus',
+]);
+
+const ALLOWED_ACTION_SET = new Set(ALLOWED_ACTIONS);
+const FLOW_DISABLED_PREFIX = /^(?:flow|stage)\./;
+const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const HEX64_PATTERN = /^[0-9a-f]{64}$/;
+const SERENA_NAME_PATTERN = /(^|[-_])serena([-_]|$)/i;
+const ALLOWED_MODES = new Set(['real', 'demo']);
+const ALLOWED_SOURCES = new Set(['package', 'local']);
+const ALLOWED_RESOURCE_KINDS = new Set(['mcp', 'skill']);
+const ALLOWED_AGENTS = new Set(['claude', 'codex', 'pi', 'agy']);
+const ALLOWED_RESOURCE_OPS = new Set(['distribute', 'restore']);
+const ALLOWED_BACKENDS = new Set(['local', 'orca']);
+
+export const ERROR_MESSAGES = Object.freeze({
+  'bridge-rejected': '请求不符合安全白名单要求，已被本地桥接拦截。',
+  'service-unavailable': '暂时无法连接本机任务服务，当前仅可离线预览。',
+  'service-rejected': '本机任务服务拒绝了此次请求。',
+  'action-unavailable': '当前服务或模式尚未接入该受控能力。',
+  'workflow-not-connected': 'Super-X 流程入口尚未接入（任务 4 与任务 17 暂缓），不可执行。',
+  'project-mismatch': '请求引用的项目绑定与当前受控工作区不一致，已阻止操作。',
+  'dependency-missing': '存在未满足的必要前置条件或缺失模型，已阻止操作。',
+  'permission-denied': '未获得所需授权或本人确认，操作已取消。',
+  'source-unavailable': '受控数据源或原版 Magpie 暂未连接，请检查后重试。',
+  'session-not-found': '找不到对应的原会话，无法自动跳转（不猜测最近窗口）。',
+  'stale-preview': '预览已过期或状态已变化，请重新预览并确认后再试。',
+  'invalid-config': '配置或团队模板不符合安全约束，未执行写入。',
+  'duplicate-request': '相同操作正在处理中，已拦截重复提交。',
+  'request-conflict': '请求号与已有操作冲突，请重试。',
+  'invalid-response': '收到错配或过期的服务响应，已安全忽略。',
+});
+
+export const STATUS_META = Object.freeze({
+  connecting: Object.freeze({ label: '正在连接', icon: 'ring', tone: 'neutral' }),
+  connected: Object.freeze({ label: '已连接服务', icon: 'check', tone: 'ok' }),
+  unavailable: Object.freeze({ label: '服务未连接', icon: 'slash', tone: 'danger' }),
+  'waiting-user': Object.freeze({ label: '等我确认', icon: 'diamond', tone: 'warn' }),
+  'waiting-upstream': Object.freeze({ label: '等待上游', icon: 'clock', tone: 'info' }),
+  running: Object.freeze({ label: '运行中', icon: 'play', tone: 'info' }),
+  starting: Object.freeze({ label: '启动中', icon: 'play', tone: 'info' }),
+  delivered: Object.freeze({ label: '已送达', icon: 'play', tone: 'info' }),
+  'pending-confirmation': Object.freeze({ label: '待确认', icon: 'diamond', tone: 'warn' }),
+  succeeded: Object.freeze({ label: '已完成', icon: 'check', tone: 'ok' }),
+  failed: Object.freeze({ label: '失败', icon: 'cross', tone: 'danger' }),
+  cancelled: Object.freeze({ label: '已取消', icon: 'slash', tone: 'neutral' }),
+  unknown: Object.freeze({ label: '状态未知', icon: 'question', tone: 'warn' }),
+  present: Object.freeze({ label: '仅检测到存在', icon: 'dot', tone: 'neutral' }),
+  disabled: Object.freeze({ label: '已禁用', icon: 'slash', tone: 'neutral' }),
+  'not-integrated': Object.freeze({ label: '未接入', icon: 'lock', tone: 'warn' }),
+  available: Object.freeze({ label: '可用', icon: 'check', tone: 'ok' }),
+  missing: Object.freeze({ label: '缺失', icon: 'cross', tone: 'danger' }),
+  unverified: Object.freeze({ label: '未核验', icon: 'question', tone: 'warn' }),
+  unsupported: Object.freeze({ label: '不支持', icon: 'slash', tone: 'danger' }),
+  disconnected: Object.freeze({ label: '未连接', icon: 'slash', tone: 'danger' }),
+  queryable: Object.freeze({ label: '可查询', icon: 'check', tone: 'ok' }),
+  stale: Object.freeze({ label: '已陈旧', icon: 'clock', tone: 'warn' }),
+  'not-installed': Object.freeze({ label: '未安装', icon: 'cross', tone: 'danger' }),
+  'command-unavailable': Object.freeze({ label: '命令不可用', icon: 'slash', tone: 'danger' }),
+  unqueryable: Object.freeze({ label: '不可查询', icon: 'cross', tone: 'danger' }),
+  'unsafe-index': Object.freeze({ label: '索引受限', icon: 'lock', tone: 'danger' }),
+  registered: Object.freeze({ label: '已登记', icon: 'dot', tone: 'info' }),
+  applied: Object.freeze({ label: '已挂载', icon: 'ring', tone: 'info' }),
+  verified: Object.freeze({ label: '已核验', icon: 'check', tone: 'ok' }),
+  new: Object.freeze({ label: '新增', icon: 'play', tone: 'info' }),
+  unchanged: Object.freeze({ label: '无变化', icon: 'check', tone: 'neutral' }),
+  conflict: Object.freeze({ label: '有冲突', icon: 'cross', tone: 'danger' }),
+  nonportable: Object.freeze({ label: '仅本机不可迁移', icon: 'lock', tone: 'warn' }),
+});
+
+/** @returns {string} */
+export function requestId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/**
+ * UTF-8 安全编码 JSON 为 base64，兼容 ASCII 与中文字符。
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function encodeBase64Json(value) {
+  const bytes = new TextEncoder().encode(JSON.stringify(value));
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary);
+}
+
+/**
+ * UTF-8 安全解码 base64 为 JSON 对象。
+ * @param {string} payload
+ * @returns {any}
+ */
+export function decodeBase64Json(payload) {
+  const binary = atob(payload);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return JSON.parse(new TextDecoder('utf-8').decode(bytes));
+}
+
+/**
+ * @param {string} payload
+ * @returns {Promise<string>}
+ */
+export async function callWailsBridge(payload) {
+  const { Call } = await import(WAILS_RUNTIME);
+  return Call.ByName(BRIDGE_METHOD, payload);
+}
+
+/**
+ * @param {string} code
+ * @returns {string}
+ */
+/**
+ * @param {object} obj
+ * @param {string} key
+ * @returns {boolean}
+ */
+export function hasOwnKey(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+/**
+ * @param {string} code
+ * @returns {string}
+ */
+export function messageForCode(code) {
+  return hasOwnKey(ERROR_MESSAGES, code)
+    ? ERROR_MESSAGES[/** @type {keyof typeof ERROR_MESSAGES} */ (code)]
+    : ERROR_MESSAGES['service-unavailable'];
+}
+
+/**
+ * @param {Record<string, unknown>} obj
+ * @param {readonly string[]} required
+ * @param {readonly string[]} [optional]
+ */
+/**
+ * @param {Record<string, unknown>} obj
+ * @param {readonly string[]} required
+ * @param {...any} rest
+ */
+function hasOnlyKeys(obj, required, ...rest) {
+  /** @type {readonly string[]} */
+  const optional = rest[0] ?? [];
+  const allowed = new Set([...required, ...optional]);
+  for (const key of required) {
+    if (!hasOwnKey(obj, key)) return false;
+  }
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) return false;
+  }
+  return true;
+}
+
+/**
+ * @param {unknown} value
+ * @returns {value is string}
+ */
+function validId(value) {
+  return typeof value === 'string' && ID_PATTERN.test(value);
+}
+
+/**
+ * @param {unknown} value
+ * @returns {value is string}
+ */
+function validHex64(value) {
+  return typeof value === 'string' && HEX64_PATTERN.test(value);
+}
+
+/**
+ * 校验并规范化动作参数，杜绝多余字段、路径、正文与未批准动作。
+ * @param {string} action
+ * @param {unknown} ref
+ * @returns {{ ok: true, params: Record<string, unknown>, projectId?: string, rootBindingId?: string } | { ok: false, code: keyof typeof ERROR_MESSAGES }}
+ */
+export function validateActionRef(action, ref) {
+  if (typeof action !== 'string') return { ok: false, code: 'bridge-rejected' };
+  if (FLOW_DISABLED_PREFIX.test(action)) return { ok: false, code: 'workflow-not-connected' };
+  if (!ALLOWED_ACTION_SET.has(action)) return { ok: false, code: 'bridge-rejected' };
+  if (!ref || typeof ref !== 'object' || Array.isArray(ref)) return { ok: false, code: 'bridge-rejected' };
+  const input = /** @type {Record<string, unknown>} */ (ref);
+
+  if (action === 'health') {
+    return Object.keys(input).length === 0 ? { ok: true, params: {} } : { ok: false, code: 'bridge-rejected' };
+  }
+
+  const projectId = input.projectId;
+  const rootBindingId = input.rootBindingId;
+  if (!validId(projectId) || !validId(rootBindingId)) return { ok: false, code: 'bridge-rejected' };
+
+  switch (action) {
+    case 'workbench.state': {
+      if (!hasOnlyKeys(input, ['projectId', 'rootBindingId', 'mode']) || typeof input.mode !== 'string' || !ALLOWED_MODES.has(input.mode)) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      return { ok: true, projectId, rootBindingId, params: { projectId, rootBindingId, mode: input.mode } };
+    }
+    case 'project.check': {
+      if (!hasOnlyKeys(input, ['projectId', 'rootBindingId'])) return { ok: false, code: 'bridge-rejected' };
+      return { ok: true, projectId, rootBindingId, params: { projectId, rootBindingId } };
+    }
+    case 'project.prepare-graph': {
+      if (!hasOnlyKeys(input, ['projectId', 'rootBindingId', 'previewFingerprint']) || !validHex64(input.previewFingerprint)) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      return { ok: true, projectId, rootBindingId, params: { projectId, rootBindingId, previewFingerprint: input.previewFingerprint } };
+    }
+    case 'team.preview': {
+      if (!hasOnlyKeys(input, ['projectId', 'rootBindingId', 'sourceKind'], ['templateId'])
+        || typeof input.sourceKind !== 'string' || !ALLOWED_SOURCES.has(input.sourceKind)) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      const templateId = input.templateId;
+      if (templateId !== undefined && !validId(templateId)) return { ok: false, code: 'bridge-rejected' };
+      const params = Object.assign(
+        { projectId, rootBindingId, sourceKind: input.sourceKind },
+        templateId !== undefined ? { templateId } : {},
+      );
+      return { ok: true, projectId, rootBindingId, params };
+    }
+    case 'team.apply': {
+      if (!hasOnlyKeys(input, ['projectId', 'rootBindingId', 'sourceKind', 'previewFingerprint'], ['templateId'])
+        || typeof input.sourceKind !== 'string' || !ALLOWED_SOURCES.has(input.sourceKind)
+        || !validHex64(input.previewFingerprint)) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      const templateId = input.templateId;
+      if (templateId !== undefined && !validId(templateId)) return { ok: false, code: 'bridge-rejected' };
+      const params = Object.assign(
+        {
+          projectId,
+          rootBindingId,
+          sourceKind: input.sourceKind,
+          previewFingerprint: input.previewFingerprint,
+        },
+        templateId !== undefined ? { templateId } : {},
+      );
+      return { ok: true, projectId, rootBindingId, params };
+    }
+    case 'resource.apply': {
+      if (!hasOnlyKeys(input, ['projectId', 'rootBindingId', 'resourceKind', 'resourceId', 'agent', 'operation', 'revision'])
+        || typeof input.resourceKind !== 'string' || !ALLOWED_RESOURCE_KINDS.has(input.resourceKind)
+        || !validId(input.resourceId) || SERENA_NAME_PATTERN.test(input.resourceId)
+        || typeof input.agent !== 'string' || !ALLOWED_AGENTS.has(input.agent)
+        || typeof input.operation !== 'string' || !ALLOWED_RESOURCE_OPS.has(input.operation)
+        || !Number.isSafeInteger(input.revision) || /** @type {number} */ (input.revision) < 0) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      return {
+        ok: true,
+        projectId,
+        rootBindingId,
+        params: {
+          projectId,
+          rootBindingId,
+          resourceKind: input.resourceKind,
+          resourceId: input.resourceId,
+          agent: input.agent,
+          operation: input.operation,
+          revision: input.revision,
+        },
+      };
+    }
+    case 'review.start': {
+      if (!hasOnlyKeys(input, ['projectId', 'rootBindingId', 'templateId', 'backend'])
+        || !validId(input.templateId)
+        || typeof input.backend !== 'string' || !ALLOWED_BACKENDS.has(input.backend)) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      return { ok: true, projectId, rootBindingId, params: { projectId, rootBindingId, templateId: input.templateId, backend: input.backend } };
+    }
+    case 'board.focus': {
+      if (!hasOnlyKeys(input, ['projectId', 'rootBindingId', 'runId', 'taskId', 'attemptId', 'ownerEpoch', 'jumpRef'])
+        || !validId(input.runId) || !validId(input.taskId) || !validId(input.attemptId)
+        || !Number.isSafeInteger(input.ownerEpoch) || /** @type {number} */ (input.ownerEpoch) <= 0
+        || !validId(input.jumpRef)) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      return {
+        ok: true,
+        projectId,
+        rootBindingId,
+        params: {
+          projectId,
+          rootBindingId,
+          runId: input.runId,
+          taskId: input.taskId,
+          attemptId: input.attemptId,
+          ownerEpoch: input.ownerEpoch,
+          jumpRef: input.jumpRef,
+        },
+      };
+    }
+    default:
+      return { ok: false, code: 'bridge-rejected' };
+  }
+}
+
+/**
+ * 所有用户操作唯一受控出口：白名单校验 + 防重 + 安全编解码 + 响应归属核验 + 人话错误映射。
+ * @param {string} id
+ * @param {Record<string, unknown>} ref
+ * @param {{ bridge?: (payload: string) => Promise<string>, expectedProject?: { projectId: string, rootBindingId: string }, inflight?: Set<string>, lockKey?: string }} [options]
+ * @returns {Promise<{ ok: true, requestId: string, data?: any } | { ok: false, code: string, message: string, requestId?: string }>}
+ */
+export async function dispatchAction(id, ref, options) {
+  const opts = /** @type {{ bridge?: (payload: string) => Promise<string>, expectedProject?: { projectId: string, rootBindingId: string }, inflight?: Set<string>, lockKey?: string }} */ (options ?? {});
+  const checked = validateActionRef(id, ref);
+  if (!checked.ok) {
+    return { ok: false, code: checked.code, message: messageForCode(checked.code) };
+  }
+  if (opts.expectedProject && checked.projectId) {
+    if (opts.expectedProject.projectId !== checked.projectId
+      || opts.expectedProject.rootBindingId !== checked.rootBindingId) {
+      return { ok: false, code: 'project-mismatch', message: messageForCode('project-mismatch') };
+    }
+  }
+  const lockKey = opts.lockKey;
+  if (opts.inflight && lockKey) {
+    if (opts.inflight.has(lockKey)) {
+      return { ok: false, code: 'duplicate-request', message: messageForCode('duplicate-request') };
+    }
+    opts.inflight.add(lockKey);
+  }
+  const reqId = requestId();
+  const bridge = opts.bridge ?? callWailsBridge;
+  try {
+    const encoded = encodeBase64Json({ version: IPC_VERSION, requestId: reqId, action: id, params: checked.params });
+    const rawReply = await bridge(encoded);
+    const reply = decodeBase64Json(rawReply);
+    if (!reply || typeof reply !== 'object' || reply.version !== IPC_VERSION) {
+      return { ok: false, code: 'invalid-response', message: messageForCode('invalid-response'), requestId: reqId };
+    }
+    if (reply.ok === true) {
+      if (reply.requestId !== reqId) {
+        return { ok: false, code: 'invalid-response', message: messageForCode('invalid-response'), requestId: reqId };
+      }
+      if (checked.projectId && reply.data && typeof reply.data === 'object') {
+        const proj = reply.data.project;
+        if (proj && (proj.projectId !== checked.projectId || proj.rootBindingId !== checked.rootBindingId)) {
+          return { ok: false, code: 'project-mismatch', message: messageForCode('project-mismatch'), requestId: reqId };
+        }
+        const dataRef = reply.data.ref;
+        if (dataRef && dataRef.projectId !== checked.projectId) {
+          return { ok: false, code: 'project-mismatch', message: messageForCode('project-mismatch'), requestId: reqId };
+        }
+      }
+      return { ok: true, requestId: reqId, data: reply.data };
+    }
+    if (reply.ok === false && typeof reply.code === 'string' && hasOwnKey(ERROR_MESSAGES, reply.code)) {
+      if (reply.requestId !== undefined && reply.requestId !== reqId) {
+        return { ok: false, code: 'invalid-response', message: messageForCode('invalid-response'), requestId: reqId };
+      }
+      return { ok: false, code: reply.code, message: messageForCode(reply.code), requestId: reqId };
+    }
+    return { ok: false, code: 'service-rejected', message: messageForCode('service-rejected'), requestId: reqId };
+  } catch {
+    return { ok: false, code: 'service-unavailable', message: messageForCode('service-unavailable'), requestId: reqId };
+  } finally {
+    if (opts.inflight && lockKey) opts.inflight.delete(lockKey);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 零 innerHTML 安全 DOM / SVG 辅助工具
+// ---------------------------------------------------------------------------
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+/**
+ * 创建安全 DOM 节点（全部文本走 textContent，不使用 innerHTML）。
+ * @param {any} doc
+ * @param {string} tag
+ * @param {...any} rest
+ * @returns {any}
+ */
+export function el(doc, tag, ...rest) {
+  const safeProps = /** @type {Record<string, any>} */ (rest[0] ?? {});
+  const safeChildren = /** @type {any[]} */ (rest[1] ?? []);
+  const node = doc.createElement(tag);
+  for (const [key, val] of Object.entries(safeProps)) {
+    if (val === undefined || val === null || val === false) continue;
+    if (key === 'className') node.className = String(val);
+    else if (key === 'text') node.textContent = String(val);
+    else if (key === 'disabled') {
+      node.disabled = Boolean(val);
+      if (val) node.setAttribute('disabled', '');
+    } else if (key === 'checked') {
+      node.checked = Boolean(val);
+      if (val) node.setAttribute('checked', '');
+    } else if (key === 'value') {
+      node.value = String(val);
+      node.setAttribute('value', String(val));
+    } else if (key.startsWith('on') && typeof val === 'function') {
+      node.addEventListener(key.slice(2).toLowerCase(), val);
+    } else {
+      node.setAttribute(key, String(val));
+    }
+  }
+  for (const child of safeChildren) {
+    if (child === undefined || child === null || child === false) continue;
+    if (typeof child === 'string') {
+      const span = doc.createElement('span');
+      span.textContent = child;
+      node.appendChild(span);
+    } else {
+      node.appendChild(child);
+    }
+  }
+  return node;
+}
+
+/**
+ * 构建矢量状态图标（非颜色编码，无 emoji，兼容最严 CSP）。
+ * @param {any} doc
+ * @param {string} kind
+ */
+export function statusSvg(doc, kind) {
+  const svg = doc.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('width', '14');
+  svg.setAttribute('height', '14');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('class', 'status-icon');
+
+  const add = (/** @type {string} */ tag, /** @type {Record<string, string>} */ attrs) => {
+    const shape = doc.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) shape.setAttribute(k, v);
+    svg.appendChild(shape);
+  };
+
+  switch (kind) {
+    case 'check':
+      add('path', { d: 'M3 8.5L6.5 12L13 4.5', fill: 'none', stroke: 'currentColor', 'stroke-width': '2', 'stroke-linecap': 'round' });
+      break;
+    case 'cross':
+      add('path', { d: 'M4 4L12 12M12 4L4 12', fill: 'none', stroke: 'currentColor', 'stroke-width': '2', 'stroke-linecap': 'round' });
+      break;
+    case 'diamond':
+      add('polygon', { points: '8,2 14,8 8,14 2,8', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.8' });
+      break;
+    case 'clock':
+      add('circle', { cx: '8', cy: '8', r: '6', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.6' });
+      add('path', { d: 'M8 5V8.5L10.5 10', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.6', 'stroke-linecap': 'round' });
+      break;
+    case 'play':
+      add('polygon', { points: '5,3 13,8 5,13', fill: 'currentColor' });
+      break;
+    case 'slash':
+      add('circle', { cx: '8', cy: '8', r: '6', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.6' });
+      add('path', { d: 'M4 12L12 4', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.6' });
+      break;
+    case 'lock':
+      add('rect', { x: '3.5', y: '7', width: '9', height: '6.5', rx: '1.5', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.6' });
+      add('path', { d: 'M5.5 7V5a2.5 2.5 0 0 1 5 0v2', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.6' });
+      break;
+    case 'question':
+      add('circle', { cx: '8', cy: '8', r: '6', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.6' });
+      add('path', { d: 'M6.5 6.2a1.7 1.7 0 0 1 3 .9c0 1.2-1.5 1.4-1.5 2.4', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.5' });
+      add('circle', { cx: '8', cy: '11.8', r: '0.8', fill: 'currentColor' });
+      break;
+    case 'ring':
+      add('circle', { cx: '8', cy: '8', r: '5', fill: 'none', stroke: 'currentColor', 'stroke-width': '2' });
+      break;
+    default:
+      add('circle', { cx: '8', cy: '8', r: '3.5', fill: 'currentColor' });
+      break;
+  }
+  return svg;
+}
+
+/**
+ * 渲染具备非颜色图形 + 文字标签的状态徽章。
+ * @param {any} doc
+ * @param {string} status
+ * @param {...any} rest
+ * @returns {any}
+ */
+export function statusBadge(doc, status, ...rest) {
+  const labelOverride = typeof rest[0] === 'string' ? rest[0] : undefined;
+  const meta = hasOwnKey(STATUS_META, status)
+    ? STATUS_META[/** @type {keyof typeof STATUS_META} */ (status)]
+    : STATUS_META.unknown;
+  return el(doc, 'span', {
+    className: `badge badge-${meta.tone}`,
+    'data-status': status,
+  }, [
+    statusSvg(doc, meta.icon),
+    el(doc, 'span', { className: 'badge-text', text: labelOverride ?? meta.label }),
+  ]);
+}
+
+/**
+ * 隔离演练模式的独立合成数据（绝不复用真实项目或运行标识，也不向真实服务发送写入）。
+ */
+/** @returns {any} */
+export function createDemoSnapshot() {
+  const demoProject = { projectId: 'demo-proj-sample', rootBindingId: 'demo-root-sample' };
+  return {
+    mode: 'demo',
+    project: demoProject,
+    projects: [{ ...demoProject, label: '隔离演练样例项目（仅合成数据）' }],
+    configured: false,
+    workflow: { state: 'not-integrated', actionable: false, reasonCode: 'workflow-not-connected' },
+    readiness: {
+      state: 'unverified',
+      files: 42,
+      graph: 'missing',
+      workflow: 'unverified',
+      tools: [
+        { id: 'graphifyy', state: 'available', required: true },
+        { id: 'serena', state: 'unverified', required: false },
+        { id: 'magpie', state: 'disconnected', required: false },
+        { id: 'claude', state: 'available', required: true },
+        { id: 'codex', state: 'available', required: false },
+      ],
+      blockers: ['graphifyy'],
+      installGuides: [
+        { id: 'graphifyy', guidance: '仅演练说明：本地代码建图需确认后执行。', requiresApproval: true, state: 'preview' },
+        { id: 'serena', guidance: '仅演练说明：Serena 由独立项目准入管理，不归 Magpie。', requiresApproval: true, state: 'preview' },
+        { id: 'magpie', guidance: '仅演练说明：模型与公共资源由原版 Magpie 管理。', requiresApproval: true, state: 'preview' },
+      ],
+    },
+    templates: [
+      {
+        id: 'demo-tpl-review',
+        version: '1.0.0',
+        roles: [
+          { roleId: 'lead', cli: 'claude', modelGroup: 'demo-model-lead', count: 1, rootSafe: true },
+          { roleId: 'reviewer', cli: 'codex', modelGroup: 'demo-model-review', count: 2, rootSafe: false },
+        ],
+      },
+    ],
+    activeTeam: undefined,
+    inventory: { state: 'disconnected', guidance: 'install-or-open-magpie' },
+    serena: { managedBy: 'independent', state: 'unverified' },
+    run: undefined,
+    board: [
+      {
+        ref: { projectId: 'demo-proj-sample', runId: 'demo-run-1', taskId: 'demo-review', attemptId: 'demo-att-1' },
+        source: 'local',
+        roleId: 'reviewer',
+        phase: 'review',
+        ownerEpoch: 1,
+        instance: { instanceId: 'demo-inst-1', processEpoch: 1 },
+        state: 'waiting-user',
+        observedAt: 0,
+        jumpRef: 'demo-jump-1',
+      },
+    ],
+  };
+}

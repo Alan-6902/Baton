@@ -22,22 +22,30 @@ import (
 
 // 与 src/workbench/ipc.ts、service.ts 的线协议一致；版本锁 protocol 段记录同一组值，测试逐项核对。
 const (
-	ipcVersion      = 1
-	socketName      = "workbench.sock"
-	keyName         = "workbench.key"
-	managerLockName = "window.lock"
-	keyBytes        = 32
-	bootstrapFD     = 3 // 首次启动时服务经这个专用管道交回凭据
-	bootstrapFlag   = "--bootstrap-fd3"
-	maxRequestBytes = 4096
-	maxReplyBytes   = 4096
-	maxSocketBytes  = 103 // macOS sockaddr_un.sun_path 留出结尾 NUL
-	boundNameBytes  = 18  // 服务先绑定的同目录临时名：分隔符、点号与 16 位十六进制
-	actionHealth    = "health"
-	privateDirMode  = 0o700
-	privateFileMode = 0o600
-	ioTimeout       = 5 * time.Second
-	startTimeout    = 15 * time.Second
+	ipcVersion           = 1
+	socketName           = "workbench.sock"
+	keyName              = "workbench.key"
+	managerLockName      = "window.lock"
+	keyBytes             = 32
+	bootstrapFD          = 3 // 首次启动时服务经这个专用管道交回凭据
+	bootstrapFlag        = "--bootstrap-fd3"
+	maxRequestBytes      = 4096
+	maxReplyBytes        = 65536
+	maxSocketBytes       = 103 // macOS sockaddr_un.sun_path 留出结尾 NUL
+	boundNameBytes       = 18  // 服务先绑定的同目录临时名：分隔符、点号与 16 位十六进制
+	actionHealth         = "health"
+	actionWorkbenchState = "workbench.state"
+	actionProjectCheck   = "project.check"
+	actionPrepareGraph   = "project.prepare-graph"
+	actionTeamPreview    = "team.preview"
+	actionTeamApply      = "team.apply"
+	actionResourceApply  = "resource.apply"
+	actionReviewStart    = "review.start"
+	actionBoardFocus     = "board.focus"
+	privateDirMode       = 0o700
+	privateFileMode      = 0o600
+	ioTimeout            = 5 * time.Second
+	startTimeout         = 15 * time.Second
 )
 
 // 交给窗口的错误只用固定代码，不带路径、凭据或服务原文。
@@ -53,8 +61,47 @@ var (
 )
 
 var (
-	requestIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	challengePattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	requestIDPattern   = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	challengePattern   = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	idPattern          = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+	fingerprintPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	serenaNamePattern  = regexp.MustCompile(`(?i)(^|[-_])serena([-_]|$)`)
+
+	allowedActions = []string{
+		actionHealth,
+		actionWorkbenchState,
+		actionProjectCheck,
+		actionPrepareGraph,
+		actionTeamPreview,
+		actionTeamApply,
+		actionResourceApply,
+		actionReviewStart,
+		actionBoardFocus,
+	}
+
+	allowedModes         = map[string]bool{"real": true, "demo": true}
+	allowedSourceKinds   = map[string]bool{"package": true, "local": true}
+	allowedResourceKinds = map[string]bool{"mcp": true, "skill": true}
+	allowedAgents        = map[string]bool{"claude": true, "codex": true, "pi": true, "agy": true}
+	allowedResourceOps   = map[string]bool{"distribute": true, "restore": true}
+	allowedBackends      = map[string]bool{"local": true, "orca": true}
+	allowedErrorCodes    = map[string]bool{
+		"bridge-rejected":        true,
+		"service-unavailable":    true,
+		"service-rejected":       true,
+		"action-unavailable":     true,
+		"workflow-not-connected": true,
+		"project-mismatch":       true,
+		"dependency-missing":     true,
+		"permission-denied":      true,
+		"source-unavailable":     true,
+		"session-not-found":      true,
+		"stale-preview":          true,
+		"invalid-config":         true,
+		"duplicate-request":      true,
+		"request-conflict":       true,
+		"invalid-response":       true,
+	}
 )
 
 // serviceRuntime 是一次启动用到的私有目录、包内 Node 与服务入口，均为绝对路径。
@@ -160,10 +207,18 @@ type session struct {
 }
 
 type serviceRequest struct {
-	Version   int      `json:"version"`
-	RequestID string   `json:"requestId"`
-	Action    string   `json:"action"`
-	Params    struct{} `json:"params"`
+	Version   int    `json:"version"`
+	RequestID string `json:"requestId"`
+	Action    string `json:"action"`
+	Params    any    `json:"params"`
+}
+
+type parsedWindowRequest struct {
+	line          []byte
+	id            string
+	action        string
+	projectID     string
+	rootBindingID string
 }
 
 type healthReply struct {
@@ -172,9 +227,23 @@ type healthReply struct {
 	OK        bool   `json:"ok"`
 }
 
+type actionDataReply struct {
+	Version   int             `json:"version"`
+	RequestID string          `json:"requestId"`
+	OK        bool            `json:"ok"`
+	Data      json.RawMessage `json:"data"`
+}
+
+type actionErrorReply struct {
+	Version   int    `json:"version"`
+	RequestID string `json:"requestId"`
+	OK        bool   `json:"ok"`
+	Code      string `json:"code"`
+}
+
 // Call 校验窗口请求后转发给服务，只把核对过的应答交回窗口。
 func (b *Bridge) Call(request []byte) ([]byte, error) {
-	line, id, err := parseWindowRequest(request)
+	parsed, err := parseWindowRequest(request)
 	if err != nil {
 		return nil, errBridgeRejected
 	}
@@ -185,7 +254,7 @@ func (b *Bridge) Call(request []byte) ([]byte, error) {
 			return nil, err
 		}
 	}
-	reply, err := b.session.exchange(line, id)
+	reply, err := b.session.exchange(parsed)
 	if err != nil {
 		b.drop()
 		return nil, err
@@ -345,17 +414,37 @@ func (s *session) handshake(key []byte) error {
 }
 
 // exchange 发出规范化请求，只接受同一请求号的成功应答；服务拒绝时会关闭连接。
-func (s *session) exchange(line []byte, id string) ([]byte, error) {
-	if err := s.writeLine(line); err != nil {
+func (s *session) exchange(req parsedWindowRequest) ([]byte, error) {
+	if err := s.writeLine(req.line); err != nil {
 		return nil, errServiceUnavailable
 	}
 	reply, err := s.readMessage()
 	if err != nil {
 		return nil, err
 	}
+	if req.action == actionHealth {
+		switch {
+		case hasKeys(reply, "version", "requestId", "ok") && string(reply["ok"]) == "true" && jsonString(reply["requestId"]) == req.id:
+			return json.Marshal(healthReply{Version: ipcVersion, RequestID: req.id, OK: true})
+		case hasKeys(reply, "version", "ok", "error") && string(reply["ok"]) == "false":
+			return nil, errServiceRejected
+		}
+		return nil, errServiceUnavailable
+	}
 	switch {
-	case hasKeys(reply, "version", "requestId", "ok") && string(reply["ok"]) == "true" && jsonString(reply["requestId"]) == id:
-		return json.Marshal(healthReply{Version: ipcVersion, RequestID: id, OK: true})
+	case hasKeys(reply, "version", "requestId", "ok", "data") && string(reply["ok"]) == "true" && jsonString(reply["requestId"]) == req.id:
+		if !verifyResponseScope(reply["data"], req.projectID, req.rootBindingID) {
+			return nil, errServiceUnavailable
+		}
+		return json.Marshal(actionDataReply{Version: ipcVersion, RequestID: req.id, OK: true, Data: reply["data"]})
+	case hasKeys(reply, "version", "requestId", "ok") && string(reply["ok"]) == "true" && jsonString(reply["requestId"]) == req.id:
+		return json.Marshal(healthReply{Version: ipcVersion, RequestID: req.id, OK: true})
+	case hasKeys(reply, "version", "requestId", "ok", "code") && string(reply["ok"]) == "false" && jsonString(reply["requestId"]) == req.id:
+		code := jsonString(reply["code"])
+		if !allowedErrorCodes[code] {
+			return nil, errServiceUnavailable
+		}
+		return json.Marshal(actionErrorReply{Version: ipcVersion, RequestID: req.id, OK: false, Code: code})
 	case hasKeys(reply, "version", "ok", "error") && string(reply["ok"]) == "false":
 		return nil, errServiceRejected
 	}
@@ -407,27 +496,281 @@ func jsonString(raw json.RawMessage) string {
 }
 
 // parseWindowRequest 严格校验窗口请求：键名逐字匹配、只允许健康检查、参数为空对象；转发重新编码的规范请求，不转发窗口原文。
-func parseWindowRequest(raw []byte) ([]byte, string, error) {
+func jsonInt(raw json.RawMessage) (int, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] == '"' {
+		return 0, false
+	}
+	v, err := strconv.Atoi(string(trimmed))
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+func hasOnlyAllowedKeys(fields map[string]json.RawMessage, required []string, optional []string) bool {
+	if fields == nil {
+		return false
+	}
+	allow := make(map[string]bool, len(required)+len(optional))
+	for _, k := range required {
+		if _, ok := fields[k]; !ok {
+			return false
+		}
+		allow[k] = true
+	}
+	for _, k := range optional {
+		allow[k] = true
+	}
+	for k := range fields {
+		if !allow[k] {
+			return false
+		}
+	}
+	return true
+}
+
+func verifyResponseScope(raw json.RawMessage, projectID, rootBindingID string) bool {
+	var data map[string]json.RawMessage
+	if json.Unmarshal(raw, &data) != nil || data == nil {
+		return false
+	}
+	if projectID == "" {
+		return true
+	}
+	if projRaw, ok := data["project"]; ok {
+		var proj struct {
+			ProjectID     string `json:"projectId"`
+			RootBindingID string `json:"rootBindingId"`
+		}
+		if json.Unmarshal(projRaw, &proj) != nil || proj.ProjectID != projectID || proj.RootBindingID != rootBindingID {
+			return false
+		}
+	}
+	if refRaw, ok := data["ref"]; ok {
+		var ref struct {
+			ProjectID string `json:"projectId"`
+		}
+		if json.Unmarshal(refRaw, &ref) != nil || ref.ProjectID != projectID {
+			return false
+		}
+	}
+	if runRaw, ok := data["run"]; ok && string(bytes.TrimSpace(runRaw)) != "null" {
+		var run struct {
+			ProjectID     string `json:"projectId"`
+			RootBindingID string `json:"rootBindingId"`
+		}
+		if json.Unmarshal(runRaw, &run) != nil || run.ProjectID != projectID || run.RootBindingID != rootBindingID {
+			return false
+		}
+	}
+	if boardRaw, ok := data["board"]; ok {
+		var rows []struct {
+			Ref struct {
+				ProjectID string `json:"projectId"`
+			} `json:"ref"`
+		}
+		if json.Unmarshal(boardRaw, &rows) != nil {
+			return false
+		}
+		for _, row := range rows {
+			if row.Ref.ProjectID != projectID {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// parseWindowRequest 严格校验窗口请求：键名逐字匹配、只允许白名单受控动作和受限标识参数；转发重新编码的规范请求，不转发窗口原文。
+func parseWindowRequest(raw []byte) (parsedWindowRequest, error) {
 	if len(raw) > maxRequestBytes {
-		return nil, "", errBridgeRejected
+		return parsedWindowRequest{}, errBridgeRejected
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	var fields map[string]json.RawMessage
 	if err := decoder.Decode(&fields); err != nil || !hasKeys(fields, "version", "requestId", "action", "params") {
-		return nil, "", errBridgeRejected
+		return parsedWindowRequest{}, errBridgeRejected
 	}
 	if _, err := decoder.Token(); !errors.Is(err, io.EOF) {
-		return nil, "", errBridgeRejected
+		return parsedWindowRequest{}, errBridgeRejected
 	}
 	id := jsonString(fields["requestId"])
+	action := jsonString(fields["action"])
 	var params map[string]json.RawMessage
 	if string(fields["version"]) != strconv.Itoa(ipcVersion) || !requestIDPattern.MatchString(id) ||
-		jsonString(fields["action"]) != actionHealth || json.Unmarshal(fields["params"], &params) != nil || params == nil || len(params) != 0 {
-		return nil, "", errBridgeRejected
+		json.Unmarshal(fields["params"], &params) != nil || params == nil {
+		return parsedWindowRequest{}, errBridgeRejected
 	}
-	line, err := json.Marshal(serviceRequest{Version: ipcVersion, RequestID: id, Action: actionHealth})
+
+	var (
+		canonicalParams any
+		projectID       string
+		rootBindingID   string
+	)
+
+	requireProject := func() bool {
+		projectID = jsonString(params["projectId"])
+		rootBindingID = jsonString(params["rootBindingId"])
+		return idPattern.MatchString(projectID) && idPattern.MatchString(rootBindingID)
+	}
+
+	switch action {
+	case actionHealth:
+		if len(params) != 0 {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		canonicalParams = struct{}{}
+	case actionWorkbenchState:
+		if !hasKeys(params, "projectId", "rootBindingId", "mode") || !requireProject() {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		mode := jsonString(params["mode"])
+		if !allowedModes[mode] {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		canonicalParams = struct {
+			ProjectID     string `json:"projectId"`
+			RootBindingID string `json:"rootBindingId"`
+			Mode          string `json:"mode"`
+		}{projectID, rootBindingID, mode}
+	case actionProjectCheck:
+		if !hasKeys(params, "projectId", "rootBindingId") || !requireProject() {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		canonicalParams = struct {
+			ProjectID     string `json:"projectId"`
+			RootBindingID string `json:"rootBindingId"`
+		}{projectID, rootBindingID}
+	case actionPrepareGraph:
+		if !hasKeys(params, "projectId", "rootBindingId", "previewFingerprint") || !requireProject() {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		fp := jsonString(params["previewFingerprint"])
+		if !fingerprintPattern.MatchString(fp) {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		canonicalParams = struct {
+			ProjectID          string `json:"projectId"`
+			RootBindingID      string `json:"rootBindingId"`
+			PreviewFingerprint string `json:"previewFingerprint"`
+		}{projectID, rootBindingID, fp}
+	case actionTeamPreview:
+		if !hasOnlyAllowedKeys(params, []string{"projectId", "rootBindingId", "sourceKind"}, []string{"templateId"}) || !requireProject() {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		sourceKind := jsonString(params["sourceKind"])
+		if !allowedSourceKinds[sourceKind] {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		tplID := ""
+		if rawTpl, ok := params["templateId"]; ok {
+			tplID = jsonString(rawTpl)
+			if !idPattern.MatchString(tplID) {
+				return parsedWindowRequest{}, errBridgeRejected
+			}
+		}
+		canonicalParams = struct {
+			ProjectID     string `json:"projectId"`
+			RootBindingID string `json:"rootBindingId"`
+			SourceKind    string `json:"sourceKind"`
+			TemplateID    string `json:"templateId,omitempty"`
+		}{projectID, rootBindingID, sourceKind, tplID}
+	case actionTeamApply:
+		if !hasOnlyAllowedKeys(params, []string{"projectId", "rootBindingId", "sourceKind", "previewFingerprint"}, []string{"templateId"}) || !requireProject() {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		sourceKind := jsonString(params["sourceKind"])
+		fp := jsonString(params["previewFingerprint"])
+		if !allowedSourceKinds[sourceKind] || !fingerprintPattern.MatchString(fp) {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		tplID := ""
+		if rawTpl, ok := params["templateId"]; ok {
+			tplID = jsonString(rawTpl)
+			if !idPattern.MatchString(tplID) {
+				return parsedWindowRequest{}, errBridgeRejected
+			}
+		}
+		canonicalParams = struct {
+			ProjectID          string `json:"projectId"`
+			RootBindingID      string `json:"rootBindingId"`
+			SourceKind         string `json:"sourceKind"`
+			TemplateID         string `json:"templateId,omitempty"`
+			PreviewFingerprint string `json:"previewFingerprint"`
+		}{projectID, rootBindingID, sourceKind, tplID, fp}
+	case actionResourceApply:
+		if !hasKeys(params, "projectId", "rootBindingId", "resourceKind", "resourceId", "agent", "operation", "revision") || !requireProject() {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		resKind := jsonString(params["resourceKind"])
+		resID := jsonString(params["resourceId"])
+		agent := jsonString(params["agent"])
+		op := jsonString(params["operation"])
+		rev, revOK := jsonInt(params["revision"])
+		if !allowedResourceKinds[resKind] || !idPattern.MatchString(resID) || serenaNamePattern.MatchString(resID) ||
+			!allowedAgents[agent] || !allowedResourceOps[op] || !revOK || rev < 0 {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		canonicalParams = struct {
+			ProjectID     string `json:"projectId"`
+			RootBindingID string `json:"rootBindingId"`
+			ResourceKind  string `json:"resourceKind"`
+			ResourceID    string `json:"resourceId"`
+			Agent         string `json:"agent"`
+			Operation     string `json:"operation"`
+			Revision      int    `json:"revision"`
+		}{projectID, rootBindingID, resKind, resID, agent, op, rev}
+	case actionReviewStart:
+		if !hasKeys(params, "projectId", "rootBindingId", "templateId", "backend") || !requireProject() {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		tplID := jsonString(params["templateId"])
+		backend := jsonString(params["backend"])
+		if !idPattern.MatchString(tplID) || !allowedBackends[backend] {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		canonicalParams = struct {
+			ProjectID     string `json:"projectId"`
+			RootBindingID string `json:"rootBindingId"`
+			TemplateID    string `json:"templateId"`
+			Backend       string `json:"backend"`
+		}{projectID, rootBindingID, tplID, backend}
+	case actionBoardFocus:
+		if !hasKeys(params, "projectId", "rootBindingId", "runId", "taskId", "attemptId", "ownerEpoch", "jumpRef") || !requireProject() {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		runID := jsonString(params["runId"])
+		taskID := jsonString(params["taskId"])
+		attemptID := jsonString(params["attemptId"])
+		ownerEpoch, epochOK := jsonInt(params["ownerEpoch"])
+		jumpRef := jsonString(params["jumpRef"])
+		if !idPattern.MatchString(runID) || !idPattern.MatchString(taskID) || !idPattern.MatchString(attemptID) ||
+			!epochOK || ownerEpoch <= 0 || !idPattern.MatchString(jumpRef) {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		canonicalParams = struct {
+			ProjectID     string `json:"projectId"`
+			RootBindingID string `json:"rootBindingId"`
+			RunID         string `json:"runId"`
+			TaskID        string `json:"taskId"`
+			AttemptID     string `json:"attemptId"`
+			OwnerEpoch    int    `json:"ownerEpoch"`
+			JumpRef       string `json:"jumpRef"`
+		}{projectID, rootBindingID, runID, taskID, attemptID, ownerEpoch, jumpRef}
+	default:
+		return parsedWindowRequest{}, errBridgeRejected
+	}
+
+	line, err := json.Marshal(serviceRequest{Version: ipcVersion, RequestID: id, Action: action, Params: canonicalParams})
 	if err != nil {
-		return nil, "", errBridgeRejected
+		return parsedWindowRequest{}, errBridgeRejected
 	}
-	return line, id, nil
+	return parsedWindowRequest{
+		line:          line,
+		id:            id,
+		action:        action,
+		projectID:     projectID,
+		rootBindingID: rootBindingID,
+	}, nil
 }

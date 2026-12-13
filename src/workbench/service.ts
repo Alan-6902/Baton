@@ -5,7 +5,18 @@ import { createServer, type Socket } from 'node:net';
 import { isAbsolute, join } from 'node:path';
 import { z } from 'zod';
 import { FRAME_REASON_CODES, FRAME_SOURCES, FRAME_STATES, parseFrame, type StatusFrame } from './contracts.js';
-import { acceptRequest, createDispatcher, IPC_VERSION, KEY_BYTES, Peer, runIdSchema, type ActionMap, type Request } from './ipc.js';
+import {
+  acceptRequest,
+  createDispatcher,
+  DESKTOP_ERROR_CODES,
+  IPC_VERSION,
+  KEY_BYTES,
+  Peer,
+  runIdSchema,
+  type ActionMap,
+  type DesktopErrorCode,
+  type Request,
+} from './ipc.js';
 import { ensurePrivateDirectory, PRIVATE_FILE_MODE, readPrivateFile } from './storage.js';
 
 const SOCKET_NAME = 'workbench.sock';
@@ -43,12 +54,208 @@ const boardRowSchema = z.strictObject({
 export type BoardRow = z.infer<typeof boardRowSchema>;
 const boardSnapshot = z.array(boardRowSchema);
 
+// 受控桌面动作投影校验：只依赖打包清单内的 zod 与核心模块，绝不放行自由文本、路径或凭据。
+const versionText = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/);
+const hex64 = z.string().regex(/^[0-9a-f]{64}$/);
+const nonNegInt = z.number().int().safe().nonnegative();
+const safeItemKey = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/);
+const safeLabel = z.string().min(1).max(160).refine(text => !/[\r\n\0]/.test(text) && !text.includes('/Users/'));
+const cliIdEnum = z.enum(['claude', 'codex', 'pi', 'agy']);
+const toolIdEnum = z.enum(['graphifyy', 'serena', 'magpie', 'tmux', 'claude', 'codex', 'pi', 'agy']);
+const graphStatusEnum = z.enum([
+  'not-installed', 'command-unavailable', 'unverified', 'missing', 'stale',
+  'unqueryable', 'queryable', 'unsafe-index', 'failed',
+]);
+const projectRefSchema = z.strictObject({ projectId: runIdSchema, rootBindingId: runIdSchema });
+const refStrictSchema = z.strictObject({
+  projectId: runIdSchema, runId: runIdSchema, taskId: runIdSchema, attemptId: runIdSchema,
+});
+const workflowProjectionSchema = z.strictObject({
+  state: z.literal('not-integrated'),
+  actionable: z.literal(false),
+  reasonCode: z.literal('workflow-not-connected'),
+});
+const toolStatusSchema = z.strictObject({
+  id: toolIdEnum,
+  state: z.enum(['available', 'missing', 'unverified', 'unsupported', 'disconnected']),
+  required: z.boolean(),
+});
+const installGuideSchema = z.strictObject({
+  id: toolIdEnum,
+  guidance: safeLabel,
+  requiresApproval: z.literal(true),
+  state: z.literal('preview'),
+});
+const readinessProjectionSchema = z.strictObject({
+  state: z.enum(['invalid-root', 'wrong-root', 'over-limit', 'unverified', 'checked']),
+  files: nonNegInt.optional(),
+  graph: graphStatusEnum,
+  workflow: z.literal('unverified'),
+  tools: z.array(toolStatusSchema),
+  blockers: z.array(toolIdEnum),
+  installGuides: z.array(installGuideSchema).optional(),
+  graphPreviewFingerprint: hex64.optional(),
+});
+const roleSummarySchema = z.strictObject({
+  roleId: runIdSchema,
+  cli: cliIdEnum,
+  modelGroup: runIdSchema,
+  count: epoch,
+  rootSafe: z.boolean(),
+});
+const templateSummarySchema = z.strictObject({
+  id: runIdSchema,
+  version: versionText,
+  roles: z.array(roleSummarySchema).min(1),
+});
+const activeTeamSchema = z.strictObject({
+  id: runIdSchema,
+  version: versionText,
+  actualModel: z.literal('unconfirmed'),
+  roles: z.array(roleSummarySchema).min(1),
+});
+const configChangeSchema = z.strictObject({
+  owner: z.enum(['baton', 'magpie', 'host']),
+  item: safeItemKey,
+  state: z.enum([
+    'new', 'unchanged', 'conflict', 'verified', 'missing', 'registered',
+    'applied', 'unsupported', 'disconnected', 'nonportable',
+  ]),
+});
+const resourceRefProjectionSchema = z.strictObject({
+  kind: z.enum(['mcp', 'skill']),
+  id: runIdSchema.refine(value => !/(^|[-_])serena([-_]|$)/i.test(value)),
+  agent: cliIdEnum,
+  route: z.enum(['direct', 'shared', 'hub', 'routed']),
+  localOnly: z.boolean(),
+  perCallApproval: z.boolean(),
+});
+const inventoryProjectionSchema = z.discriminatedUnion('state', [
+  z.strictObject({ state: z.literal('disconnected'), guidance: z.literal('install-or-open-magpie') }),
+  z.strictObject({ state: z.literal('unsupported'), guidance: z.literal('open-magpie') }),
+  z.strictObject({
+    state: z.literal('connected'),
+    revision: nonNegInt,
+    resources: z.array(z.strictObject({
+      ref: resourceRefProjectionSchema,
+      state: z.enum(['registered', 'applied', 'verified', 'unsupported']),
+    })),
+  }),
+]);
+const isolatedRunSchema = z.strictObject({
+  runId: runIdSchema,
+  projectId: runIdSchema,
+  rootBindingId: runIdSchema,
+  teamId: runIdSchema,
+  teamVersion: versionText,
+  backend: z.enum(['local', 'orca']),
+  isolated: z.literal(true),
+  tasks: z.array(z.strictObject({
+    taskId: runIdSchema,
+    roleId: runIdSchema,
+    phase: runIdSchema,
+    state: z.enum(FRAME_STATES),
+    attemptId: runIdSchema,
+  })),
+});
+
+const desktopDataSchemas = {
+  'workbench.state': z.strictObject({
+    mode: z.enum(['real', 'demo']),
+    project: projectRefSchema,
+    projects: z.array(z.strictObject({ projectId: runIdSchema, rootBindingId: runIdSchema, label: safeLabel })),
+    configured: z.boolean(),
+    workflow: workflowProjectionSchema,
+    readiness: readinessProjectionSchema,
+    templates: z.array(templateSummarySchema),
+    activeTeam: activeTeamSchema.optional(),
+    inventory: inventoryProjectionSchema,
+    serena: z.strictObject({ managedBy: z.literal('independent'), state: z.enum(['unverified', 'registered', 'available']) }),
+    run: isolatedRunSchema.optional(),
+    board: boardSnapshot,
+  }),
+  'project.check': z.strictObject({
+    project: projectRefSchema,
+    readiness: readinessProjectionSchema,
+  }),
+  'project.prepare-graph': z.strictObject({
+    project: projectRefSchema,
+    graph: graphStatusEnum,
+  }),
+  'team.preview': z.strictObject({
+    project: projectRefSchema,
+    previewFingerprint: hex64,
+    source: z.enum(['package', 'local']),
+    team: templateSummarySchema,
+    changes: z.array(configChangeSchema),
+    actualModel: z.literal('unconfirmed'),
+    blocked: z.boolean(),
+  }),
+  'team.apply': z.strictObject({
+    project: projectRefSchema,
+    team: activeTeamSchema,
+  }),
+  'resource.apply': z.strictObject({
+    project: projectRefSchema,
+    resultState: z.enum(['registered', 'applied', 'verified']),
+    inventory: inventoryProjectionSchema,
+  }),
+  'review.start': z.strictObject({
+    project: projectRefSchema,
+    run: isolatedRunSchema,
+    board: boardSnapshot,
+  }),
+  'board.focus': z.strictObject({
+    project: projectRefSchema,
+    ref: refStrictSchema,
+    ownerEpoch: epoch,
+    jumpRef: runIdSchema,
+    focusState: z.enum(['focused-isolated', 'manual-entry-required']),
+  }),
+} as const;
+
+export type DesktopActionName = keyof typeof desktopDataSchemas;
+export type DesktopActionDataMap = { [K in DesktopActionName]: z.infer<(typeof desktopDataSchemas)[K]> };
+export type DesktopActionOutcome<K extends DesktopActionName = DesktopActionName> =
+  | { readonly ok: true; readonly data: DesktopActionDataMap[K] }
+  | { readonly ok: false; readonly code: DesktopErrorCode };
+
+const desktopErrorCodeSchema = z.enum(DESKTOP_ERROR_CODES);
+
+export interface DesktopActionHandlers {
+  readonly workbenchState?: (
+    params: Extract<Request, { action: 'workbench.state' }>['params'],
+  ) => Promise<DesktopActionOutcome<'workbench.state'>>;
+  readonly checkProject?: (
+    params: Extract<Request, { action: 'project.check' }>['params'],
+  ) => Promise<DesktopActionOutcome<'project.check'>>;
+  readonly prepareGraph?: (
+    params: Extract<Request, { action: 'project.prepare-graph' }>['params'],
+  ) => Promise<DesktopActionOutcome<'project.prepare-graph'>>;
+  readonly previewTeam?: (
+    params: Extract<Request, { action: 'team.preview' }>['params'],
+  ) => Promise<DesktopActionOutcome<'team.preview'>>;
+  readonly applyTeam?: (
+    params: Extract<Request, { action: 'team.apply' }>['params'],
+  ) => Promise<DesktopActionOutcome<'team.apply'>>;
+  readonly applyResource?: (
+    params: Extract<Request, { action: 'resource.apply' }>['params'],
+  ) => Promise<DesktopActionOutcome<'resource.apply'>>;
+  readonly startReview?: (
+    params: Extract<Request, { action: 'review.start' }>['params'],
+  ) => Promise<DesktopActionOutcome<'review.start'>>;
+  readonly focusOrigin?: (
+    params: Extract<Request, { action: 'board.focus' }>['params'],
+  ) => Promise<DesktopActionOutcome<'board.focus'>>;
+}
+
 export interface ServeWorkbenchOptions {
   readonly statusChannel?: StatusChannelAdapter;
   readonly closeStatusChannelOnClose?: boolean;
   readonly coordinator?: CoordinatorFrameSink;
   readonly closeCoordinatorOnClose?: boolean;
   readonly readBoard?: () => Promise<readonly BoardRow[]>;
+  readonly desktop?: DesktopActionHandlers;
 }
 
 export interface ServiceHandle {
@@ -81,7 +288,86 @@ function encode(message: object): string {
 
 type Subscription = Extract<Request, { action: 'subscribe' }>['params'];
 
-async function receive(socket: Socket, key: Buffer, execute: (request: Request) => Promise<void>,
+function isDesktopAction(action: Request['action']): action is DesktopActionName {
+  return action !== 'health' && action !== 'subscribe';
+}
+
+function buildDesktopActionMap(
+  handlers: ActionMap,
+  options?: ServeWorkbenchOptions,
+): ActionMap {
+  const desktop = options?.desktop;
+  const runDesktop = async <K extends DesktopActionName>(
+    action: K,
+    params: { projectId: string; rootBindingId: string },
+    invoke?: () => Promise<DesktopActionOutcome<K>>,
+  ): Promise<DesktopActionOutcome<K>> => {
+    if (!invoke) return { ok: false, code: 'action-unavailable' };
+    const outcome = await invoke();
+    if (!outcome.ok) {
+      return { ok: false, code: desktopErrorCodeSchema.parse(outcome.code) };
+    }
+    const parsed = desktopDataSchemas[action].parse(outcome.data) as DesktopActionDataMap[K];
+    if (parsed.project.projectId !== params.projectId || parsed.project.rootBindingId !== params.rootBindingId) {
+      return { ok: false, code: 'project-mismatch' };
+    }
+    if ('ref' in parsed && parsed.ref.projectId !== params.projectId) {
+      return { ok: false, code: 'project-mismatch' };
+    }
+    if ('run' in parsed && parsed.run && (parsed.run.projectId !== params.projectId || parsed.run.rootBindingId !== params.rootBindingId)) {
+      return { ok: false, code: 'project-mismatch' };
+    }
+    if ('board' in parsed && parsed.board.some(row => row.ref.projectId !== params.projectId)) {
+      return { ok: false, code: 'project-mismatch' };
+    }
+    return { ok: true, data: parsed };
+  };
+
+  return {
+    ...handlers,
+    'workbench.state': async params => {
+      if (desktop?.workbenchState) {
+        return runDesktop('workbench.state', params, () => desktop.workbenchState!(params));
+      }
+      const rows = options?.readBoard ? boardSnapshot.parse(await options.readBoard()) : [];
+      const filtered = rows.filter(row => row.ref.projectId === params.projectId);
+      return {
+        ok: true,
+        data: desktopDataSchemas['workbench.state'].parse({
+          mode: params.mode,
+          project: { projectId: params.projectId, rootBindingId: params.rootBindingId },
+          projects: [{ projectId: params.projectId, rootBindingId: params.rootBindingId, label: params.projectId }],
+          configured: false,
+          workflow: { state: 'not-integrated', actionable: false, reasonCode: 'workflow-not-connected' },
+          readiness: {
+            state: 'unverified',
+            graph: 'unverified',
+            workflow: 'unverified',
+            tools: [
+              { id: 'graphifyy', state: 'unverified', required: true },
+              { id: 'serena', state: 'unverified', required: false },
+              { id: 'magpie', state: 'disconnected', required: false },
+            ],
+            blockers: [],
+          },
+          templates: [],
+          inventory: { state: 'disconnected', guidance: 'install-or-open-magpie' },
+          serena: { managedBy: 'independent', state: 'unverified' },
+          board: filtered,
+        }),
+      };
+    },
+    'project.check': params => runDesktop('project.check', params, desktop?.checkProject ? () => desktop.checkProject!(params) : undefined),
+    'project.prepare-graph': params => runDesktop('project.prepare-graph', params, desktop?.prepareGraph ? () => desktop.prepareGraph!(params) : undefined),
+    'team.preview': params => runDesktop('team.preview', params, desktop?.previewTeam ? () => desktop.previewTeam!(params) : undefined),
+    'team.apply': params => runDesktop('team.apply', params, desktop?.applyTeam ? () => desktop.applyTeam!(params) : undefined),
+    'resource.apply': params => runDesktop('resource.apply', params, desktop?.applyResource ? () => desktop.applyResource!(params) : undefined),
+    'review.start': params => runDesktop('review.start', params, desktop?.startReview ? () => desktop.startReview!(params) : undefined),
+    'board.focus': params => runDesktop('board.focus', params, desktop?.focusOrigin ? () => desktop.focusOrigin!(params) : undefined),
+  };
+}
+
+async function receive(socket: Socket, key: Buffer, execute: (request: Request) => Promise<unknown>,
   clients: Map<Socket, Subscription | null>, readBoard: ServeWorkbenchOptions['readBoard']): Promise<void> {
   const peer = new Peer();
   socket.write(encode({ challenge: peer.challenge }));
@@ -101,7 +387,7 @@ async function receive(socket: Socket, key: Buffer, execute: (request: Request) 
           continue;
         }
         const request = acceptRequest(raw, peer);
-        await execute(request);
+        const result = await execute(request);
         if (socket.destroyed) return;
         let snapshot: string | undefined;
         if (request.action === 'subscribe') {
@@ -113,8 +399,20 @@ async function receive(socket: Socket, key: Buffer, execute: (request: Request) 
           }
           clients.set(socket, request.params);
         }
-        socket.write(encode({ requestId: request.requestId, ok: true }));
-        if (snapshot) socket.write(snapshot);
+        if (isDesktopAction(request.action)) {
+          const outcome = result as DesktopActionOutcome;
+          if (!outcome || typeof outcome !== 'object' || typeof outcome.ok !== 'boolean') {
+            throw new Error('invalid-outcome');
+          }
+          if (outcome.ok) {
+            socket.write(encode({ requestId: request.requestId, ok: true, data: outcome.data }));
+          } else {
+            socket.write(encode({ requestId: request.requestId, ok: false, code: outcome.code }));
+          }
+        } else {
+          socket.write(encode({ requestId: request.requestId, ok: true }));
+          if (snapshot) socket.write(snapshot);
+        }
       }
     } catch {
       if (socket.destroyed) return;
@@ -154,7 +452,7 @@ export async function serveWorkbench(
   await ensurePrivateDirectory(home);
   const key = await credential(home);
   const clients = new Map<Socket, Subscription | null>();
-  const execute = createDispatcher(handlers);
+  const execute = createDispatcher(buildDesktopActionMap(handlers, options));
   const server = createServer(socket => {
     clients.set(socket, null);
     socket.once('close', () => clients.delete(socket));

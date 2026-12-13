@@ -631,7 +631,7 @@ func TestWindowBoundary(t *testing.T) {
 		lock := readRuntimeLock(t)
 		got := []any{lock.BundleID, lock.Protocol.IPCVersion, lock.Protocol.Socket, lock.Protocol.Credential,
 			lock.Protocol.BootstrapFD, lock.Protocol.Actions, lock.Protocol.BridgeMethod}
-		want := []any{bundleID, ipcVersion, socketName, keyName, bootstrapFD, []string{actionHealth}, bridgeMethod}
+		want := []any{bundleID, ipcVersion, socketName, keyName, bootstrapFD, allowedActions, bridgeMethod}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("版本锁 %v 与代码常量 %v 不一致", got, want)
 		}
@@ -639,6 +639,247 @@ func TestWindowBoundary(t *testing.T) {
 		contents := "/Applications/Baton.app/Contents/"
 		if rt.node != contents+lock.Node.BundlePath || rt.entry != contents+lock.Service.BundlePath || rt.home != "/h" {
 			t.Fatalf("包内运行时位置 %+v 与版本锁不一致", rt)
+		}
+	})
+}
+
+func startMockActionServer(t *testing.T, handler func(req map[string]any) map[string]any) serviceRuntime {
+	t.Helper()
+	home := privateTestHome(t)
+	key := make([]byte, keyBytes)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, keyName), key, privateFileMode); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(home, socketName)
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(socket, privateFileMode); err != nil {
+		_ = listener.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				challenge := strings.Repeat("a", 64)
+				_, _ = c.Write([]byte(`{"version":1,"challenge":"` + challenge + `"}` + "\n"))
+				reader := bufio.NewReader(c)
+				if _, err := reader.ReadSlice('\n'); err != nil {
+					return
+				}
+				_, _ = c.Write([]byte(`{"version":1,"ok":true}` + "\n"))
+				for {
+					line, err := reader.ReadSlice('\n')
+					if err != nil {
+						return
+					}
+					var req map[string]any
+					if json.Unmarshal(line, &req) != nil {
+						return
+					}
+					resp := handler(req)
+					encoded, err := json.Marshal(resp)
+					if err != nil {
+						return
+					}
+					_, _ = c.Write(append(encoded, '\n'))
+				}
+			}(conn)
+		}
+	}()
+	return serviceRuntime{home: home, node: "/nonexistent/node", entry: "/nonexistent/service.js"}
+}
+
+func TestActionScope(t *testing.T) {
+	t.Run("只放行白名单受控桌面动作并拒绝流程执行自由命令与跨项目越权字段", func(t *testing.T) {
+		var seen []map[string]any
+		rt := startMockActionServer(t, func(req map[string]any) map[string]any {
+			seen = append(seen, req)
+			params, _ := req["params"].(map[string]any)
+			action, _ := req["action"].(string)
+			data := map[string]any{"action": action}
+			if pid, ok := params["projectId"]; ok {
+				data["project"] = map[string]any{"projectId": pid, "rootBindingId": params["rootBindingId"]}
+			}
+			return map[string]any{"version": 1, "requestId": req["requestId"], "ok": true, "data": data}
+		})
+		bridge := &Bridge{runtime: rt}
+		t.Cleanup(func() { _ = bridge.ServiceShutdown() })
+
+		fp := strings.Repeat("b", 64)
+		allowedReqs := []string{
+			`{"version":1,"requestId":"` + newRequestID() + `","action":"workbench.state","params":{"projectId":"proj-1","rootBindingId":"root-1","mode":"real"}}`,
+			`{"version":1,"requestId":"` + newRequestID() + `","action":"project.check","params":{"projectId":"proj-1","rootBindingId":"root-1"}}`,
+			`{"version":1,"requestId":"` + newRequestID() + `","action":"project.prepare-graph","params":{"projectId":"proj-1","rootBindingId":"root-1","previewFingerprint":"` + fp + `"}}`,
+			`{"version":1,"requestId":"` + newRequestID() + `","action":"team.preview","params":{"projectId":"proj-1","rootBindingId":"root-1","sourceKind":"package","templateId":"tpl-1"}}`,
+			`{"version":1,"requestId":"` + newRequestID() + `","action":"team.apply","params":{"projectId":"proj-1","rootBindingId":"root-1","sourceKind":"local","templateId":"tpl-1","previewFingerprint":"` + fp + `"}}`,
+			`{"version":1,"requestId":"` + newRequestID() + `","action":"resource.apply","params":{"projectId":"proj-1","rootBindingId":"root-1","resourceKind":"mcp","resourceId":"github","agent":"claude","operation":"distribute","revision":2}}`,
+			`{"version":1,"requestId":"` + newRequestID() + `","action":"review.start","params":{"projectId":"proj-1","rootBindingId":"root-1","templateId":"tpl-1","backend":"local"}}`,
+			`{"version":1,"requestId":"` + newRequestID() + `","action":"board.focus","params":{"projectId":"proj-1","rootBindingId":"root-1","runId":"run-1","taskId":"task-1","attemptId":"att-1","ownerEpoch":1,"jumpRef":"jump-1"}}`,
+		}
+		for _, raw := range allowedReqs {
+			reply, err := bridge.Call([]byte(raw))
+			if err != nil {
+				t.Fatalf("合法受控动作被误拒 %s: %v", raw, err)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal(reply, &decoded); err != nil || decoded["ok"] != true {
+				t.Fatalf("合法动作应答格式错误：%s (%v)", reply, err)
+			}
+		}
+		if len(seen) != len(allowedReqs) {
+			t.Fatalf("期望服务端收到 %d 次白名单请求，实际 %d", len(allowedReqs), len(seen))
+		}
+
+		rejected := []string{
+			// 流程执行入口未接入，Bridge 层必须直接拒绝
+			`{"version":1,"requestId":"` + newRequestID() + `","action":"flow.start","params":{"projectId":"proj-1","rootBindingId":"root-1"}}`,
+			`{"version":1,"requestId":"` + newRequestID() + `","action":"stage.run","params":{"projectId":"proj-1","rootBindingId":"root-1"}}`,
+			// 自由命令、路径、正文、凭据或多余字段
+			`{"version":1,"requestId":"` + newRequestID() + `","action":"project.check","params":{"projectId":"proj-1","rootBindingId":"root-1","path":"/Users/secret"}}`,
+			`{"version":1,"requestId":"` + newRequestID() + `","action":"review.start","params":{"projectId":"proj-1","rootBindingId":"root-1","templateId":"tpl-1","backend":"local","prompt":"secret"}}`,
+			`{"version":1,"requestId":"` + newRequestID() + `","action":"team.preview","params":{"projectId":"proj-1","rootBindingId":"root-1","sourceKind":"shell"}}`,
+			// 缺失当前项目绑定或路径穿越字符
+			`{"version":1,"requestId":"` + newRequestID() + `","action":"project.check","params":{"projectId":"../other","rootBindingId":"root-1"}}`,
+			`{"version":1,"requestId":"` + newRequestID() + `","action":"project.check","params":{"projectId":"proj-1"}}`,
+			// 非法指纹、Serena 混入公共资源、无效 ownerEpoch、非法执行方
+			`{"version":1,"requestId":"` + newRequestID() + `","action":"team.apply","params":{"projectId":"proj-1","rootBindingId":"root-1","sourceKind":"package","templateId":"tpl-1","previewFingerprint":"not-hex"}}`,
+			`{"version":1,"requestId":"` + newRequestID() + `","action":"resource.apply","params":{"projectId":"proj-1","rootBindingId":"root-1","resourceKind":"mcp","resourceId":"serena","agent":"claude","operation":"distribute","revision":1}}`,
+			`{"version":1,"requestId":"` + newRequestID() + `","action":"board.focus","params":{"projectId":"proj-1","rootBindingId":"root-1","runId":"run-1","taskId":"task-1","attemptId":"att-1","ownerEpoch":0,"jumpRef":"jump-1"}}`,
+			`{"version":1,"requestId":"` + newRequestID() + `","action":"review.start","params":{"projectId":"proj-1","rootBindingId":"root-1","templateId":"tpl-1","backend":"shell"}}`,
+		}
+		before := len(seen)
+		for _, raw := range rejected {
+			reply, err := bridge.Call([]byte(raw))
+			if !errors.Is(err, errBridgeRejected) || reply != nil {
+				t.Errorf("越权或非法动作应被 Bridge 拒绝 %.100q，实际 reply=%q err=%v", raw, reply, err)
+			}
+		}
+		if len(seen) != before {
+			t.Fatalf("被拒请求不应到达服务端，多收到 %d 条", len(seen)-before)
+		}
+	})
+
+	t.Run("拦截跨项目响应错配请求号及非白名单错误原因码", func(t *testing.T) {
+		mode := "cross-project"
+		rt := startMockActionServer(t, func(req map[string]any) map[string]any {
+			switch mode {
+			case "cross-project":
+				return map[string]any{
+					"version": 1, "requestId": req["requestId"], "ok": true,
+					"data": map[string]any{"project": map[string]any{"projectId": "proj-other", "rootBindingId": "root-other"}},
+				}
+			case "mismatch-id":
+				return map[string]any{
+					"version": 1, "requestId": newRequestID(), "ok": true,
+					"data": map[string]any{"project": map[string]any{"projectId": "proj-1", "rootBindingId": "root-1"}},
+				}
+			case "unsafe-code":
+				return map[string]any{
+					"version": 1, "requestId": req["requestId"], "ok": false,
+					"code": "ENOENT /Users/secret/private.key",
+				}
+			default:
+				return map[string]any{
+					"version": 1, "requestId": req["requestId"], "ok": false,
+					"code": "session-not-found",
+				}
+			}
+		})
+		bridge := &Bridge{runtime: rt}
+		t.Cleanup(func() { _ = bridge.ServiceShutdown() })
+
+		req := func() []byte {
+			return []byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"project.check","params":{"projectId":"proj-1","rootBindingId":"root-1"}}`)
+		}
+		for _, badMode := range []string{"cross-project", "mismatch-id", "unsafe-code"} {
+			mode = badMode
+			if reply, err := bridge.Call(req()); !errors.Is(err, errServiceUnavailable) || reply != nil {
+				t.Fatalf("模式 %s 应被拦截为服务不可用，实际 reply=%q err=%v", badMode, reply, err)
+			}
+		}
+		mode = "safe-code"
+		id := newRequestID()
+		reply, err := bridge.Call([]byte(`{"version":1,"requestId":"` + id + `","action":"project.check","params":{"projectId":"proj-1","rootBindingId":"root-1"}}`))
+		if err != nil {
+			t.Fatalf("受控安全原因码应正常转发，实际 err=%v", err)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(reply, &decoded); err != nil || decoded["ok"] != false || decoded["code"] != "session-not-found" || decoded["requestId"] != id {
+			t.Fatalf("受控业务拒绝应答不符：%s", reply)
+		}
+	})
+
+	t.Run("新增静态模块须显式白名单放行且禁止通配越界", func(t *testing.T) {
+		handler := restrictWindow(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		for _, path := range []string{"/onboarding.js", "/team.js", "/flow.js", "/board.js", "/resources.js", "/commands.js"} {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+			if rec.Code != http.StatusNoContent {
+				t.Errorf("显式静态模块 %s 应放行，实际 %d", path, rec.Code)
+			}
+		}
+		for _, bad := range []string{"/unknown.js", "/ui/app.js", "/*.js", "/desktop/bridge.go", "/../bridge.go"} {
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, bad, nil))
+			if rec.Code != http.StatusNotFound {
+				t.Errorf("非清单路径 %s 应返回 404，实际 %d", bad, rec.Code)
+			}
+		}
+	})
+
+	t.Run("GoBridge直连真实独立Node服务验证默认受控状态与安全拒绝", func(t *testing.T) {
+		rt := detachedRuntime(t)
+		rt.home = privateTestHome(t)
+		t.Cleanup(func() { stopServices(t, rt) })
+		bridge := &Bridge{runtime: rt}
+		t.Cleanup(func() { _ = bridge.ServiceShutdown() })
+
+		stateID := newRequestID()
+		stateReply, err := bridge.Call([]byte(`{"version":1,"requestId":"` + stateID + `","action":"workbench.state","params":{"projectId":"proj-live","rootBindingId":"root-live","mode":"real"}}`))
+		if err != nil {
+			t.Fatalf("直连真实服务查询默认状态失败：%v", err)
+		}
+		var stateDecoded struct {
+			Version   int    `json:"version"`
+			RequestID string `json:"requestId"`
+			OK        bool   `json:"ok"`
+			Data      struct {
+				Configured bool `json:"configured"`
+				Workflow   struct {
+					State      string `json:"state"`
+					Actionable bool   `json:"actionable"`
+					ReasonCode string `json:"reasonCode"`
+				} `json:"workflow"`
+			} `json:"data"`
+		}
+		if err := json.Unmarshal(stateReply, &stateDecoded); err != nil || !stateDecoded.OK || stateDecoded.RequestID != stateID {
+			t.Fatalf("真实服务默认状态应答格式不符：%s (%v)", stateReply, err)
+		}
+		if stateDecoded.Data.Configured || stateDecoded.Data.Workflow.State != "not-integrated" || stateDecoded.Data.Workflow.Actionable {
+			t.Fatalf("真实服务连接后未配置时应为未就绪且流程不可执行：%+v", stateDecoded.Data)
+		}
+
+		checkID := newRequestID()
+		checkReply, err := bridge.Call([]byte(`{"version":1,"requestId":"` + checkID + `","action":"project.check","params":{"projectId":"proj-live","rootBindingId":"root-live"}}`))
+		if err != nil {
+			t.Fatalf("真实服务未注入项目适配器时应返回受控原因码而非断连：%v", err)
+		}
+		var errDecoded map[string]any
+		if err := json.Unmarshal(checkReply, &errDecoded); err != nil || errDecoded["ok"] != false || errDecoded["code"] != "action-unavailable" || errDecoded["requestId"] != checkID {
+			t.Fatalf("未注入适配器应返回 action-unavailable：%s", checkReply)
 		}
 	})
 }

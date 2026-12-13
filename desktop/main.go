@@ -21,8 +21,8 @@ const (
 	appName           = "Baton"
 	bundleID          = "local.baton.workbench"
 	mainWindowName    = "main"
-	windowWidth       = 960
-	windowHeight      = 640
+	windowWidth       = 1080
+	windowHeight      = 720
 	bridgeMethod      = "main.Bridge.Call" // Wails 绑定全名：包路径.类型.方法
 	runtimePath       = "/wails/runtime"
 	runtimeCallObject = 0 // Wails 运行时对象编号：Call
@@ -33,7 +33,7 @@ const (
 	devServerEnv      = "FRONTEND_DEVSERVER_URL"
 )
 
-//go:embed ui/index.html ui/app.js ui/app.css
+//go:embed ui/index.html ui/app.js ui/app.css ui/onboarding.js ui/team.js ui/flow.js ui/board.js ui/resources.js ui/commands.js
 var windowFiles embed.FS
 
 // windowAssets 是窗口能取的固定清单：内嵌页面资源与 Wails 运行时脚本，其余路径一律不存在。
@@ -42,6 +42,12 @@ var windowAssets = map[string]bool{
 	"/index.html":       true,
 	"/app.js":           true,
 	"/app.css":          true,
+	"/onboarding.js":    true,
+	"/team.js":          true,
+	"/flow.js":          true,
+	"/board.js":         true,
+	"/resources.js":     true,
+	"/commands.js":      true,
 	"/wails/runtime.js": true,
 }
 

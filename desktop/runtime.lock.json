@@ -15,7 +15,17 @@
     "credential": "workbench.key",
     "bootstrapFd": 3,
     "maxRequestBytes": 4096,
-    "actions": ["health"],
+    "actions": [
+      "health",
+      "workbench.state",
+      "project.check",
+      "project.prepare-graph",
+      "team.preview",
+      "team.apply",
+      "resource.apply",
+      "review.start",
+      "board.focus"
+    ],
     "bridgeMethod": "main.Bridge.Call"
   },
   "node": {
