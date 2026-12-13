@@ -9,6 +9,7 @@ import type { ProjectRef } from '../contracts.js';
 import { runIdSchema as id } from '../ipc.js';
 import type { Inventory } from '../resources/magpie.js';
 import { CLI_IDS, type CliId } from '../schedule/types.js';
+import { inspectReadOnly, type SerenaFacts, type SerenaReadOnlyAccess } from '../serena/inventory.js';
 import { inspectGraph, type GraphStatus, type GraphTools } from './graphify.js';
 import type { ToolId } from './install.js';
 
@@ -19,6 +20,7 @@ export interface ProjectAccess {
   readonly agents: readonly CliId[];
   readonly required: readonly ToolId[];
   readonly inventory?: Pick<Inventory, 'state'>;
+  readonly serena?: SerenaReadOnlyAccess;
   inspect(root: string): Promise<unknown>;
   command(id: CliId | 'tmux'): Promise<unknown>;
   readonly graph: GraphTools;
@@ -33,6 +35,18 @@ export interface ProjectReadiness {
   readonly workflow: 'unverified';
   readonly tools: readonly { id: ToolId; state: ToolState; required: boolean }[];
   readonly blockers: readonly ToolId[];
+  readonly serena?: SerenaFacts;
+}
+
+function mapSerenaToolState(facts: SerenaFacts): ToolState {
+  if (facts.overall === 'ready') return 'available';
+  if (facts.overall === 'not-registered') return 'missing';
+  if (facts.overall === 'stopped' || facts.overall === 'offline-volume') return 'disconnected';
+  if (facts.overall === 'degraded' && facts.admission.state === 'registered'
+    && (facts.process.state === 'stopped' || facts.hostConnection.state === 'disconnected' || facts.hostConnection.state === 'mismatched')) {
+    return 'disconnected';
+  }
+  return 'unverified';
 }
 
 const MAX_PROJECT_FILES = 30_000;
@@ -88,7 +102,7 @@ async function commandStatus(access: ProjectAccess, tool: CliId | 'tmux'): Promi
 
 export async function probeProject(root: string, access?: ProjectAccess): Promise<ProjectReadiness> {
   if (!access) return blocked('unverified');
-  const { root: selected, projectId, inspect, command, graph: owner } = access;
+  const { root: selected, projectId, inspect, command, graph: owner, serena: serenaAccess } = access;
   const location = await identify(root, selected).catch(() => 'invalid-root' as const);
   if (typeof location === 'string') return blocked(location);
   const agents = z.array(z.enum(CLI_IDS)).safeParse(access.agents);
@@ -101,7 +115,7 @@ export async function probeProject(root: string, access?: ProjectAccess): Promis
   if (!parsed.success) return blocked('unverified');
   const project = Object.freeze(parsed.data);
   const current = () => access.root === selected && access.projectId === projectId && access.inspect === inspect
-    && access.command === command && access.graph === owner
+    && access.command === command && access.graph === owner && access.serena === serenaAccess
     && isDeepStrictEqual(access.agents, agents.data) && isDeepStrictEqual(access.required, required);
   async function measure() {
     if (!current() || !isDeepStrictEqual(await identify(root, selected), location)) return;
@@ -131,10 +145,20 @@ export async function probeProject(root: string, access?: ProjectAccess): Promis
     const context = { ...facts, toolRevision: facts.toolRevision, identity: location.identity };
     graph = await inspectGraph(project, context, owner, validate).catch(() => 'unverified' as const);
   }
+  let serenaFacts: SerenaFacts | undefined;
+  if (serenaAccess !== undefined) {
+    if (!current()) return blocked('unverified');
+    serenaFacts = await inspectReadOnly(selected, serenaAccess).catch(() => undefined);
+    if (!current() || !await validate().catch(() => false)) return blocked('unverified');
+    if (serenaFacts) {
+      states.set('serena', mapSerenaToolState(serenaFacts));
+    }
+  }
   if (!current()) return blocked('unverified');
   return {
     state: 'checked', project, files: facts.files, graph, workflow: 'unverified',
     tools: tools.map(id => ({ id, state: states.get(id)!, required: required.includes(id) })),
     blockers: required.filter(id => id === 'graphifyy' ? graph !== 'queryable' : states.get(id) !== 'available'),
+    ...(serenaFacts ? { serena: serenaFacts } : {}),
   };
 }

@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "status": "guidance-only",
+  "installable": false,
+  "architecture": "arm64",
+  "requirements": {
+    "managementSource": "unverified",
+    "python313": "unverified",
+    "serena": "unverified",
+    "certificates": "unverified",
+    "arm64Dependencies": "unverified",
+    "hostCompatibility": "unverified"
+  },
+  "artifacts": [],
+  "policy": {
+    "allowLocalRuntimeCopy": false,
+    "allowPlaceholderHashes": false,
+    "allowImplicitInstall": false
+  },
+  "guidance": [
+    "尚未获得独立管理源版本、可合法分发的 Python 3.13、固定 Serena 与证书资源、真实 SHA-256 哈希、宿主适配及 arm64 依赖的完整获准证据。",
+    "当前仅提供完全只读的隔离检查与安全安装指引；禁止复制当前机器的运行时或秘密，禁止执行实际安装、下载、迁移、修复或启停。",
+    "取得获准的独立发布来源与完整校验清单后，再另行在无 Proxy RS 环境中按显式确认流程分阶段准备运行时并复查完整性。"
+  ]
+}
