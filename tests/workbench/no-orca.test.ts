@@ -795,15 +795,17 @@ class SandboxCleanupController {
     if (child.exitCode !== null || child.signalCode !== null) return;
     if (this.#trackedChildren.has(child)) return;
     this.#trackedChildren.add(child);
+    // 通信或发信号失败也会产生 error，不能据此撤销句柄跟踪。
+    const onError = () => {};
     const unregister = () => {
       this.#trackedChildren.delete(child);
       child.off('exit', unregister);
       child.off('close', unregister);
-      child.off('error', unregister);
+      child.off('error', onError);
     };
     child.once('exit', unregister);
     child.once('close', unregister);
-    child.once('error', unregister);
+    child.on('error', onError);
   }
 
   async #stopChildAndWait(child: TrackableChild): Promise<void> {
@@ -837,44 +839,40 @@ class SandboxCleanupController {
     } catch {
       // 进程在发信号瞬间已退出
     }
-    const exited = await waitExit(600);
-    if (!exited && child.exitCode === null && child.signalCode === null) {
+    if (!(await waitExit(600)) && this.#trackedChildren.has(child) &&
+        child.exitCode === null && child.signalCode === null) {
       try {
         child.kill('SIGKILL');
       } catch {
-        // 已退出
+        // 是否退出只看原句柄的事件或退出状态。
       }
       await waitExit(300);
     }
-    this.#trackedChildren.delete(child);
+    if (child.exitCode !== null || child.signalCode !== null) this.#trackedChildren.delete(child);
   }
 
   async cleanup(): Promise<void> {
-    // 1. 仅停止本测试自己创建且当前未退出的真实子进程句柄，并等待全部退出注销后再回收目录。
     const active = [...this.#trackedChildren];
     await Promise.all(active.map(child => this.#stopChildAndWait(child)));
 
-    // 2. 逆序（LIFO）精确还原所有沙箱修改过的 PATH，确保绝不停留在已回收目录。
-    const popped = this.#sandboxes.splice(0).reverse();
-    for (const sandbox of popped) {
+    // 无论进程是否及时退出，都按逆序还原 PATH；失去退出证据时保留沙箱。
+    const pending = [...this.#sandboxes].reverse();
+    for (const sandbox of pending) {
       if (sandbox.originalPath === undefined) {
         delete process.env.PATH;
       } else {
         process.env.PATH = sandbox.originalPath;
       }
     }
+    if (this.#trackedChildren.size) throw new Error('测试子进程退出未确认，保留隔离目录');
 
-    // 3. 全部子进程退出后，仅将本测试自建的临时根目录移入废纸篓。
-    for (const sandbox of popped) {
+    for (const sandbox of pending) {
       if (this.#recycleHook) {
         await this.#recycleHook(sandbox.root);
-        continue;
+      } else if (isOwnedSandboxRoot(sandbox.root) && existsSync(sandbox.root)) {
+        await fs.rename(sandbox.root, join(homedir(), '.Trash', `${basename(sandbox.root)}-${randomUUID()}`));
       }
-      if (isOwnedSandboxRoot(sandbox.root) && existsSync(sandbox.root)) {
-        await fs
-          .rename(sandbox.root, join(homedir(), '.Trash', `${basename(sandbox.root)}-${randomUUID().slice(0, 8)}`))
-          .catch(() => {});
-      }
+      this.#sandboxes.pop();
     }
   }
 
@@ -939,6 +937,207 @@ function makeSyntheticChild(pid: number, options?: { readonly autoExitOnSigterm?
   };
   return ee;
 }
+
+describe('localTeam：冷恢复与控制授权', () => {
+  async function launchLead(autoDispatchReady = false, manual = false) {
+    const sandbox = createSandbox();
+    const stack = await setupLocalStack(sandbox, { autoDispatchReady });
+    const plan = compileRun(
+      buildFourStageFlow({ devEntry: manual ? 'manual' : 'auto' }),
+      buildFourCliTeam(), sandbox.project, 'local',
+      { runId: 'run-cold', workspaceRoots: sandbox.workspaceRootsRecord },
+    );
+    const view = await stack.coordinator.startRun(plan, 'start-cold');
+    const lead = view.tasks.plan.currentAttemptId!;
+    const audit = await waitForLaunch(sandbox, lead);
+    return { sandbox, stack, lead, audit, runId: plan.runId };
+  }
+
+  it.each(['缺少文件', '缺少运行项', '损坏'] as const)('%s：不能把未知策略当成自动批准', async fault => {
+    const { sandbox, stack, runId, lead } = await launchLead();
+    await workerReport(sandbox, lead, { seq: 1, state: 'succeeded' });
+    await stack.coordinator.waitForIdle();
+    expect((await stack.coordinator.getRunView(runId)).tasks.dev.state).toBe('ready');
+    await stack.coordinator.close();
+    await stack.statusChannel.close();
+    const file = join(sandbox.home, 'local-coordinator-state.json');
+    if (fault === '缺少文件') {
+      await fs.rename(file, `${file}.saved`);
+    } else if (fault === '缺少运行项') {
+      const data = JSON.parse(readFileSync(file, 'utf8'));
+      delete data.runDispatchModes[runId];
+      writeFileSync(file, JSON.stringify(data));
+    } else {
+      writeFileSync(file, '{');
+    }
+
+    const { coordinator } = await setupLocalStack(sandbox);
+    const recovery = coordinator.reattachRun(runId, { advanceReady: true });
+    if (fault === '损坏') {
+      await expect(recovery).rejects.toMatchObject({ code: 'store-corrupted' });
+      await expect(coordinator.advanceRun(runId)).rejects.toMatchObject({ code: 'store-corrupted' });
+      expect(readFileSync(file, 'utf8')).toBe('{');
+    } else {
+      expect((await recovery).tasks.dev.currentAttemptId).toBeUndefined();
+      expect((await coordinator.advanceRun(runId)).tasks.dev.currentAttemptId).toBeUndefined();
+    }
+    expect((await coordinator.getRunView(runId)).tasks.dev.state).toBe('ready');
+  });
+
+  it('空存储首建兼容默认签名代次，合法批准后按自动策略派发', async () => {
+    const { sandbox, stack: { coordinator, statusChannel }, lead, audit, runId } = await launchLead(true, true);
+    await workerReport(sandbox, lead, { seq: 1, state: 'succeeded' });
+    await coordinator.waitForIdle();
+    expect((await coordinator.getRunView(runId)).tasks.dev.state).toBe('waiting-manual');
+    const auth = await signCoordinatorAction({
+      keyFilePath: statusChannel.getBinding(lead)!.keyFilePath,
+      actorRef: { projectId: sandbox.project.projectId, runId, taskId: 'plan', attemptId: lead },
+      bindingId: audit.bindingId, sessionId: audit.sessionId, processEpoch: audit.processEpoch,
+      nonce: 'initial', action: 'approve-manual', targetProjectId: sandbox.project.projectId,
+      targetRunId: runId, targetTaskId: 'dev',
+    });
+    const view = await coordinator.approveManualStage({ runId, taskId: 'dev', auth });
+    expect(view.tasks.dev.state).toBe('running');
+  });
+
+  it('状态文件缺失后重建不接受原控制证明，也不影响新建自动运行', async () => {
+    const { sandbox, stack, runId, lead } = await launchLead(false, true);
+    await workerReport(sandbox, lead, { seq: 1, state: 'succeeded' });
+    await stack.coordinator.waitForIdle();
+    const auth = await workerSignAction(sandbox, lead, {
+      action: 'approve-manual', coordinator: stack.coordinator, targetRunId: runId, targetTaskId: 'dev',
+    });
+    await stack.coordinator.close();
+    await stack.statusChannel.close();
+    const file = join(sandbox.home, 'local-coordinator-state.json');
+    await fs.rename(file, `${file}.saved`);
+    const { coordinator } = await setupLocalStack(sandbox);
+    await coordinator.reattachRun(runId);
+    await expect(coordinator.approveManualStage({ runId, taskId: 'dev', auth }))
+      .rejects.toMatchObject({ code: 'replay-detected' });
+    const freshProof = await workerSignAction(sandbox, lead, {
+      action: 'approve-manual', coordinator, targetRunId: runId, targetTaskId: 'dev',
+    });
+    await expect(coordinator.approveManualStage({ runId, taskId: 'dev', auth: freshProof }))
+      .rejects.toMatchObject({ code: 'permission-denied' });
+    expect((await coordinator.getRunView(runId)).tasks.dev.state).toBe('waiting-manual');
+    const plan = compileRun(buildFourStageFlow(), buildFourCliTeam(), sandbox.project, 'local', {
+      runId: 'run-new', workspaceRoots: sandbox.workspaceRootsRecord,
+    });
+    const fresh = await coordinator.startRun(plan, 'start-new');
+    const newLead = fresh.tasks.plan.currentAttemptId!;
+    await waitForLaunch(sandbox, newLead);
+    await workerReport(sandbox, newLead, { seq: 1, state: 'succeeded' });
+    await coordinator.waitForIdle();
+    expect((await coordinator.getRunView(plan.runId)).tasks.dev.state).toBe('running');
+  });
+
+  it.each([false, true])('回报先于重新关联到达时，按原运行策略推进：自动=%s', async auto => {
+    const { sandbox, stack, runId, lead } = await launchLead(auto);
+    await stack.coordinator.close();
+    await stack.statusChannel.close();
+    const { coordinator, executor } = await setupLocalStack(sandbox);
+    await executor.recover();
+    expect((await workerReport(sandbox, lead, { seq: 1, state: 'succeeded' })).ok).toBe(true);
+    await coordinator.waitForIdle();
+    const view = await coordinator.getRunView(runId);
+    expect(view.tasks.plan.state).toBe('succeeded');
+    expect(view.tasks.dev.state).toBe(auto ? 'running' : 'ready');
+    const recovered = await coordinator.reattachRun(runId, { advanceReady: true });
+    expect(recovered.tasks.dev.currentAttemptId).toBe(view.tasks.dev.currentAttemptId);
+  });
+
+  it('失败的发起方即使进程仍存活也不能再批准手动任务', async () => {
+    const { sandbox, stack: { coordinator }, runId, lead } = await launchLead(false, true);
+    const auth = await workerSignAction(sandbox, lead, {
+      action: 'approve-manual', coordinator, targetRunId: runId, targetTaskId: 'dev',
+    });
+    await workerReport(sandbox, lead, { seq: 1, state: 'failed' });
+    await coordinator.waitForIdle();
+    const before = await coordinator.getRunView(runId);
+    expect(before.tasks.plan.state).toBe('failed');
+    await expect(coordinator.approveManualStage({ runId, taskId: 'dev', auth }))
+      .rejects.toMatchObject({ code: 'session-not-authenticated' });
+    expect((await coordinator.getRunView(runId)).generation).toBe(before.generation);
+  });
+
+  it('读取签名密钥期间改变调用参数不能改变原签名对象和目标', async () => {
+    const { sandbox, stack, runId, lead, audit } = await launchLead(false, true);
+    const actorRef = { projectId: sandbox.project.projectId, runId, taskId: 'plan', attemptId: lead };
+    const input = {
+      keyFilePath: stack.statusChannel.getBinding(lead)!.keyFilePath,
+      bindingId: audit.bindingId, sessionId: audit.sessionId, processEpoch: audit.processEpoch,
+      actorRef, controlEpoch: await stack.coordinator.getControlEpoch(), nonce: 'n-sign',
+      action: 'approve-manual' as const, targetProjectId: actorRef.projectId, targetRunId: runId, targetTaskId: 'dev',
+    };
+    const pending = signCoordinatorAction(input);
+    actorRef.taskId = 'changed';
+    input.targetTaskId = 'changed';
+    const auth = await pending;
+    expect(auth.actorRef.taskId).toBe('plan');
+    await workerReport(sandbox, lead, { seq: 1, state: 'succeeded' });
+    await stack.coordinator.waitForIdle();
+    const approved = await stack.coordinator.approveManualStage({ runId, taskId: 'dev', auth });
+    expect(approved.tasks.dev.state).toBe('ready');
+  });
+
+  it('异步验签后仍按同一份身份和随机数判权、去重', async () => {
+    const { sandbox, stack: { coordinator, executor }, runId, lead } = await launchLead(false, true);
+    await workerReport(sandbox, lead, { seq: 1, state: 'succeeded' });
+    await coordinator.waitForIdle();
+    const signed = await workerSignAction(sandbox, lead, {
+      action: 'approve-manual', coordinator, targetRunId: runId, targetTaskId: 'dev',
+    });
+    const input = { ...signed, actorRef: { ...signed.actorRef } };
+    const verify = executor.verifyAttemptProof.bind(executor);
+    const spy = vi.spyOn(executor, 'verifyAttemptProof').mockImplementationOnce(async proof => {
+      const verdict = await verify(proof);
+      input.actorRef.taskId = 'changed';
+      input.nonce = 'changed';
+      return verdict;
+    });
+    try {
+      const approved = await coordinator.approveManualStage({ runId, taskId: 'dev', auth: input });
+      expect(approved.tasks.dev.state).toBe('ready');
+      await expect(coordinator.approveManualStage({ runId, taskId: 'dev', auth: signed }))
+        .rejects.toMatchObject({ code: 'replay-detected' });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('cleanupGuard：未确认退出', () => {
+  it('子进程报告错误不代表退出，仍须由原句柄确认结束', async () => {
+    const controller = new SandboxCleanupController([]);
+    const child = makeSyntheticChild(990020);
+    controller.trackChild(child);
+    child.emit('error', new Error('模拟进程通信错误'));
+    expect(controller.activeChildCount()).toBe(1);
+    await controller.cleanup();
+    expect(child.signals).toEqual(['SIGTERM']);
+    expect(controller.activeChildCount()).toBe(0);
+  });
+
+  it('两次等待均超时要报错并保留句柄，迟到退出后才准清理', async () => {
+    vi.useFakeTimers();
+    try {
+      const controller = new SandboxCleanupController([]);
+      const child = makeSyntheticChild(990021, { autoExitOnSigterm: false });
+      controller.trackChild(child);
+      const result = controller.cleanup().then(() => 'recycled', () => 'blocked');
+      await vi.runAllTimersAsync();
+      expect(await result).toBe('blocked');
+      expect(controller.activeChildCount()).toBe(1);
+      child.markExited();
+      await controller.cleanup();
+      expect(controller.activeChildCount()).toBe(0);
+      expect(child.signals).toEqual(['SIGTERM', 'SIGKILL']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe('cleanupGuard', () => {
   it('不对已退出或已取消进程的旧裸 PID 发信号，且仅通过真实子进程句柄在退出前停止并等待退出', async () => {

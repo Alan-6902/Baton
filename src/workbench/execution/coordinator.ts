@@ -1,4 +1,4 @@
-import { createHash, createHmac } from 'node:crypto';
+import { createHash, createHmac, randomInt } from 'node:crypto';
 import { join } from 'node:path';
 import { z } from 'zod';
 import {
@@ -202,7 +202,8 @@ const persistedCoordinatorStateSchema = z.strictObject({
 });
 
 let defaultLocalCoordinator: LocalCoordinator | undefined;
-let nextInMemoryControlEpoch = 1;
+const INITIAL_CONTROL_EPOCH = 1;
+let nextInMemoryControlEpoch = INITIAL_CONTROL_EPOCH;
 
 function isValidId(value: unknown): value is string {
   return typeof value === 'string' && ID_PATTERN.test(value);
@@ -273,6 +274,14 @@ function mapScheduleError(error: unknown): never {
   throw error;
 }
 
+function snapshotProof(proof: CoordinatorActionProof): CoordinatorActionProof {
+  if (!proof || !isValidRef(proof.actorRef)) {
+    throw new CoordinatorError('session-not-authenticated');
+  }
+  // 不能在等待运行锁、验签或读盘后，再从调用者手中取一次身份或 nonce。
+  return Object.freeze({ ...proof, actorRef: Object.freeze({ ...proof.actorRef }) });
+}
+
 function buildCoordinatorActionPayload(params: {
   readonly action: CoordinatorActionKind;
   readonly controlEpoch: number;
@@ -328,54 +337,28 @@ function buildCoordinatorActionPayload(params: {
 export async function signCoordinatorAction(
   input: SignCoordinatorActionInput,
 ): Promise<CoordinatorActionProof> {
-  const controlEpoch = input.controlEpoch ?? 1;
+  const { keyFilePath, controlEpoch = INITIAL_CONTROL_EPOCH, bindingId, sessionId, processEpoch, nonce } = input;
+  const actorRef = Object.freeze({ ...input.actorRef });
   if (
-    !isValidRef(input.actorRef) ||
-    !isValidId(input.bindingId) ||
-    !isValidId(input.sessionId) ||
-    !Number.isSafeInteger(input.processEpoch) ||
-    input.processEpoch <= 0 ||
+    !isValidRef(actorRef) ||
+    !isValidId(bindingId) ||
+    !isValidId(sessionId) ||
+    !Number.isSafeInteger(processEpoch) ||
+    processEpoch <= 0 ||
     !Number.isSafeInteger(controlEpoch) ||
     controlEpoch <= 0 ||
     !isValidId(input.targetRunId) ||
-    !isValidId(input.nonce)
+    !isValidId(nonce)
   ) {
     throw new CoordinatorError('invalid-request');
   }
-  const key = await readPrivateFile(input.keyFilePath);
+  // 在首次异步读取前固定签名载荷，返回的身份与实际签名始终来自同一份快照。
+  const identity = { actorRef, bindingId, sessionId, processEpoch, controlEpoch, nonce };
+  const payload = buildCoordinatorActionPayload({ ...input, ...identity });
+  const key = await readPrivateFile(keyFilePath);
   try {
-    const payload = buildCoordinatorActionPayload({
-      action: input.action,
-      controlEpoch,
-      bindingId: input.bindingId,
-      actorRef: input.actorRef,
-      sessionId: input.sessionId,
-      processEpoch: input.processEpoch,
-      targetProjectId: input.targetProjectId,
-      targetRunId: input.targetRunId,
-      targetTaskId: input.targetTaskId,
-      targetAttemptId: input.targetAttemptId,
-      requestId: input.requestId,
-      artifactHandle: input.artifactHandle,
-      relativePath: input.relativePath,
-      allowedConsumerTaskIds: input.allowedConsumerTaskIds,
-      expectedRoleId: input.expectedRoleId,
-      expectedCli: input.expectedCli,
-      expectedBackend: input.expectedBackend,
-      requestedPermissions: input.requestedPermissions,
-      artifactHandles: input.artifactHandles,
-      nonce: input.nonce,
-    });
     const proof = createHmac('sha256', key).update(payload).digest('hex');
-    return Object.freeze({
-      actorRef: Object.freeze({ ...input.actorRef }),
-      bindingId: input.bindingId,
-      sessionId: input.sessionId,
-      processEpoch: input.processEpoch,
-      controlEpoch,
-      nonce: input.nonce,
-      proof,
-    });
+    return Object.freeze({ ...identity, proof });
   } finally {
     key.fill(0);
   }
@@ -532,6 +515,7 @@ export class LocalCoordinator {
 
   async delegateTask(request: DelegationRequest): Promise<RunView> {
     this.#assertOpen();
+    const auth = snapshotProof(request.auth);
     if (!isValidId(request.runId) || !isValidId(request.taskId) || !isValidId(request.requestId)) {
       throw new CoordinatorError('invalid-request');
     }
@@ -556,7 +540,7 @@ export class LocalCoordinator {
       const view = await this.#getLocalRunView(frozenRunId);
       await this.#verifyControlActionLocked({
         action: 'delegate',
-        auth: request.auth,
+        auth,
         expectedProjectId: view.project.projectId,
         targetProjectId: view.project.projectId,
         targetRunId: frozenRunId,
@@ -633,6 +617,7 @@ export class LocalCoordinator {
 
   async approveManualStage(request: ManualApprovalRequest): Promise<RunView> {
     this.#assertOpen();
+    const auth = snapshotProof(request.auth);
     if (!isValidId(request.runId) || !isValidId(request.taskId)) {
       throw new CoordinatorError('invalid-request');
     }
@@ -644,7 +629,7 @@ export class LocalCoordinator {
       const view = await this.#getLocalRunView(frozenRunId);
       await this.#verifyControlActionLocked({
         action: 'approve-manual',
-        auth: request.auth,
+        auth,
         expectedProjectId: view.project.projectId,
         targetProjectId: view.project.projectId,
         targetRunId: frozenRunId,
@@ -673,23 +658,21 @@ export class LocalCoordinator {
 
   async registerArtifact(request: RegisterArtifactRequest): Promise<AuthorizedArtifactRecord> {
     this.#assertOpen();
-    if (!request.auth || !isValidRef(request.auth.actorRef)) {
-      throw new CoordinatorError('session-not-authenticated');
-    }
+    const auth = snapshotProof(request.auth);
     const frozenHandle = request.handle;
     const frozenRelativePath = request.relativePath;
     const frozenConsumers =
       request.allowedConsumerTaskIds !== undefined
         ? Object.freeze([...request.allowedConsumerTaskIds])
         : undefined;
-    const targetRunId = request.auth.actorRef.runId;
+    const targetRunId = auth.actorRef.runId;
 
     await this.#ensureStateLoaded();
     return this.#withRunLock(targetRunId, async () => {
       const view = await this.#getLocalRunView(targetRunId);
       const actorClaim = await this.#verifyControlActionLocked({
         action: 'register-artifact',
-        auth: request.auth,
+        auth,
         expectedProjectId: view.project.projectId,
         targetProjectId: view.project.projectId,
         targetRunId,
@@ -698,10 +681,6 @@ export class LocalCoordinator {
         allowedConsumerTaskIds: frozenConsumers,
         requireCoordinate: false,
       });
-      if (actorClaim.attemptState === 'failed' || actorClaim.attemptState === 'cancelled') {
-        this.handoff.revokeAttempt(actorClaim.ref, this.#handoffAuthority);
-        throw new CoordinatorError('session-not-authenticated');
-      }
       this.handoff.authorizeAttempt(actorClaim, this.#handoffAuthority);
       return this.handoff.registerAndPersistArtifact(
         {
@@ -715,12 +694,10 @@ export class LocalCoordinator {
     });
   }
 
-  async authenticateArtifactRef(auth: CoordinatorActionProof): Promise<Readonly<Ref>> {
+  async authenticateArtifactRef(proof: CoordinatorActionProof): Promise<Readonly<Ref>> {
     this.#assertOpen();
-    if (!auth || !isValidRef(auth.actorRef)) {
-      throw new CoordinatorError('session-not-authenticated');
-    }
-    const targetRef = Object.freeze({ ...auth.actorRef });
+    const auth = snapshotProof(proof);
+    const targetRef = auth.actorRef;
     await this.#ensureStateLoaded();
     return this.#withRunLock(targetRef.runId, async () => {
       const view = await this.#getLocalRunView(targetRef.runId);
@@ -734,10 +711,6 @@ export class LocalCoordinator {
         targetAttemptId: targetRef.attemptId,
         requireCoordinate: false,
       });
-      if (actorClaim.attemptState === 'failed' || actorClaim.attemptState === 'cancelled') {
-        this.handoff.revokeAttempt(actorClaim.ref, this.#handoffAuthority);
-        throw new CoordinatorError('session-not-authenticated');
-      }
       const bindingInfo = await this.#executor.getAttemptBindingInfo(actorClaim.ref);
       if (!bindingInfo || bindingInfo.revoked || bindingInfo.compromised) {
         this.handoff.revokeAttempt(actorClaim.ref, this.#handoffAuthority);
@@ -755,6 +728,7 @@ export class LocalCoordinator {
 
   async cancelTask(request: CoordinatorCancelRequest): Promise<ReconcileResult> {
     this.#assertOpen();
+    const auth = snapshotProof(request.auth);
     if (!isValidRef(request.ref)) {
       throw new CoordinatorError('invalid-request');
     }
@@ -766,7 +740,7 @@ export class LocalCoordinator {
       // 副作用前先核对可信原会话、完整项目/运行/任务/尝试与终态，绝不误停已完成会话。
       const actorClaim = await this.#verifyControlActionLocked({
         action: 'cancel',
-        auth: request.auth,
+        auth,
         expectedProjectId: view.project.projectId,
         targetProjectId: frozenRef.projectId,
         targetRunId: frozenRef.runId,
@@ -846,6 +820,7 @@ export class LocalCoordinator {
 
   async retryTask(request: CoordinatorRetryRequest): Promise<RunView> {
     this.#assertOpen();
+    const auth = snapshotProof(request.auth);
     if (!isValidRef(request.ref) || !isValidId(request.requestId)) {
       throw new CoordinatorError('invalid-request');
     }
@@ -857,7 +832,7 @@ export class LocalCoordinator {
       const view = await this.#getLocalRunView(frozenRef.runId);
       const actorClaim = await this.#verifyControlActionLocked({
         action: 'retry',
-        auth: request.auth,
+        auth,
         expectedProjectId: view.project.projectId,
         targetProjectId: frozenRef.projectId,
         targetRunId: frozenRef.runId,
@@ -992,9 +967,9 @@ export class LocalCoordinator {
     }
     await this.#ensureStateLoaded();
     return this.#withRunLock(runId, () => {
-      // 所有推进路径统一遵守本次运行的既定策略；显式协调模式下绝不绕过 delegateTask 启动下游。
-      const rootOnly = this.#effectiveDispatchMode(runId) === 'explicit';
-      return this.#advanceLocked(runId, rootOnly);
+      const mode = this.#effectiveDispatchMode(runId);
+      if (mode === undefined) return this.#getLocalRunView(runId);
+      return this.#advanceLocked(runId, mode === 'explicit');
     });
   }
 
@@ -1076,12 +1051,11 @@ export class LocalCoordinator {
     }
   }
 
-  #effectiveDispatchMode(runId: string): DispatchMode {
+  #effectiveDispatchMode(runId: string): DispatchMode | undefined {
     const persisted = this.#runDispatchModes.get(runId);
-    if (persisted === 'explicit' || !this.#autoDispatchReady) {
-      return 'explicit';
-    }
-    return 'auto';
+    // 当前服务的默认值只能收紧已有策略，不能替未记录的运行授权。
+    if (persisted === undefined) return undefined;
+    return this.#autoDispatchReady ? persisted : 'explicit';
   }
 
   async #ensureStateLoaded(): Promise<void> {
@@ -1126,8 +1100,17 @@ export class LocalCoordinator {
             }
           }
         }
-        // 每次协调器启动分配严格递增的新鲜代次并落盘，彻底作废重启前所有旧控制证明。
-        this.#controlEpoch = prevEpoch + 1;
+        if (prevEpoch === Number.MAX_SAFE_INTEGER) {
+          this.#stateCorrupted = true;
+          return;
+        }
+        if (raw === undefined) {
+          // 仅确认空库时使用默认首代。丢失文件或无法证明首建时换代，旧运行仍须有独立策略记录。
+          const empty = this.#store && (await this.#store.listRuns()).length === 0;
+          this.#controlEpoch = empty ? INITIAL_CONTROL_EPOCH : randomInt(INITIAL_CONTROL_EPOCH + 1, 2 ** 48);
+        } else {
+          this.#controlEpoch = prevEpoch + 1;
+        }
         await this.#persistState();
       })();
     }
@@ -1382,6 +1365,9 @@ export class LocalCoordinator {
     if (auth.controlEpoch !== this.#controlEpoch) {
       throw new CoordinatorError('replay-detected');
     }
+    if (!this.#runDispatchModes.has(params.targetRunId)) {
+      throw new CoordinatorError('permission-denied');
+    }
 
     const payload = buildCoordinatorActionPayload({
       action: params.action,
@@ -1436,6 +1422,11 @@ export class LocalCoordinator {
       throw new CoordinatorError('session-not-authenticated');
     }
 
+    // 已完成规划的原会话可以继续协调，失败或取消的尝试不再拥有控制权。
+    if (actorClaim.attemptState === 'failed' || actorClaim.attemptState === 'cancelled') {
+      this.handoff.revokeAttempt(actorClaim.ref, this.#handoffAuthority);
+      throw new CoordinatorError('session-not-authenticated');
+    }
     if (params.requireCoordinate && !actorClaim.permissions.includes('coordinate')) {
       throw new CoordinatorError('permission-denied');
     }
@@ -1542,8 +1533,13 @@ export class LocalCoordinator {
       this.handoff.revokeAttempt(ref, this.#handoffAuthority);
     }
 
-    if (result.decision.releaseLease && this.#effectiveDispatchMode(ref.runId) === 'auto') {
-      await this.#advanceLocked(ref.runId, false);
+    if (result.decision.releaseLease) {
+      // 进程恢复后可能先收到原会话回报，再收到窗口重新关联请求。
+      await this.#ensureStateLoaded();
+      if (this.#effectiveDispatchMode(ref.runId) === 'auto') {
+        await this.handoff.loadPersisted();
+        await this.#advanceLocked(ref.runId, false);
+      }
     }
   }
 }
