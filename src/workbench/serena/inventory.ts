@@ -4,6 +4,7 @@ import { constants as fsConstants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { projectSchema } from '../config/discover.js';
 import type { ProjectRef } from '../contracts.js';
@@ -12,12 +13,17 @@ export const SERENA_HOST_IDS = ['claude', 'cursor', 'codex', 'pi', 'kiro', 'agy'
 export type SerenaHostId = (typeof SERENA_HOST_IDS)[number];
 
 const MAX_REGISTRY_BYTES = 1024 * 1024; // 1 MiB，遵循原生准入登记文件大小上限
+const REQUIRED_FILE_MODE = 0o600;
 const LANGUAGE_PATTERN = /^[A-Za-z][A-Za-z0-9_+-]{0,31}$/;
 const SERVICE_LABEL_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const PARTIAL_STATUS_MARKERS = new Set(['partial', 'registering', 'incomplete', 'pending']);
 
 const portSchema = z.number().int().min(1).max(65535);
 const desiredStateSchema = z.enum(['running', 'stopped']);
+const exemptionsSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  roots: z.array(z.string()),
+});
 const processProbeSchema = z.strictObject({
   root: z.string(),
   port: portSchema,
@@ -54,6 +60,7 @@ export type SerenaAdmissionState =
   | 'duplicate-port'
   | 'duplicate-root'
   | 'invalid-registry'
+  | 'invalid-exemptions'
   | 'permission-denied'
   | 'unverified';
 
@@ -93,6 +100,10 @@ export interface SerenaReadOnlyAccess {
   readonly registryFile: string;
   readonly exemptionsFile?: string;
   readonly volumeState?: 'online' | 'offline';
+  /** 可选：隔离测试样例边界，仅允许在其内核实白名单条目存在性，绝不访问边界外任意路径。 */
+  readonly sandboxRoot?: string;
+  /** 可选：服务侧受信只读已知项目根投影，用于零磁盘访问核实白名单条目。 */
+  readonly knownRoots?: readonly string[];
   probeProcess?(project: ProjectRef, port: number): Promise<unknown>;
   probeHosts?(project: ProjectRef, port: number): Promise<unknown>;
   probeSemantics?(project: ProjectRef, port: number): Promise<unknown>;
@@ -138,6 +149,10 @@ function isSafeAbsolutePath(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && !value.includes('\0') && isAbsolute(value);
 }
 
+function isCanonicalAbsolutePath(value: unknown): value is string {
+  return isSafeAbsolutePath(value) && resolve(value) === value;
+}
+
 function isForbiddenNonProjectRoot(candidate: string): boolean {
   const normalized = resolve(candidate);
   const home = resolve(homedir());
@@ -146,6 +161,36 @@ function isForbiddenNonProjectRoot(candidate: string): boolean {
     || normalized === join(home, 'Desktop')
     || normalized === join(home, 'Downloads')
     || normalized === join(home, 'cache');
+}
+
+function isOwnedByCurrentUser(uid: bigint): boolean {
+  return typeof process.getuid === 'function' ? uid === BigInt(process.getuid()) : true;
+}
+
+/**
+ * 自顶向下逐段检查给定绝对路径的所有已存在前缀（含自身）均不含符号链接。
+ * 防止 O_NOFOLLOW 仅检查末段而放行父目录软链逃逸。
+ */
+async function checkChainNoSymlinks(targetPath: string): Promise<'ok' | 'missing' | 'symlink' | 'permission-denied' | 'invalid'> {
+  if (!isCanonicalAbsolutePath(targetPath)) return 'invalid';
+  const parts = targetPath.split(sep).filter(Boolean);
+  let cursor: string = sep;
+  for (let i = 0; i < parts.length; i++) {
+    cursor = join(cursor, parts[i]!);
+    try {
+      const info = await lstat(cursor, { bigint: true });
+      if (info.isSymbolicLink()) return 'symlink';
+      if (i < parts.length - 1 && !info.isDirectory()) return 'invalid';
+    } catch (error) {
+      if (isErrno(error, 'ENOENT')) {
+        // 尚不存在的末段/子段不算软链，由调用方按 missing 处理
+        return 'missing';
+      }
+      if (isErrno(error, 'EACCES', 'EPERM')) return 'permission-denied';
+      return 'invalid';
+    }
+  }
+  return 'ok';
 }
 
 function makeUnverified(
@@ -172,25 +217,6 @@ type RootCheckResult =
   | { readonly state: 'valid'; readonly canonicalRoot: string; readonly identity: string }
   | { readonly state: Exclude<SerenaRootState, 'valid' | 'unverified'> };
 
-async function hasSymlinkAncestor(target: string): Promise<'ok' | 'symlink' | 'permission-denied'> {
-  let cursor = resolve(target);
-  while (true) {
-    const parent = dirname(cursor);
-    if (parent === cursor) return 'ok';
-    cursor = parent;
-    try {
-      const info = await lstat(cursor, { bigint: true });
-      if (info.isSymbolicLink()) return 'symlink';
-      const real = await realpath(cursor);
-      return real === cursor ? 'ok' : 'symlink';
-    } catch (error) {
-      if (isErrno(error, 'ENOENT')) continue;
-      if (isErrno(error, 'EACCES', 'EPERM')) return 'permission-denied';
-      return 'symlink';
-    }
-  }
-}
-
 async function inspectProjectRoot(input: string, selectedRoot: string, volumeState?: 'online' | 'offline'): Promise<RootCheckResult> {
   if (!isSafeAbsolutePath(input) || !isSafeAbsolutePath(selectedRoot)) {
     return { state: 'invalid-root' };
@@ -198,22 +224,29 @@ async function inspectProjectRoot(input: string, selectedRoot: string, volumeSta
   if (isForbiddenNonProjectRoot(input) || isForbiddenNonProjectRoot(selectedRoot)) {
     return { state: 'invalid-root' };
   }
+  if (!isCanonicalAbsolutePath(input)) {
+    return { state: 'invalid-root' };
+  }
+
+  const chain = await checkChainNoSymlinks(input);
+  if (chain === 'symlink') return { state: 'symlink-rejected' };
+  if (chain === 'permission-denied') {
+    return resolve(input) === resolve(selectedRoot) ? { state: 'permission-denied' } : { state: 'wrong-root' };
+  }
+  if (chain === 'invalid') return { state: 'invalid-root' };
+  if (chain === 'missing') {
+    return resolve(input) === resolve(selectedRoot) ? { state: 'offline-or-missing' } : { state: 'wrong-root' };
+  }
+
   let stat;
   try {
     stat = await lstat(input, { bigint: true });
   } catch (error) {
     if (isErrno(error, 'ENOENT')) {
-      const ancestor = await hasSymlinkAncestor(input);
-      if (ancestor === 'symlink') return { state: 'symlink-rejected' };
-      if (ancestor === 'permission-denied') return { state: 'permission-denied' };
-      return resolve(input) === resolve(selectedRoot)
-        ? { state: 'offline-or-missing' }
-        : { state: 'wrong-root' };
+      return resolve(input) === resolve(selectedRoot) ? { state: 'offline-or-missing' } : { state: 'wrong-root' };
     }
     if (isErrno(error, 'EACCES', 'EPERM')) {
-      return resolve(input) === resolve(selectedRoot)
-        ? { state: 'permission-denied' }
-        : { state: 'wrong-root' };
+      return resolve(input) === resolve(selectedRoot) ? { state: 'permission-denied' } : { state: 'wrong-root' };
     }
     return { state: 'invalid-root' };
   }
@@ -231,7 +264,6 @@ async function inspectProjectRoot(input: string, selectedRoot: string, volumeSta
   if (isForbiddenNonProjectRoot(canonicalRoot)) return { state: 'invalid-root' };
   if (volumeState === 'offline') return { state: 'offline-or-missing' };
 
-  // 确认是真实项目根（.git 目录/非软链文件，或 .serena/project.yml 非软链文件）
   const gitPath = join(canonicalRoot, '.git');
   let marker = undefined;
   try {
@@ -269,13 +301,24 @@ async function inspectProjectRoot(input: string, selectedRoot: string, volumeSta
 }
 
 type IsolatedFileRead =
-  | { readonly kind: 'ok'; readonly text: string; readonly stamp: string; readonly unsafePermissions: boolean }
+  | { readonly kind: 'ok'; readonly text: string; readonly stamp: string }
   | { readonly kind: 'missing' }
   | { readonly kind: 'permission-denied' }
+  | { readonly kind: 'untrusted'; readonly unsafePermissions: boolean; readonly reason: string }
   | { readonly kind: 'invalid' };
 
+/**
+ * 隔离只读文件读取：先逐段核查 stateDir 及全部祖先非软链、核实文件在隔离目录内、
+ * 再用 O_NOFOLLOW 打开并在读内容前先校验属主（当前用户）、严格 0600 权限、固定物理单硬链与 <=1 MiB 体积。
+ */
 async function readIsolatedJsonFile(stateDir: string, filePath: string): Promise<IsolatedFileRead> {
-  if (!isSafeAbsolutePath(stateDir) || !isSafeAbsolutePath(filePath)) return { kind: 'invalid' };
+  if (!isCanonicalAbsolutePath(stateDir) || !isCanonicalAbsolutePath(filePath)) return { kind: 'invalid' };
+
+  const dirChain = await checkChainNoSymlinks(stateDir);
+  if (dirChain === 'missing') return { kind: 'missing' };
+  if (dirChain === 'permission-denied') return { kind: 'permission-denied' };
+  if (dirChain !== 'ok') return { kind: 'invalid' };
+
   let dirInfo;
   try {
     dirInfo = await lstat(stateDir, { bigint: true });
@@ -285,37 +328,21 @@ async function readIsolatedJsonFile(stateDir: string, filePath: string): Promise
     return { kind: 'invalid' };
   }
   if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) return { kind: 'invalid' };
-
-  let realStateDir: string;
-  try {
-    realStateDir = await realpath(stateDir);
-  } catch (error) {
-    if (isErrno(error, 'EACCES', 'EPERM')) return { kind: 'permission-denied' };
-    return { kind: 'invalid' };
+  if (!isOwnedByCurrentUser(dirInfo.uid)) {
+    return { kind: 'untrusted', unsafePermissions: false, reason: 'untrusted-state-dir-owner' };
   }
 
-  const resolvedTarget = resolve(filePath);
-  const rel = relative(realStateDir, resolvedTarget);
+  const rel = relative(stateDir, filePath);
   if (!rel || rel.startsWith('..') || isAbsolute(rel)) return { kind: 'invalid' };
 
-  // 逐段核验中间路径非软链，防止经子目录软链逃逸隔离目录
-  const segments = rel.split(sep).filter(Boolean);
-  let cursor = realStateDir;
-  for (let i = 0; i < segments.length - 1; i++) {
-    cursor = join(cursor, segments[i]!);
-    try {
-      const segInfo = await lstat(cursor, { bigint: true });
-      if (segInfo.isSymbolicLink() || !segInfo.isDirectory()) return { kind: 'invalid' };
-    } catch (error) {
-      if (isErrno(error, 'ENOENT')) return { kind: 'missing' };
-      if (isErrno(error, 'EACCES', 'EPERM')) return { kind: 'permission-denied' };
-      return { kind: 'invalid' };
-    }
-  }
+  const fileChain = await checkChainNoSymlinks(filePath);
+  if (fileChain === 'missing') return { kind: 'missing' };
+  if (fileChain === 'permission-denied') return { kind: 'permission-denied' };
+  if (fileChain !== 'ok') return { kind: 'invalid' };
 
   let preInfo;
   try {
-    preInfo = await lstat(resolvedTarget, { bigint: true });
+    preInfo = await lstat(filePath, { bigint: true });
   } catch (error) {
     if (isErrno(error, 'ENOENT')) return { kind: 'missing' };
     if (isErrno(error, 'EACCES', 'EPERM')) return { kind: 'permission-denied' };
@@ -328,7 +355,7 @@ async function readIsolatedJsonFile(stateDir: string, filePath: string): Promise
   const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
   let handle;
   try {
-    handle = await open(resolvedTarget, openFlags);
+    handle = await open(filePath, openFlags);
   } catch (error) {
     if (isErrno(error, 'ENOENT')) return { kind: 'missing' };
     if (isErrno(error, 'EACCES', 'EPERM')) return { kind: 'permission-denied' };
@@ -341,14 +368,20 @@ async function readIsolatedJsonFile(stateDir: string, filePath: string): Promise
       || fdInfo.dev !== preInfo.dev || fdInfo.ino !== preInfo.ino) {
       return { kind: 'invalid' };
     }
+    if (!isOwnedByCurrentUser(fdInfo.uid)) {
+      return { kind: 'untrusted', unsafePermissions: false, reason: 'untrusted-file-owner' };
+    }
+    const modeBits = Number(fdInfo.mode & 0o777n);
+    if (modeBits !== REQUIRED_FILE_MODE) {
+      return { kind: 'untrusted', unsafePermissions: true, reason: 'unsafe-file-permissions' };
+    }
+    // 全部物理、属主与 0600 权限门禁通过后才读取文件内容
     const text = await handle.readFile({ encoding: 'utf8' });
     if (Buffer.byteLength(text, 'utf8') > MAX_REGISTRY_BYTES) return { kind: 'invalid' };
-    const modeBits = Number(fdInfo.mode & 0o777n);
     return {
       kind: 'ok',
       text,
-      stamp: `${fdInfo.dev}:${fdInfo.ino}:${fdInfo.size}:${fdInfo.mtimeNs}:${fdInfo.ctimeNs}`,
-      unsafePermissions: (modeBits & 0o077) !== 0,
+      stamp: `${fdInfo.dev}:${fdInfo.ino}:${fdInfo.size}:${fdInfo.mtimeNs}:${fdInfo.ctimeNs}:${modeBits}:${fdInfo.uid}`,
     };
   } catch (error) {
     if (isErrno(error, 'EACCES', 'EPERM')) return { kind: 'permission-denied' };
@@ -358,13 +391,17 @@ async function readIsolatedJsonFile(stateDir: string, filePath: string): Promise
   }
 }
 
-async function readFileStamp(filePath: string): Promise<string | undefined> {
+async function verifyIsolatedFileStamp(stateDir: string, filePath: string, expectedStamp: string): Promise<boolean> {
+  if (await checkChainNoSymlinks(stateDir) !== 'ok') return false;
+  if (await checkChainNoSymlinks(filePath) !== 'ok') return false;
   try {
-    const info = await lstat(resolve(filePath), { bigint: true });
-    if (info.isSymbolicLink() || !info.isFile()) return undefined;
-    return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+    const info = await lstat(filePath, { bigint: true });
+    if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1n) return false;
+    const modeBits = Number(info.mode & 0o777n);
+    const stamp = `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}:${modeBits}:${info.uid}`;
+    return stamp === expectedStamp;
   } catch {
-    return undefined;
+    return false;
   }
 }
 
@@ -389,16 +426,15 @@ function extractSafeLanguages(raw: unknown): readonly string[] | undefined {
 function parseAdmissionFromRegistry(
   rawText: string,
   selectedRoot: string,
-  unsafePermissions: boolean,
 ): SerenaAdmissionFact {
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawText);
   } catch {
-    return Object.freeze({ state: 'invalid-registry', unsafePermissions, preservedRecord: true });
+    return Object.freeze({ state: 'invalid-registry', preservedRecord: true });
   }
   if (!isPlainRecord(parsed) || parsed.schemaVersion !== 1 || !Array.isArray(parsed.services)) {
-    return Object.freeze({ state: 'invalid-registry', unsafePermissions, preservedRecord: true });
+    return Object.freeze({ state: 'invalid-registry', preservedRecord: true });
   }
 
   const portCounts = new Map<number, number>();
@@ -406,8 +442,8 @@ function parseAdmissionFromRegistry(
   const matches: Record<string, unknown>[] = [];
 
   for (const entry of parsed.services) {
-    if (!isPlainRecord(entry) || typeof entry.root !== 'string' || !isSafeAbsolutePath(entry.root)) {
-      return Object.freeze({ state: 'invalid-registry', unsafePermissions, preservedRecord: true });
+    if (!isPlainRecord(entry) || !isCanonicalAbsolutePath(entry.root) || isForbiddenNonProjectRoot(entry.root)) {
+      return Object.freeze({ state: 'invalid-registry', preservedRecord: true });
     }
     rootCounts.set(entry.root, (rootCounts.get(entry.root) ?? 0) + 1);
     const portParsed = portSchema.safeParse(entry.port);
@@ -429,7 +465,6 @@ function parseAdmissionFromRegistry(
     return Object.freeze({
       state: 'duplicate-root',
       ...(globalDuplicatePorts.length > 0 ? { duplicatePorts: Object.freeze(globalDuplicatePorts) } : {}),
-      unsafePermissions,
       preservedRecord: true,
     });
   }
@@ -439,11 +474,10 @@ function parseAdmissionFromRegistry(
       return Object.freeze({
         state: 'duplicate-port',
         duplicatePorts: Object.freeze(globalDuplicatePorts),
-        unsafePermissions,
         preservedRecord: true,
       });
     }
-    return Object.freeze({ state: 'unregistered', unsafePermissions, preservedRecord: false });
+    return Object.freeze({ state: 'unregistered', preservedRecord: false });
   }
 
   const rec = matches[0]!;
@@ -455,7 +489,8 @@ function parseAdmissionFromRegistry(
   const serviceLabel = typeof rec.serviceLabel === 'string' && SERVICE_LABEL_PATTERN.test(rec.serviceLabel)
     ? rec.serviceLabel
     : undefined;
-  const hasDataDir = typeof rec.dataDir === 'string' && rec.dataDir.length > 0 && !rec.dataDir.includes('\0');
+  // dataDir 必须为规范绝对路径且非禁止目录；相对路径或越界格式视为畸形半登记
+  const hasValidDataDir = isCanonicalAbsolutePath(rec.dataDir) && !isForbiddenNonProjectRoot(rec.dataDir);
   const statusMarker = typeof rec.status === 'string' ? rec.status.toLowerCase() : '';
 
   if (globalDuplicatePorts.length > 0) {
@@ -466,7 +501,6 @@ function parseAdmissionFromRegistry(
       ...(languages ? { languages } : {}),
       ...(serviceLabel ? { serviceLabel } : {}),
       duplicatePorts: Object.freeze(globalDuplicatePorts),
-      unsafePermissions,
       preservedRecord: true,
     });
   }
@@ -478,16 +512,16 @@ function parseAdmissionFromRegistry(
       desiredState,
       ...(languages ? { languages } : {}),
       ...(serviceLabel ? { serviceLabel } : {}),
-      unsafePermissions,
       preservedRecord: true,
     });
   }
 
   const isPartial = PARTIAL_STATUS_MARKERS.has(statusMarker)
     || port === undefined
+    || !desiredParsed.success
     || !languages
     || languages.length === 0
-    || !hasDataDir;
+    || !hasValidDataDir;
 
   if (isPartial) {
     return Object.freeze({
@@ -496,7 +530,6 @@ function parseAdmissionFromRegistry(
       desiredState,
       ...(languages ? { languages } : {}),
       ...(serviceLabel ? { serviceLabel } : {}),
-      unsafePermissions,
       preservedRecord: true,
     });
   }
@@ -507,27 +540,84 @@ function parseAdmissionFromRegistry(
     desiredState,
     languages,
     ...(serviceLabel ? { serviceLabel } : {}),
-    unsafePermissions,
     preservedRecord: true,
   });
 }
 
-async function checkExempted(stateDir: string, exemptionsFile: string | undefined, selectedRoot: string): Promise<'exempted' | 'permission-denied' | 'none'> {
-  if (!exemptionsFile) return 'none';
+type ExemptionsCheckResult =
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'permission-denied' }
+  | { readonly kind: 'invalid'; readonly unsafePermissions?: boolean }
+  | { readonly kind: 'valid'; readonly matched: boolean; readonly stamp: string };
+
+/**
+ * 整份校验白名单：严格要求 0600 权限、当前用户、无软链祖先、固定物理文件、无多余字段、无非法/重复/失效条目。
+ * 绝不读取隔离样例边界之外的任意外部路径（仅允许查 knownRoots 只读投影或显式 sandboxRoot 内路径）。
+ */
+async function evaluateExemptions(
+  stateDir: string,
+  exemptionsFile: string | undefined,
+  selectedRoot: string,
+  options: { readonly sandboxRoot?: string; readonly knownRoots?: readonly string[] },
+): Promise<ExemptionsCheckResult> {
+  if (!exemptionsFile) return { kind: 'absent' };
   const read = await readIsolatedJsonFile(stateDir, exemptionsFile);
-  if (read.kind === 'permission-denied') return 'permission-denied';
-  if (read.kind !== 'ok') return 'none';
+  if (read.kind === 'missing') return { kind: 'absent' };
+  if (read.kind === 'permission-denied') return { kind: 'permission-denied' };
+  if (read.kind === 'untrusted') return { kind: 'invalid', unsafePermissions: read.unsafePermissions };
+  if (read.kind !== 'ok') return { kind: 'invalid' };
+
+  let parsedJson: unknown;
   try {
-    const parsed: unknown = JSON.parse(read.text);
-    if (isPlainRecord(parsed) && parsed.schemaVersion === 1 && Array.isArray(parsed.roots)) {
-      if (parsed.roots.some(item => typeof item === 'string' && item === selectedRoot)) {
-        return 'exempted';
-      }
-    }
+    parsedJson = JSON.parse(read.text);
   } catch {
-    // 坏白名单文件不覆盖原状态，按未命中处理且零修改。
+    return { kind: 'invalid' };
   }
-  return 'none';
+  const parsed = exemptionsSchema.safeParse(parsedJson);
+  if (!parsed.success) return { kind: 'invalid' };
+
+  let verifiedSandbox: string | undefined;
+  if (options.sandboxRoot !== undefined) {
+    if (!isCanonicalAbsolutePath(options.sandboxRoot) || isForbiddenNonProjectRoot(options.sandboxRoot)) {
+      return { kind: 'invalid' };
+    }
+    if (await checkChainNoSymlinks(options.sandboxRoot) !== 'ok') {
+      return { kind: 'invalid' };
+    }
+    verifiedSandbox = options.sandboxRoot;
+  }
+  const knownSet = options.knownRoots ? new Set(options.knownRoots) : undefined;
+
+  const seen = new Set<string>();
+  for (const item of parsed.data.roots) {
+    if (!isCanonicalAbsolutePath(item) || isForbiddenNonProjectRoot(item) || seen.has(item)) {
+      return { kind: 'invalid' };
+    }
+    seen.add(item);
+
+    if (knownSet) {
+      if (!knownSet.has(item)) return { kind: 'invalid' };
+      continue;
+    }
+
+    if (verifiedSandbox) {
+      const rel = relative(verifiedSandbox, item);
+      if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+        // 越出显式隔离样例边界，直接整份拒绝，绝不访问外部磁盘
+        return { kind: 'invalid' };
+      }
+      const checked = await inspectProjectRoot(item, item);
+      if (checked.state !== 'valid') return { kind: 'invalid' };
+      continue;
+    }
+
+    // 未提供受信投影也未提供隔离样例边界时，绝不访问外部磁盘；仅允许当前已被核验的 selectedRoot
+    if (item !== selectedRoot) {
+      return { kind: 'invalid' };
+    }
+  }
+
+  return { kind: 'valid', matched: seen.has(selectedRoot), stamp: read.stamp };
 }
 
 function summarizeHostConnections(
@@ -547,16 +637,23 @@ export async function inspectReadOnly(root: string, access?: SerenaReadOnlyAcces
     return makeUnverified('unverified', 'no-trusted-source');
   }
 
-  const { selectedRoot, projectId, stateDir, registryFile, exemptionsFile, volumeState, probeProcess, probeHosts, probeSemantics } = access;
+  const {
+    selectedRoot, projectId, stateDir, registryFile, exemptionsFile,
+    volumeState, sandboxRoot, knownRoots, probeProcess, probeHosts, probeSemantics,
+  } = access;
+  const knownRootsCopy = knownRoots ? [...knownRoots] : undefined;
   const accessUnchanged = () => access.selectedRoot === selectedRoot
     && access.projectId === projectId
     && access.stateDir === stateDir
     && access.registryFile === registryFile
     && access.exemptionsFile === exemptionsFile
     && access.volumeState === volumeState
+    && access.sandboxRoot === sandboxRoot
+    && isDeepStrictEqual(access.knownRoots, knownRootsCopy)
     && access.probeProcess === probeProcess
     && access.probeHosts === probeHosts
     && access.probeSemantics === probeSemantics;
+
   const rootCheck = await inspectProjectRoot(root, selectedRoot, volumeState);
 
   if (rootCheck.state === 'invalid-root' || rootCheck.state === 'wrong-root' || rootCheck.state === 'symlink-rejected') {
@@ -570,36 +667,60 @@ export async function inspectReadOnly(root: string, access?: SerenaReadOnlyAcces
   }
   const project = Object.freeze(projectParsed.data);
 
-  // 只读解析隔离登记文件（即便根目录处于临时 ENOENT / 离线卷 / 无权限，也保留既有登记与停用意图）
+  // 只读解析隔离登记文件（先验祖先无软链、属主与 0600 权限再读内容；不合规时绝不调用外部探针）
   const regRead = await readIsolatedJsonFile(stateDir, registryFile);
   let admission: SerenaAdmissionFact;
   let initialRegStamp: string | undefined;
+  let initialExemptStamp: string | undefined;
+  let missingRegistrySource = false;
 
   if (regRead.kind === 'permission-denied') {
     admission = Object.freeze({ state: 'permission-denied', preservedRecord: true });
+  } else if (regRead.kind === 'untrusted') {
+    admission = Object.freeze({ state: 'invalid-registry', unsafePermissions: regRead.unsafePermissions, preservedRecord: true });
   } else if (regRead.kind === 'invalid') {
     admission = Object.freeze({ state: 'invalid-registry', preservedRecord: true });
   } else if (regRead.kind === 'missing') {
-    const exempt = await checkExempted(stateDir, exemptionsFile, selectedRoot);
-    admission = exempt === 'permission-denied'
-      ? Object.freeze({ state: 'permission-denied', preservedRecord: true })
-      : exempt === 'exempted'
-        ? Object.freeze({ state: 'exempted', preservedRecord: true })
-        : Object.freeze({ state: 'unregistered', preservedRecord: false });
+    const exempt = await evaluateExemptions(stateDir, exemptionsFile, selectedRoot, { sandboxRoot, knownRoots: knownRootsCopy });
+    if (exempt.kind === 'permission-denied') {
+      admission = Object.freeze({ state: 'permission-denied', preservedRecord: true });
+    } else if (exempt.kind === 'invalid') {
+      admission = Object.freeze({
+        state: 'invalid-exemptions',
+        ...(exempt.unsafePermissions ? { unsafePermissions: true } : {}),
+        preservedRecord: true,
+      });
+    } else if (exempt.kind === 'valid' && exempt.matched) {
+      initialExemptStamp = exempt.stamp;
+      admission = Object.freeze({ state: 'exempted', preservedRecord: true });
+    } else {
+      // 登记文件/目录缺失时，不冒充已证实未登记，保守报 unverified
+      missingRegistrySource = true;
+      admission = Object.freeze({ state: 'unverified', preservedRecord: false });
+    }
   } else {
     initialRegStamp = regRead.stamp;
-    admission = parseAdmissionFromRegistry(regRead.text, selectedRoot, regRead.unsafePermissions);
+    admission = parseAdmissionFromRegistry(regRead.text, selectedRoot);
     if (admission.state === 'unregistered') {
-      const exempt = await checkExempted(stateDir, exemptionsFile, selectedRoot);
-      if (exempt === 'permission-denied') {
+      const exempt = await evaluateExemptions(stateDir, exemptionsFile, selectedRoot, { sandboxRoot, knownRoots: knownRootsCopy });
+      if (exempt.kind === 'permission-denied') {
         admission = Object.freeze({ state: 'permission-denied', preservedRecord: true });
-      } else if (exempt === 'exempted') {
-        admission = Object.freeze({ state: 'exempted', preservedRecord: true });
+      } else if (exempt.kind === 'invalid') {
+        admission = Object.freeze({
+          state: 'invalid-exemptions',
+          ...(exempt.unsafePermissions ? { unsafePermissions: true } : {}),
+          preservedRecord: true,
+        });
+      } else if (exempt.kind === 'valid') {
+        initialExemptStamp = exempt.stamp;
+        if (exempt.matched) {
+          admission = Object.freeze({ state: 'exempted', preservedRecord: true });
+        }
       }
     }
   }
 
-  // 分层外部只读探针：绝不跨根、绝不互推、绝不传播原始异常文本
+  // 分层外部只读探针：仅当登记本身物理可信且字段完整（admission.state === 'registered'）才允许调用探针
   let processState: SerenaProcessState = 'unverified';
   let processVia: 'trusted-probe' | 'none' = 'none';
   let hostEntries: readonly SerenaHostConnectionEntry[] = Object.freeze([]);
@@ -675,7 +796,7 @@ export async function inspectReadOnly(root: string, access?: SerenaReadOnlyAcces
     }
   }
 
-  // 读后身份、回调句柄与登记印记复核：防止只读观察期间项目根、访问对象或登记文件被原地篡改导致假报就绪
+  // 读后复核：访问对象、项目根身份、stateDir 与登记/白名单文件印记（含权限与祖先链）全部不得漂移
   if (!accessUnchanged()) {
     return makeUnverified(rootCheck.state, 'state-drifted', project, admission);
   }
@@ -685,14 +806,15 @@ export async function inspectReadOnly(root: string, access?: SerenaReadOnlyAcces
       return makeUnverified(afterRoot.state, 'state-drifted', project, admission);
     }
   }
-  if (initialRegStamp !== undefined) {
-    const afterRegStamp = await readFileStamp(registryFile);
-    if (afterRegStamp !== initialRegStamp) {
-      return makeUnverified(rootCheck.state, 'state-drifted', project, admission);
-    }
+  if (initialRegStamp !== undefined && !await verifyIsolatedFileStamp(stateDir, registryFile, initialRegStamp)) {
+    return makeUnverified(rootCheck.state, 'state-drifted', project, admission);
+  }
+  if (initialExemptStamp !== undefined && exemptionsFile
+    && !await verifyIsolatedFileStamp(stateDir, exemptionsFile, initialExemptStamp)) {
+    return makeUnverified(rootCheck.state, 'state-drifted', project, admission);
   }
 
-  // 保守综合状态计算（四维度严格分离，绝不靠单一维度推断全部）
+  // 保守综合状态计算（四维度严格分离，显式识别停用意图与进程运行冲突）
   let overall: SerenaOverallState;
   let reasonCode: string;
 
@@ -703,12 +825,18 @@ export async function inspectReadOnly(root: string, access?: SerenaReadOnlyAcces
     if (admission.state === 'registered' || volumeState === 'offline') {
       overall = 'offline-volume';
       reasonCode = 'volume-offline-or-root-missing';
-    } else if (admission.state === 'partial' || admission.state === 'duplicate-port' || admission.state === 'duplicate-root' || admission.state === 'invalid-registry') {
+    } else if (
+      admission.state === 'partial'
+      || admission.state === 'duplicate-port'
+      || admission.state === 'duplicate-root'
+      || admission.state === 'invalid-registry'
+      || admission.state === 'invalid-exemptions'
+    ) {
       overall = 'degraded';
-      reasonCode = admission.state;
+      reasonCode = admission.unsafePermissions ? 'unsafe-registry-permissions' : admission.state;
     } else {
       overall = 'unverified';
-      reasonCode = 'root-not-found';
+      reasonCode = missingRegistrySource ? 'missing-registry-source' : 'root-not-found';
     }
   } else if (admission.state === 'unregistered') {
     overall = 'not-registered';
@@ -716,40 +844,60 @@ export async function inspectReadOnly(root: string, access?: SerenaReadOnlyAcces
   } else if (admission.state === 'exempted') {
     overall = 'exempted';
     reasonCode = 'exempted';
-  } else if (admission.state === 'partial' || admission.state === 'duplicate-port' || admission.state === 'duplicate-root' || admission.state === 'invalid-registry') {
+  } else if (
+    admission.state === 'partial'
+    || admission.state === 'duplicate-port'
+    || admission.state === 'duplicate-root'
+    || admission.state === 'invalid-registry'
+    || admission.state === 'invalid-exemptions'
+  ) {
     overall = 'degraded';
-    reasonCode = admission.state;
+    reasonCode = admission.unsafePermissions ? 'unsafe-registry-permissions' : admission.state;
   } else if (admission.state === 'registered') {
-    if (admission.desiredState === 'stopped' && processState === 'stopped') {
-      overall = 'stopped';
-      reasonCode = 'desired-stopped';
-    } else if (processState === 'running' && hostSummary === 'connected' && semanticsState === 'available') {
-      overall = 'ready';
-      reasonCode = 'verified-ready';
-    } else if (
-      processState === 'stopped'
-      || hostSummary === 'disconnected'
-      || hostSummary === 'mismatched'
-      || semanticsState === 'unavailable'
-      || semanticsState === 'root-mismatch'
-    ) {
-      overall = 'degraded';
-      reasonCode = semanticsState === 'root-mismatch'
-        ? 'semantic-root-mismatch'
-        : hostSummary === 'mismatched'
-          ? 'host-port-mismatch'
-          : semanticsState === 'unavailable'
-            ? 'semantics-unavailable'
-            : hostSummary === 'disconnected'
-              ? 'host-disconnected'
-              : 'process-stopped';
+    if (admission.desiredState === 'stopped') {
+      if (processState === 'stopped') {
+        overall = 'stopped';
+        reasonCode = 'desired-stopped';
+      } else if (processState === 'running') {
+        // 停用意图与观测进程运行冲突：不得宣称 ready，保留实际观测与停用意图，绝不自动停服或注销
+        overall = 'degraded';
+        reasonCode = 'desired-state-conflict';
+      } else {
+        overall = 'unverified';
+        reasonCode = 'incomplete-observations';
+      }
+    } else if (admission.desiredState === 'running') {
+      if (processState === 'running' && hostSummary === 'connected' && semanticsState === 'available') {
+        overall = 'ready';
+        reasonCode = 'verified-ready';
+      } else if (
+        processState === 'stopped'
+        || hostSummary === 'disconnected'
+        || hostSummary === 'mismatched'
+        || semanticsState === 'unavailable'
+        || semanticsState === 'root-mismatch'
+      ) {
+        overall = 'degraded';
+        reasonCode = semanticsState === 'root-mismatch'
+          ? 'semantic-root-mismatch'
+          : hostSummary === 'mismatched'
+            ? 'host-port-mismatch'
+            : semanticsState === 'unavailable'
+              ? 'semantics-unavailable'
+              : hostSummary === 'disconnected'
+                ? 'host-disconnected'
+                : 'process-stopped';
+      } else {
+        overall = 'unverified';
+        reasonCode = 'incomplete-observations';
+      }
     } else {
-      overall = 'unverified';
-      reasonCode = 'incomplete-observations';
+      overall = 'degraded';
+      reasonCode = 'invalid-desired-state';
     }
   } else {
     overall = 'unverified';
-    reasonCode = 'unverified';
+    reasonCode = missingRegistrySource ? 'missing-registry-source' : 'unverified';
   }
 
   return Object.freeze({

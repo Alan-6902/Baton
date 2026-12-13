@@ -14,6 +14,7 @@ import {
   describeSerenaRuntimeGuidance,
   loadRuntimeLock,
   prepareRuntime,
+  validateRuntimeLock,
 } from '../../src/workbench/serena/runtime.js';
 import type { GraphCommand, GraphPreview } from '../../src/workbench/tools/graphify.js';
 import { planInstall, type InstallPreview } from '../../src/workbench/tools/install.js';
@@ -442,17 +443,27 @@ describe('Task 19: Serena 完全只读检查与无来源安全安装指引', () 
     expect(exempted.admission.state).toBe('exempted');
     expect(exempted.overall).toBe('exempted');
 
-    // 6. 登记文件不存在 -> unregistered 且不自动创建空 registry.json
+    // 6. 合法登记表未含该根（无白名单）-> 已证实 not-registered；缺失登记文件不冒充未登记且零写入
+    const confirmedUnreg = await inspectReadOnly(other, {
+      selectedRoot: other,
+      projectId: 'proj-other',
+      stateDir,
+      registryFile,
+    });
+    expect(confirmedUnreg.admission.state).toBe('unregistered');
+    expect(confirmedUnreg.overall).toBe('not-registered');
+
     const freshState = join(sandbox, 'empty-state');
     const missingRegFile = join(freshState, 'registry.json');
-    const unreg = await inspectReadOnly(other, {
+    const missingSource = await inspectReadOnly(other, {
       selectedRoot: other,
       projectId: 'proj-other',
       stateDir: freshState,
       registryFile: missingRegFile,
     });
-    expect(unreg.admission.state).toBe('unregistered');
-    expect(unreg.overall).toBe('not-registered');
+    expect(missingSource.admission.state).toBe('unverified');
+    expect(missingSource.overall).toBe('unverified');
+    expect(missingSource.reasonCode).toBe('missing-registry-source');
     await expect(lstat(missingRegFile)).rejects.toThrow();
 
     // 确认后两步同样全程零写入
@@ -620,10 +631,8 @@ describe('Task 19: Serena 完全只读检查与无来源安全安装指引', () 
     expect(tamperedRes.state).toBe('rejected');
     expect(tamperedRes.installed).toBe(false);
 
-    // 3. 伪造含占位哈希或本机路径的锁文件试图启用安装：拒绝为 invalid-runtime-lock
-    const sandbox = await makeTempSandbox('bt-serena-lock-');
-    const fakePlaceholderLock = join(sandbox, 'placeholder.lock.json');
-    await writeFile(fakePlaceholderLock, JSON.stringify({
+    // 3. 纯数据验证：拒绝含占位哈希、本机路径或多余字段的伪造锁描述（不读取任意磁盘路径）
+    const placeholderCheck = validateRuntimeLock({
       schemaVersion: 1,
       status: 'verified',
       installable: true,
@@ -641,17 +650,12 @@ describe('Task 19: Serena 完全只读检查与无来源安全安装指引', () 
       ],
       policy: { allowLocalRuntimeCopy: false, allowPlaceholderHashes: false, allowImplicitInstall: false },
       guidance: ['fake'],
-    }));
-    const placeholderRes = await prepareRuntime(preview, forgedApproval, { lockFile: fakePlaceholderLock });
-    expect(placeholderRes.state).toBe('rejected');
-    expect(placeholderRes.reasonCode).toBe('invalid-runtime-lock');
-    expect(placeholderRes.installed).toBe(false);
-    expect(placeholderRes.executedSteps).toEqual([]);
+    });
+    expect(placeholderCheck).toEqual({ ok: false, reasonCode: 'invalid-runtime-lock' });
 
-    // 4. 即使传入形式合法的非占位锁文件 + 伪造 Approval：无受信签发与安装授权，坚决阻断绝不执行安装
-    const fakeValidLock = join(sandbox, 'forged-valid.lock.json');
+    // 4. 纯数据验证：无来源分支拒绝任何伪称 verified / installable=true 的合成锁
     const realisticHash = createHash('sha256').update('synthetic-artifact-test-only').digest('hex');
-    await writeFile(fakeValidLock, JSON.stringify({
+    const forgedVerifiedCheck = validateRuntimeLock({
       schemaVersion: 1,
       status: 'verified',
       installable: true,
@@ -669,21 +673,15 @@ describe('Task 19: Serena 完全只读检查与无来源安全安装指引', () 
       ],
       policy: { allowLocalRuntimeCopy: false, allowPlaceholderHashes: false, allowImplicitInstall: false },
       guidance: ['synthetic'],
-    }));
-    const forgedValidRes = await prepareRuntime(preview, forgedApproval, { lockFile: fakeValidLock });
-    expect(forgedValidRes.state).toBe('blocked');
-    expect(forgedValidRes.installable).toBe(false);
-    expect(forgedValidRes.installed).toBe(false);
-    expect(forgedValidRes.preservedPreviousVersion).toBe(true);
-    expect(forgedValidRes.executedSteps).toEqual([]);
+    });
+    expect(forgedVerifiedCheck).toEqual({ ok: false, reasonCode: 'unverified-runtime-source' });
 
-    // 5. 软链锁文件一律拒绝为 invalid-runtime-lock，不跟随越界
-    const symLock = join(sandbox, 'sym.lock.json');
-    await symlink(fakeValidLock, symLock);
-    const symLockRes = await prepareRuntime(preview, forgedApproval, { lockFile: symLock });
-    expect(symLockRes.state).toBe('rejected');
-    expect(symLockRes.reasonCode).toBe('invalid-runtime-lock');
-    expect(symLockRes.installed).toBe(false);
+    // 5. 纯数据验证：guidance-only 若夹带非空制品或 installable=true，拒绝
+    const contradictoryGuidance = validateRuntimeLock({
+      ...lock,
+      artifacts: [{ id: 'serena', version: '1.0.0', sha256: realisticHash }],
+    });
+    expect(contradictoryGuidance).toEqual({ ok: false, reasonCode: 'invalid-runtime-lock' });
   });
 
   it('probeProject 按 Task 16 可选能力约定最小接入只读 Serena：未传保持原样，传入按四维映射且绝不跨根或假报就绪', async () => {
@@ -755,7 +753,8 @@ describe('Task 19: Serena 完全只读检查与无来源安全安装指引', () 
     const requiredDegraded = await probeProject(project, { ...baseAccess(), required: ['claude', 'serena'], serena: degradedSerena });
     expect(requiredDegraded.blockers).toEqual(['serena']);
 
-    // 4. 传入指向其他目录的 serena.selectedRoot -> 被 probeProject 拦截保持 unverified（不跨根串联）
+    // 4. 传入指向其他目录的 serena.selectedRoot -> 被 probeProject 前置拦截：不调内层探针、不返回错根事实、保持 unverified
+    const otherProbes = fullProbes(other, 39240);
     const crossRootReport = await probeProject(project, {
       ...baseAccess(),
       serena: {
@@ -763,10 +762,316 @@ describe('Task 19: Serena 完全只读检查与无来源安全安装指引', () 
         projectId: 'proj-other',
         stateDir,
         registryFile,
-        ...fullProbes(other, 39240),
+        ...otherProbes,
       },
     });
     expect(crossRootReport.tools).toContainEqual({ id: 'serena', state: 'unverified', required: false });
-    expect(crossRootReport.serena?.rootState).toBe('wrong-root');
+    expect(crossRootReport.serena).toBeUndefined();
+    expect(otherProbes.probeProcess).not.toHaveBeenCalled();
+    expect(otherProbes.probeHosts).not.toHaveBeenCalled();
+    expect(otherProbes.probeSemantics).not.toHaveBeenCalled();
+  });
+
+  // -------------------------------------------------------------------------
+  // D3 返工缺口专项回归：身份错配/篡改、文件权限/白名单/状态冲突、禁止任意 lockFile 与祖先软链
+  // -------------------------------------------------------------------------
+  it('D3缺口1：外层projectId与内层serena.projectId错配绝不映为available、不调错项目探针且核验期篡改内层身份被拒', async () => {
+    const sandbox = await makeTempSandbox('bt-serena-d3-1-');
+    const project = await makeProjectDir(sandbox, 'proj-shared-root');
+    const stateDir = join(sandbox, 'state');
+    const registryFile = await writeRegistry(stateDir, {
+      schemaVersion: 1,
+      services: [
+        { root: project, port: 39250, languages: ['typescript'], desiredState: 'running', dataDir: join(stateDir, 'd') },
+      ],
+    });
+    const before = await snapshotTree(sandbox);
+
+    const probesB = fullProbes(project, 39250);
+    const mismatchAccess: ProjectAccess = {
+      root: project,
+      projectId: 'proj-a',
+      agents: ['claude'],
+      required: ['claude', 'serena'],
+      inspect: async () => ({ root: project, head: 'abc123', headTime: 1_700_000_000_000, files: 12, graphify: 'not-installed' }),
+      command: async () => 'available',
+      graph: {
+        query: async () => ({ root: project, matched: false }),
+        confirm: async (_p: GraphPreview) => false,
+        run: async (_r: string, _a: GraphCommand) => ({ root: project, exit: 1 }),
+      },
+      serena: {
+        selectedRoot: project,
+        projectId: 'proj-b',
+        stateDir,
+        registryFile,
+        ...probesB,
+      },
+    };
+    const mismatchReport = await probeProject(project, mismatchAccess);
+    expect(mismatchReport.state).toBe('checked');
+    expect(mismatchReport.tools).toContainEqual({ id: 'serena', state: 'unverified', required: true });
+    expect(mismatchReport.blockers).toContain('serena');
+    expect(mismatchReport.serena).toBeUndefined();
+    expect(probesB.probeProcess).not.toHaveBeenCalled();
+    expect(probesB.probeHosts).not.toHaveBeenCalled();
+    expect(probesB.probeSemantics).not.toHaveBeenCalled();
+
+    // 核验期间中途替换内层 serena.projectId -> 拒绝结果，不判 available
+    const mutableSerena: {
+      selectedRoot: string;
+      projectId: string;
+      stateDir: string;
+      registryFile: string;
+      probeProcess: NonNullable<SerenaReadOnlyAccess['probeProcess']>;
+      probeHosts: NonNullable<SerenaReadOnlyAccess['probeHosts']>;
+      probeSemantics: NonNullable<SerenaReadOnlyAccess['probeSemantics']>;
+    } = {
+      selectedRoot: project,
+      projectId: 'proj-a',
+      stateDir,
+      registryFile,
+      probeProcess: async (_p, port) => {
+        mutableSerena.projectId = 'proj-b';
+        return { root: project, port, state: 'running' as const };
+      },
+      probeHosts: async (_p, port) => [{ host: 'claude' as const, root: project, state: 'connected' as const, configuredPort: port }],
+      probeSemantics: async (_p, port) => ({ root: project, port, status: 'available' as const, matched: true }),
+    };
+    const tamperedAccess: ProjectAccess = {
+      ...mismatchAccess,
+      serena: mutableSerena,
+    };
+    const tamperedReport = await probeProject(project, tamperedAccess);
+    expect(tamperedReport.state).toBe('unverified');
+    expect(tamperedReport.serena).toBeUndefined();
+    expect(await snapshotTree(sandbox)).toEqual(before);
+  });
+
+  it('D3缺口2：0644权限不采信且不调探针、白名单整份校验拒非法/失效条目、缺失来源不冒充未登记、停用意图与运行冲突及畸形dataDir不报就绪', async () => {
+    const sandbox = await makeTempSandbox('bt-serena-d3-2-');
+    const project = await makeProjectDir(sandbox, 'proj-perm-check');
+    const other = await makeProjectDir(sandbox, 'proj-other-check');
+    const stateDir = join(sandbox, 'state');
+
+    // 1. 登记文件权限 0644（非 0600）：即使探针全绿也不得 ready，且绝不据以调用任何探针，读前读后零变更
+    const reg0644 = await writeRegistry(stateDir, {
+      schemaVersion: 1,
+      services: [
+        { root: project, port: 39260, languages: ['typescript'], desiredState: 'running', dataDir: join(stateDir, 'd644'), secret: SECRET_CANARY },
+      ],
+    }, 0o644);
+    const before644 = await snapshotTree(sandbox);
+    const probes644 = fullProbes(project, 39260);
+    const res644 = await inspectReadOnly(project, {
+      selectedRoot: project,
+      projectId: 'proj-perm-check',
+      stateDir,
+      registryFile: reg0644,
+      ...probes644,
+    });
+    expect(res644.overall).not.toBe('ready');
+    expect(res644.admission.state).toBe('invalid-registry');
+    expect(res644.admission.unsafePermissions).toBe(true);
+    expect(probes644.probeProcess).not.toHaveBeenCalled();
+    expect(probes644.probeHosts).not.toHaveBeenCalled();
+    expect(probes644.probeSemantics).not.toHaveBeenCalled();
+    expect(JSON.stringify(res644)).not.toContain(SECRET_CANARY);
+    expect(await snapshotTree(sandbox)).toEqual(before644);
+
+    // 2. 白名单整份校验：0644 权限 / 混有非法路径 / 混有隔离内不存在失效条目均整份不采信，不得靠 some 命中返回 exempted
+    const validEmptyReg = await writeRegistry(stateDir, { schemaVersion: 1, services: [] }, 0o600);
+    const ex0644 = await writeExemptions(stateDir, [other], 0o644);
+    const beforeEx644 = await snapshotTree(sandbox);
+    const ex644Res = await inspectReadOnly(other, {
+      selectedRoot: other,
+      projectId: 'proj-other-check',
+      stateDir,
+      registryFile: validEmptyReg,
+      exemptionsFile: ex0644,
+    });
+    expect(ex644Res.admission.state).not.toBe('exempted');
+    expect(ex644Res.overall).not.toBe('not-registered');
+    expect(await snapshotTree(sandbox)).toEqual(beforeEx644);
+
+    const exMixedIllegal = await writeExemptions(stateDir, [other, '../escape', homedir()], 0o600);
+    const exMixedRes = await inspectReadOnly(other, {
+      selectedRoot: other,
+      projectId: 'proj-other-check',
+      stateDir,
+      registryFile: validEmptyReg,
+      exemptionsFile: exMixedIllegal,
+    });
+    expect(exMixedRes.admission.state).not.toBe('exempted');
+    expect(exMixedRes.overall).not.toBe('not-registered');
+
+    const staleInSandbox = join(sandbox, 'deleted-project-entry');
+    const exStale = await writeExemptions(stateDir, [other, staleInSandbox], 0o600);
+    const exStaleRes = await inspectReadOnly(other, {
+      selectedRoot: other,
+      projectId: 'proj-other-check',
+      stateDir,
+      registryFile: validEmptyReg,
+      exemptionsFile: exStale,
+      sandboxRoot: sandbox,
+    });
+    expect(exStaleRes.admission.state).toBe('invalid-exemptions');
+    expect(exStaleRes.overall).toBe('degraded');
+
+    // 白名单正常对照：在显式隔离 sandboxRoot 或受信 knownRoots 投影下，所有条目均合法且 0600 才采信
+    const exValidMulti = await writeExemptions(stateDir, [other, project], 0o600);
+    const exValidSandboxRes = await inspectReadOnly(other, {
+      selectedRoot: other,
+      projectId: 'proj-other-check',
+      stateDir,
+      registryFile: validEmptyReg,
+      exemptionsFile: exValidMulti,
+      sandboxRoot: sandbox,
+    });
+    expect(exValidSandboxRes.admission.state).toBe('exempted');
+    expect(exValidSandboxRes.overall).toBe('exempted');
+
+    const exValidKnownRes = await inspectReadOnly(other, {
+      selectedRoot: other,
+      projectId: 'proj-other-check',
+      stateDir,
+      registryFile: validEmptyReg,
+      exemptionsFile: exValidMulti,
+      knownRoots: [other, project],
+    });
+    expect(exValidKnownRes.admission.state).toBe('exempted');
+    expect(exValidKnownRes.overall).toBe('exempted');
+
+    // 白名单混入 sandboxRoot 之外的越界隔离路径 -> 整份不采信，绝不访问边界外目录
+    const externalSandbox = await makeTempSandbox('bt-serena-ext-');
+    const externalProj = await makeProjectDir(externalSandbox, `ext-${SECRET_CANARY}`);
+    const exOutside = await writeExemptions(stateDir, [other, externalProj], 0o600);
+    const exOutsideRes = await inspectReadOnly(other, {
+      selectedRoot: other,
+      projectId: 'proj-other-check',
+      stateDir,
+      registryFile: validEmptyReg,
+      exemptionsFile: exOutside,
+      sandboxRoot: sandbox,
+    });
+    expect(exOutsideRes.admission.state).toBe('invalid-exemptions');
+    expect(exOutsideRes.overall).toBe('degraded');
+    expect(JSON.stringify(exOutsideRes)).not.toContain(SECRET_CANARY);
+
+    // 3. 缺失状态来源（不存在的 stateDir / registry.json）不能冒充已证实未登记
+    const absentStateDir = join(sandbox, 'non-existent-state');
+    const absentReg = join(absentStateDir, 'registry.json');
+    const beforeAbsent = await snapshotTree(sandbox);
+    const absentRes = await inspectReadOnly(other, {
+      selectedRoot: other,
+      projectId: 'proj-other-check',
+      stateDir: absentStateDir,
+      registryFile: absentReg,
+    });
+    expect(absentRes.overall).toBe('unverified');
+    expect(absentRes.admission.state).toBe('unverified');
+    expect(await snapshotTree(sandbox)).toEqual(beforeAbsent);
+
+    // 4. desiredState=stopped 但观测进程 running（冲突）：不得宣称 ready，必须保留实际观测与停用意图且零写入
+    const conflictReg = await writeRegistry(stateDir, {
+      schemaVersion: 1,
+      services: [
+        { root: project, port: 39261, languages: ['typescript'], desiredState: 'stopped', dataDir: join(stateDir, 'd-conflict') },
+      ],
+    }, 0o600);
+    const beforeConflict = await snapshotTree(sandbox);
+    const conflictRes = await inspectReadOnly(project, {
+      selectedRoot: project,
+      projectId: 'proj-perm-check',
+      stateDir,
+      registryFile: conflictReg,
+      ...fullProbes(project, 39261),
+    });
+    expect(conflictRes.overall).toBe('degraded');
+    expect(conflictRes.reasonCode).toBe('desired-state-conflict');
+    expect(conflictRes.admission.desiredState).toBe('stopped');
+    expect(conflictRes.process.state).toBe('running');
+    expect(await snapshotTree(sandbox)).toEqual(beforeConflict);
+
+    // 5. 畸形登记（相对 dataDir）：即使探针全绿也不得 ready，不调用探针且零写入
+    const relDataReg = await writeRegistry(stateDir, {
+      schemaVersion: 1,
+      services: [
+        { root: project, port: 39262, languages: ['typescript'], desiredState: 'running', dataDir: './relative-data' },
+      ],
+    }, 0o600);
+    const beforeRel = await snapshotTree(sandbox);
+    const probesRel = fullProbes(project, 39262);
+    const relRes = await inspectReadOnly(project, {
+      selectedRoot: project,
+      projectId: 'proj-perm-check',
+      stateDir,
+      registryFile: relDataReg,
+      ...probesRel,
+    });
+    expect(relRes.overall).toBe('degraded');
+    expect(relRes.admission.state).toBe('partial');
+    expect(probesRel.probeProcess).not.toHaveBeenCalled();
+    expect(await snapshotTree(sandbox)).toEqual(beforeRel);
+  });
+
+  it('D3缺口3：inventory校验stateDir父软链防越界，runtime不接受外部任意lockFile注入伪指引', async () => {
+    const sandbox = await makeTempSandbox('bt-serena-d3-3-');
+    const project = await makeProjectDir(sandbox, 'proj-d3-3');
+
+    // 1. 隔离目录内构造 stateDir 父目录软链 + 安全哨兵：绝不跟随父软链读取哨兵
+    const realParent = join(sandbox, 'real-parent');
+    const realState = join(realParent, 'state');
+    await writeRegistry(realState, {
+      schemaVersion: 1,
+      services: [{ root: project, port: 39270, languages: ['typescript'], desiredState: 'running', dataDir: join(realState, 'd'), secret: SECRET_CANARY }],
+    }, 0o600);
+    const symParent = join(sandbox, 'sym-parent');
+    await symlink(realParent, symParent);
+    const symStateDir = join(symParent, 'state');
+    const symRegThroughParent = join(symStateDir, 'registry.json');
+    const probes = fullProbes(project, 39270);
+    const beforeSym = await snapshotTree(sandbox);
+    const symParentRes = await inspectReadOnly(project, {
+      selectedRoot: project,
+      projectId: 'proj-d3-3',
+      stateDir: symStateDir,
+      registryFile: symRegThroughParent,
+      ...probes,
+    });
+    expect(symParentRes.overall).not.toBe('ready');
+    expect(symParentRes.admission.state).toBe('invalid-registry');
+    expect(probes.probeProcess).not.toHaveBeenCalled();
+    expect(JSON.stringify(symParentRes)).not.toContain(SECRET_CANARY);
+    expect(await snapshotTree(sandbox)).toEqual(beforeSym);
+
+    // 2. runtime 不允许通过外部 lockFile 注入任意伪造 guidance-only 指引
+    const forgedGuidanceLock = join(sandbox, 'forged-guidance.lock.json');
+    await writeFile(forgedGuidanceLock, JSON.stringify({
+      schemaVersion: 1,
+      status: 'guidance-only',
+      installable: false,
+      architecture: 'arm64',
+      requirements: {
+        managementSource: 'unverified',
+        python313: 'unverified',
+        serena: 'unverified',
+        certificates: 'unverified',
+        arm64Dependencies: 'unverified',
+        hostCompatibility: 'unverified',
+      },
+      artifacts: [],
+      policy: { allowLocalRuntimeCopy: false, allowPlaceholderHashes: false, allowImplicitInstall: false },
+      guidance: [`INJECTED_GUIDANCE_${SECRET_CANARY}`],
+    }));
+    const approval: Approval = { action: 'prepare-serena-runtime', target: 'serena-runtime', fingerprint: 'b'.repeat(64) };
+    const builtinLock = await loadRuntimeLock();
+    const res = await (prepareRuntime as (p: InstallPreview, a: Approval, o?: unknown) => Promise<{ guidance: readonly string[] }>)(
+      planInstall('serena'),
+      approval,
+      { lockFile: forgedGuidanceLock },
+    );
+    expect(JSON.stringify(res)).not.toContain(SECRET_CANARY);
+    expect(res.guidance).toEqual(builtinLock.guidance);
   });
 });

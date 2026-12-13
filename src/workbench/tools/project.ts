@@ -103,6 +103,21 @@ async function commandStatus(access: ProjectAccess, tool: CliId | 'tmux'): Promi
 export async function probeProject(root: string, access?: ProjectAccess): Promise<ProjectReadiness> {
   if (!access) return blocked('unverified');
   const { root: selected, projectId, inspect, command, graph: owner, serena: serenaAccess } = access;
+  const serenaSnapshot = serenaAccess !== undefined
+    ? {
+        selectedRoot: serenaAccess.selectedRoot,
+        projectId: serenaAccess.projectId,
+        stateDir: serenaAccess.stateDir,
+        registryFile: serenaAccess.registryFile,
+        exemptionsFile: serenaAccess.exemptionsFile,
+        volumeState: serenaAccess.volumeState,
+        sandboxRoot: serenaAccess.sandboxRoot,
+        knownRoots: serenaAccess.knownRoots ? [...serenaAccess.knownRoots] : undefined,
+        probeProcess: serenaAccess.probeProcess,
+        probeHosts: serenaAccess.probeHosts,
+        probeSemantics: serenaAccess.probeSemantics,
+      }
+    : undefined;
   const location = await identify(root, selected).catch(() => 'invalid-root' as const);
   if (typeof location === 'string') return blocked(location);
   const agents = z.array(z.enum(CLI_IDS)).safeParse(access.agents);
@@ -114,8 +129,23 @@ export async function probeProject(root: string, access?: ProjectAccess): Promis
   const parsed = projectSchema.safeParse({ projectId, rootBindingId });
   if (!parsed.success) return blocked('unverified');
   const project = Object.freeze(parsed.data);
+  const serenaUnchanged = () => {
+    if (access.serena !== serenaAccess) return false;
+    if (!serenaAccess || !serenaSnapshot) return true;
+    return serenaAccess.selectedRoot === serenaSnapshot.selectedRoot
+      && serenaAccess.projectId === serenaSnapshot.projectId
+      && serenaAccess.stateDir === serenaSnapshot.stateDir
+      && serenaAccess.registryFile === serenaSnapshot.registryFile
+      && serenaAccess.exemptionsFile === serenaSnapshot.exemptionsFile
+      && serenaAccess.volumeState === serenaSnapshot.volumeState
+      && serenaAccess.sandboxRoot === serenaSnapshot.sandboxRoot
+      && isDeepStrictEqual(serenaAccess.knownRoots, serenaSnapshot.knownRoots)
+      && serenaAccess.probeProcess === serenaSnapshot.probeProcess
+      && serenaAccess.probeHosts === serenaSnapshot.probeHosts
+      && serenaAccess.probeSemantics === serenaSnapshot.probeSemantics;
+  };
   const current = () => access.root === selected && access.projectId === projectId && access.inspect === inspect
-    && access.command === command && access.graph === owner && access.serena === serenaAccess
+    && access.command === command && access.graph === owner && serenaUnchanged()
     && isDeepStrictEqual(access.agents, agents.data) && isDeepStrictEqual(access.required, required);
   async function measure() {
     if (!current() || !isDeepStrictEqual(await identify(root, selected), location)) return;
@@ -146,12 +176,21 @@ export async function probeProject(root: string, access?: ProjectAccess): Promis
     graph = await inspectGraph(project, context, owner, validate).catch(() => 'unverified' as const);
   }
   let serenaFacts: SerenaFacts | undefined;
-  if (serenaAccess !== undefined) {
+  if (serenaAccess !== undefined && serenaSnapshot !== undefined) {
     if (!current()) return blocked('unverified');
-    serenaFacts = await inspectReadOnly(selected, serenaAccess).catch(() => undefined);
-    if (!current() || !await validate().catch(() => false)) return blocked('unverified');
-    if (serenaFacts) {
-      states.set('serena', mapSerenaToolState(serenaFacts));
+    // 调用前严格核对完整项目身份与选定根；错配不调用内层探针、不返回错项目事实，且不满足 required。
+    if (serenaSnapshot.selectedRoot === selected && serenaSnapshot.projectId === projectId) {
+      const inspected = await inspectReadOnly(selected, serenaAccess).catch(() => undefined);
+      if (!current() || !await validate().catch(() => false)) return blocked('unverified');
+      if (
+        inspected
+        && inspected.project !== undefined
+        && inspected.project.projectId === project.projectId
+        && inspected.project.rootBindingId === project.rootBindingId
+      ) {
+        serenaFacts = inspected;
+        states.set('serena', mapSerenaToolState(inspected));
+      }
     }
   }
   if (!current()) return blocked('unverified');

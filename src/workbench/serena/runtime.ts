@@ -1,7 +1,7 @@
-// Serena 新机运行时准备（无来源指引分支）：仅提供只读锁校验与安全安装指引，严禁复制本机运行时或凭伪批准执行安装。
+// Serena 新机运行时准备（无来源指引分支）：仅读内置固定资源与纯内存校验，严禁读取任意路径、复制本机运行时或预留未授权安装逻辑。
 import { constants as fsConstants } from 'node:fs';
 import { lstat, open } from 'node:fs/promises';
-import { isAbsolute, resolve } from 'node:path';
+import { isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import type { Approval } from '../contracts.js';
@@ -22,7 +22,7 @@ const MAX_LOCK_BYTES = 256 * 1024;
 const HEX64_PATTERN = /^[0-9a-f]{64}$/;
 const UNIFORM_HEX_PATTERN = /^([0-9a-f])\1{63}$/;
 const FORBIDDEN_TEXT_PATTERN = /(placeholder|deadbeef|\btodo\b|\btbd\b|\/Users\/|~\/)/i;
-const DEFAULT_LOCK_FILE = fileURLToPath(new URL('../../../resources/workbench/serena/runtime.lock.json', import.meta.url));
+const DEFAULT_LOCK_FILE = resolve(fileURLToPath(new URL('../../../resources/workbench/serena/runtime.lock.json', import.meta.url)));
 
 const requirementStatusSchema = z.enum(['verified', 'unverified']);
 const safeString = z.string().min(1).max(240).refine(text => !/[\r\n\0]/.test(text) && !FORBIDDEN_TEXT_PATTERN.test(text));
@@ -79,11 +79,11 @@ export interface RuntimeLockArtifact {
 
 export interface RuntimeLockDescriptor {
   readonly schemaVersion: 1;
-  readonly status: 'guidance-only' | 'verified';
-  readonly installable: boolean;
+  readonly status: 'guidance-only';
+  readonly installable: false;
   readonly architecture: 'arm64';
   readonly requirements: Readonly<Record<RuntimeRequirementKey, RuntimeRequirementStatus>>;
-  readonly artifacts: readonly RuntimeLockArtifact[];
+  readonly artifacts: readonly [];
   readonly policy: {
     readonly allowLocalRuntimeCopy: false;
     readonly allowPlaceholderHashes: false;
@@ -92,6 +92,10 @@ export interface RuntimeLockDescriptor {
   readonly guidance: readonly string[];
 }
 
+export type RuntimeLockValidationResult =
+  | { readonly ok: true; readonly lock: RuntimeLockDescriptor }
+  | { readonly ok: false; readonly reasonCode: 'invalid-runtime-lock' | 'unverified-runtime-source' };
+
 export interface SerenaInstallGuidance {
   readonly installable: false;
   readonly lockStatus: 'guidance-only' | 'invalid';
@@ -99,12 +103,8 @@ export interface SerenaInstallGuidance {
   readonly guidance: readonly string[];
 }
 
-export interface PrepareRuntimeOptions {
-  readonly lockFile?: string;
-}
-
 export interface RuntimeCheck {
-  readonly state: 'guidance-only' | 'blocked' | 'rejected' | 'verified';
+  readonly state: 'guidance-only' | 'rejected';
   readonly installable: false;
   readonly installed: false;
   readonly preservedPreviousVersion: true;
@@ -112,12 +112,11 @@ export interface RuntimeCheck {
     | 'unverified-runtime-source'
     | 'invalid-preview'
     | 'invalid-approval'
-    | 'invalid-runtime-lock'
-    | 'unapproved-or-unverified-source';
-  readonly lockStatus: 'guidance-only' | 'verified' | 'invalid';
+    | 'invalid-runtime-lock';
+  readonly lockStatus: 'guidance-only' | 'invalid';
   readonly missingSources: readonly RuntimeRequirementKey[];
   readonly guidance: readonly string[];
-  readonly executedSteps: readonly string[];
+  readonly executedSteps: readonly [];
 }
 
 const FALLBACK_GUIDANCE: readonly string[] = Object.freeze([
@@ -125,44 +124,113 @@ const FALLBACK_GUIDANCE: readonly string[] = Object.freeze([
   '禁止复制当前机器的运行时或秘密，禁止依据未核实来源或伪造批准执行安装。',
 ]);
 
-// 仅允许由本进程在未来获准来源后签发的受信审批句柄；无来源分支不暴露任何签发入口。
-const trustedInstallGrants = new WeakSet<Approval>();
-
-function collectMissingSources(lock: RuntimeLockDescriptor): readonly RuntimeRequirementKey[] {
-  return Object.freeze(RUNTIME_REQUIREMENT_KEYS.filter(key => lock.requirements[key] !== 'verified'));
+function collectMissingSources(requirements: Readonly<Record<RuntimeRequirementKey, RuntimeRequirementStatus>>): readonly RuntimeRequirementKey[] {
+  return Object.freeze(RUNTIME_REQUIREMENT_KEYS.filter(key => requirements[key] !== 'verified'));
 }
 
-export async function loadRuntimeLock(lockFile = DEFAULT_LOCK_FILE): Promise<RuntimeLockDescriptor> {
-  if (typeof lockFile !== 'string' || !lockFile || lockFile.includes('\0') || !isAbsolute(lockFile)) {
+async function verifyBuiltinChainNoSymlinks(filePath: string): Promise<boolean> {
+  if (!isAbsolute(filePath) || filePath.includes('\0') || resolve(filePath) !== filePath) return false;
+  const parts = filePath.split(sep).filter(Boolean);
+  let cursor: string = sep;
+  for (let i = 0; i < parts.length; i++) {
+    cursor = join(cursor, parts[i]!);
+    try {
+      const info = await lstat(cursor, { bigint: true });
+      if (info.isSymbolicLink()) return false;
+      if (i < parts.length - 1 && !info.isDirectory()) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * 纯内存校验运行时锁结构：拒绝占位哈希、本机路径、自相矛盾字段以及在无来源分支中伪造的可安装声明。
+ */
+export function validateRuntimeLock(raw: unknown): RuntimeLockValidationResult {
+  const checked = lockSchema.safeParse(raw);
+  if (!checked.success) return { ok: false, reasonCode: 'invalid-runtime-lock' };
+
+  const data = checked.data;
+  const missing = collectMissingSources(data.requirements);
+
+  // 无来源分支下，严禁任何数据声称 status=verified 或 installable=true，也不允许非空制品占位
+  if (data.status !== 'guidance-only' || data.installable !== false) {
+    if (missing.length > 0 || data.artifacts.length === 0) {
+      return { ok: false, reasonCode: 'invalid-runtime-lock' };
+    }
+    return { ok: false, reasonCode: 'unverified-runtime-source' };
+  }
+  if (data.artifacts.length > 0 || missing.length !== RUNTIME_REQUIREMENT_KEYS.length) {
+    return { ok: false, reasonCode: 'invalid-runtime-lock' };
+  }
+
+  return {
+    ok: true,
+    lock: Object.freeze({
+      schemaVersion: data.schemaVersion,
+      status: 'guidance-only',
+      installable: false,
+      architecture: data.architecture,
+      requirements: Object.freeze({ ...data.requirements }),
+      artifacts: Object.freeze([]) as readonly [],
+      policy: Object.freeze({ ...data.policy }),
+      guidance: Object.freeze([...data.guidance]),
+    }),
+  };
+}
+
+/**
+ * 仅读取仓库内置固定资源 `resources/workbench/serena/runtime.lock.json`，绝不接受外部任意路径。
+ */
+export async function loadRuntimeLock(): Promise<RuntimeLockDescriptor> {
+  if (!await verifyBuiltinChainNoSymlinks(DEFAULT_LOCK_FILE)) {
     throw new Error('invalid-runtime-lock');
   }
-  const target = resolve(lockFile);
-  let info;
+  let preInfo;
   try {
-    info = await lstat(target, { bigint: true });
+    preInfo = await lstat(DEFAULT_LOCK_FILE, { bigint: true });
   } catch {
     throw new Error('invalid-runtime-lock');
   }
-  if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1n || info.size > BigInt(MAX_LOCK_BYTES)) {
+  if (preInfo.isSymbolicLink() || !preInfo.isFile() || preInfo.nlink !== 1n || preInfo.size > BigInt(MAX_LOCK_BYTES)) {
     throw new Error('invalid-runtime-lock');
   }
+
   const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
   let handle;
   try {
-    handle = await open(target, openFlags);
+    handle = await open(DEFAULT_LOCK_FILE, openFlags);
   } catch {
     throw new Error('invalid-runtime-lock');
   }
   let rawText: string;
+  let fdStamp: string;
   try {
     const fdInfo = await handle.stat({ bigint: true });
     if (!fdInfo.isFile() || fdInfo.nlink !== 1n || fdInfo.size > BigInt(MAX_LOCK_BYTES)
-      || fdInfo.dev !== info.dev || fdInfo.ino !== info.ino) {
+      || fdInfo.dev !== preInfo.dev || fdInfo.ino !== preInfo.ino) {
       throw new Error('invalid-runtime-lock');
     }
+    fdStamp = `${fdInfo.dev}:${fdInfo.ino}:${fdInfo.size}:${fdInfo.mtimeNs}:${fdInfo.ctimeNs}`;
     rawText = await handle.readFile({ encoding: 'utf8' });
   } finally {
     await handle.close().catch(() => {});
+  }
+
+  // 读后复核内置锁文件印记与祖先链未发生漂移
+  if (!await verifyBuiltinChainNoSymlinks(DEFAULT_LOCK_FILE)) {
+    throw new Error('invalid-runtime-lock');
+  }
+  try {
+    const postInfo = await lstat(DEFAULT_LOCK_FILE, { bigint: true });
+    const postStamp = `${postInfo.dev}:${postInfo.ino}:${postInfo.size}:${postInfo.mtimeNs}:${postInfo.ctimeNs}`;
+    if (postInfo.isSymbolicLink() || !postInfo.isFile() || postStamp !== fdStamp) {
+      throw new Error('invalid-runtime-lock');
+    }
+  } catch {
+    throw new Error('invalid-runtime-lock');
   }
 
   let parsedJson: unknown;
@@ -171,28 +239,9 @@ export async function loadRuntimeLock(lockFile = DEFAULT_LOCK_FILE): Promise<Run
   } catch {
     throw new Error('invalid-runtime-lock');
   }
-  const checked = lockSchema.safeParse(parsedJson);
-  if (!checked.success) throw new Error('invalid-runtime-lock');
-
-  const data = checked.data;
-  const missing = RUNTIME_REQUIREMENT_KEYS.filter(key => data.requirements[key] !== 'verified');
-  if (data.status === 'guidance-only' && (data.installable || data.artifacts.length > 0)) {
-    throw new Error('invalid-runtime-lock');
-  }
-  if ((data.status === 'verified' || data.installable) && (missing.length > 0 || data.artifacts.length === 0)) {
-    throw new Error('invalid-runtime-lock');
-  }
-
-  return Object.freeze({
-    schemaVersion: data.schemaVersion,
-    status: data.status,
-    installable: data.installable,
-    architecture: data.architecture,
-    requirements: Object.freeze({ ...data.requirements }),
-    artifacts: Object.freeze(data.artifacts.map(item => Object.freeze({ ...item }))),
-    policy: Object.freeze({ ...data.policy }),
-    guidance: Object.freeze([...data.guidance]),
-  });
+  const validated = validateRuntimeLock(parsedJson);
+  if (!validated.ok) throw new Error(validated.reasonCode);
+  return validated.lock;
 }
 
 export function describeSerenaRuntimeGuidance(lock?: RuntimeLockDescriptor): SerenaInstallGuidance {
@@ -206,16 +255,18 @@ export function describeSerenaRuntimeGuidance(lock?: RuntimeLockDescriptor): Ser
   }
   return Object.freeze({
     installable: false,
-    lockStatus: lock.status === 'guidance-only' ? 'guidance-only' : 'invalid',
-    missingSources: collectMissingSources(lock),
+    lockStatus: 'guidance-only',
+    missingSources: collectMissingSources(lock.requirements),
     guidance: lock.guidance,
   });
 }
 
+/**
+ * 无来源指引分支：仅核验预览、批准格式与内置固定锁文件，只返回安全安装指引，绝不执行任何安装或预留未授权安装分支。
+ */
 export async function prepareRuntime(
   preview: InstallPreview,
   approval: Approval,
-  options?: PrepareRuntimeOptions,
 ): Promise<RuntimeCheck> {
   if (!previewSchema.safeParse(preview).success) {
     return Object.freeze({
@@ -227,7 +278,7 @@ export async function prepareRuntime(
       lockStatus: 'invalid',
       missingSources: Object.freeze([...RUNTIME_REQUIREMENT_KEYS]),
       guidance: FALLBACK_GUIDANCE,
-      executedSteps: Object.freeze([]),
+      executedSteps: Object.freeze([]) as readonly [],
     });
   }
 
@@ -241,13 +292,13 @@ export async function prepareRuntime(
       lockStatus: 'invalid',
       missingSources: Object.freeze([...RUNTIME_REQUIREMENT_KEYS]),
       guidance: FALLBACK_GUIDANCE,
-      executedSteps: Object.freeze([]),
+      executedSteps: Object.freeze([]) as readonly [],
     });
   }
 
   let lock: RuntimeLockDescriptor;
   try {
-    lock = await loadRuntimeLock(options?.lockFile);
+    lock = await loadRuntimeLock();
   } catch {
     return Object.freeze({
       state: 'rejected',
@@ -258,49 +309,19 @@ export async function prepareRuntime(
       lockStatus: 'invalid',
       missingSources: Object.freeze([...RUNTIME_REQUIREMENT_KEYS]),
       guidance: FALLBACK_GUIDANCE,
-      executedSteps: Object.freeze([]),
-    });
-  }
-
-  const missingSources = collectMissingSources(lock);
-  if (lock.status === 'guidance-only' || !lock.installable || missingSources.length > 0) {
-    return Object.freeze({
-      state: 'guidance-only',
-      installable: false,
-      installed: false,
-      preservedPreviousVersion: true,
-      reasonCode: 'unverified-runtime-source',
-      lockStatus: 'guidance-only',
-      missingSources,
-      guidance: lock.guidance,
-      executedSteps: Object.freeze([]),
-    });
-  }
-
-  // 无来源分支下，任何外部传入或伪造的 Approval / 自定义锁文件均不得启用安装、下载或复制运行时。
-  if (!trustedInstallGrants.has(approval)) {
-    return Object.freeze({
-      state: 'blocked',
-      installable: false,
-      installed: false,
-      preservedPreviousVersion: true,
-      reasonCode: 'unapproved-or-unverified-source',
-      lockStatus: lock.status,
-      missingSources: Object.freeze([]),
-      guidance: FALLBACK_GUIDANCE,
-      executedSteps: Object.freeze([]),
+      executedSteps: Object.freeze([]) as readonly [],
     });
   }
 
   return Object.freeze({
-    state: 'blocked',
+    state: 'guidance-only',
     installable: false,
     installed: false,
     preservedPreviousVersion: true,
-    reasonCode: 'unapproved-or-unverified-source',
-    lockStatus: lock.status,
-    missingSources: Object.freeze([]),
-    guidance: FALLBACK_GUIDANCE,
-    executedSteps: Object.freeze([]),
+    reasonCode: 'unverified-runtime-source',
+    lockStatus: 'guidance-only',
+    missingSources: collectMissingSources(lock.requirements),
+    guidance: lock.guidance,
+    executedSteps: Object.freeze([]) as readonly [],
   });
 }
