@@ -129,11 +129,25 @@ function rejectResume(
   });
 }
 
+// 逐份目录判重，不能把两份来源中正常的一一对应也算作冲突。
+function countServiceIdentities(entries: readonly Pick<ResumeProjectEntry, 'projectId' | 'root' | 'serviceLabel' | 'port'>[]) {
+  const ids = new Map<string, number>();
+  const roots = new Map<string, number>();
+  const labels = new Map<string, number>();
+  const ports = new Map<number, number>();
+  for (const { projectId, root, serviceLabel, port } of entries) {
+    ids.set(projectId, (ids.get(projectId) ?? 0) + 1);
+    roots.set(root, (roots.get(root) ?? 0) + 1);
+    labels.set(serviceLabel, (labels.get(serviceLabel) ?? 0) + 1);
+    ports.set(port, (ports.get(port) ?? 0) + 1);
+  }
+  return { ids, roots, labels, ports };
+}
+
 function classifyProject(
   item: ResumeProjectEntry,
   owner: OwnerFacts,
   ownerByProjectId: ReadonlyMap<string, OwnerFacts['projectServiceLabels'][number]>,
-  ownerProjectCounts: ReadonlyMap<string, number>,
 ): ResumeProjectOutcome {
   const ownerEntry = ownerByProjectId.get(item.projectId);
   const ownerDesired = owner.preservedState.desiredStates[item.projectId];
@@ -183,7 +197,7 @@ function classifyProject(
   }
 
   // 3. 多源交叉核对：必须与受信 owner.projectServiceLabels 及 owner.preservedState 完全一致
-  if (!ownerEntry || (ownerProjectCounts.get(item.projectId) ?? 0) > 1) {
+  if (!ownerEntry) {
     return Object.freeze({ ...base, decision: 'preserved-without-change', reasonCode: 'owner-fact-mismatch' });
   }
   if (ownerEntry.root !== item.root
@@ -267,34 +281,17 @@ export async function resumeDesired(
     return rejectResume('service-label-collision', '登录恢复项标识与逐项目服务标识冲突，已阻断。', data.loginSessionId);
   }
 
-  // 统计项目级重复身份/根/服务标识/端口，防止重复实体误唤醒
-  const idCount = new Map<string, number>();
-  const rootCount = new Map<string, number>();
-  const labelCount = new Map<string, number>();
-  const portCount = new Map<number, number>();
-  for (const proj of data.projects) {
-    idCount.set(proj.projectId, (idCount.get(proj.projectId) ?? 0) + 1);
-    rootCount.set(proj.root, (rootCount.get(proj.root) ?? 0) + 1);
-    labelCount.set(proj.serviceLabel, (labelCount.get(proj.serviceLabel) ?? 0) + 1);
-    portCount.set(proj.port, (portCount.get(proj.port) ?? 0) + 1);
-  }
-
-  const ownerByProjectId = new Map<string, OwnerFacts['projectServiceLabels'][number]>();
-  const ownerProjectCounts = new Map<string, number>();
-  for (const entry of owner.projectServiceLabels) {
-    ownerProjectCounts.set(entry.projectId, (ownerProjectCounts.get(entry.projectId) ?? 0) + 1);
-    if (!ownerByProjectId.has(entry.projectId)) ownerByProjectId.set(entry.projectId, entry);
-  }
-
+  // 停用记录也占用身份与端口，只隔离冲突目标，不阻断其余独立项目。
+  const directories = [countServiceIdentities(data.projects), countServiceIdentities(owner.projectServiceLabels)];
+  const ownerByProjectId = new Map(owner.projectServiceLabels.map(entry => [entry.projectId, entry]));
   const woken: ResumeProjectOutcome[] = [];
   const skipped: ResumeProjectOutcome[] = [];
   const preserved: ResumeProjectOutcome[] = [];
 
   for (const proj of data.projects) {
-    const dupIdentity = (idCount.get(proj.projectId) ?? 0) > 1
-      || (rootCount.get(proj.root) ?? 0) > 1
-      || (labelCount.get(proj.serviceLabel) ?? 0) > 1;
-    const dupPort = (portCount.get(proj.port) ?? 0) > 1;
+    const dupIdentity = directories.some(({ ids, roots, labels }) =>
+      (ids.get(proj.projectId) ?? 0) > 1 || (roots.get(proj.root) ?? 0) > 1 || (labels.get(proj.serviceLabel) ?? 0) > 1);
+    const dupPort = directories.some(({ ports }) => (ports.get(proj.port) ?? 0) > 1);
     if (dupIdentity || dupPort) {
       preserved.push(Object.freeze({
         projectId: proj.projectId,
@@ -315,7 +312,7 @@ export async function resumeDesired(
       continue;
     }
 
-    const out = classifyProject(proj, owner, ownerByProjectId, ownerProjectCounts);
+    const out = classifyProject(proj, owner, ownerByProjectId);
     if (out.decision === 'drill-would-resume') woken.push(out);
     else if (out.decision === 'skipped-stopped') skipped.push(out);
     else preserved.push(out);

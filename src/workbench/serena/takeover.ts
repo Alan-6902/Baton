@@ -1,4 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { isAbsolute, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import type { Approval, ProjectRef } from '../contracts.js';
 import type { DesktopErrorCode } from '../ipc.js';
@@ -342,7 +344,6 @@ const ROLLBACK_REQUIRED_CHECKS: readonly RequiredTakeoverCheck[] = Object.freeze
 
 interface PendingPlanEntry {
   readonly plan: TakeoverPlan;
-  readonly scopeKey: string;
   readonly project: ProjectRef;
   readonly facts: SerenaFacts;
   readonly owner: OwnerFacts;
@@ -351,13 +352,11 @@ interface PendingPlanEntry {
 
 interface PlanApprovalGrant {
   readonly kind: 'apply-takeover';
-  readonly planId: string;
-  readonly scopeKey: string;
+  readonly plan: TakeoverPlan;
   readonly project: ProjectRef;
   readonly fingerprint: string;
   readonly facts: SerenaFacts;
   readonly owner: OwnerFacts;
-  readonly steps: readonly string[];
   used: boolean;
 }
 
@@ -575,35 +574,51 @@ function applyPostHandoffChangesToState(
   };
 }
 
+// 已签发与未确认是两种状态。同根重新预览时两者都作废，已消费并持锁的操作不受影响。
+const outstandingApprovals = new Map<string, Approval>();
+
+function registerApproval(approval: Approval): void {
+  outstandingApprovals.delete(approval.target);
+  outstandingApprovals.set(approval.target, approval);
+  if (outstandingApprovals.size > MAX_PENDING_PLANS) {
+    outstandingApprovals.delete(outstandingApprovals.keys().next().value!);
+  }
+}
+
+function consumeApproval(approval: Approval): boolean {
+  if (outstandingApprovals.get(approval.target) !== approval) return false;
+  outstandingApprovals.delete(approval.target);
+  return true;
+}
+
+export function invalidateTakeoverPreview(rootBindingId: string): void {
+  outstandingApprovals.delete(rootBindingId);
+  for (const [id, entry] of pendingPlans) {
+    if (entry.project.rootBindingId !== rootBindingId) continue;
+    pendingPlans.delete(id);
+    removeFromOrder(pendingPlanOrder, id);
+    appendBounded(consumedPlanSet, consumedPlanRing, id);
+  }
+}
+
+// 只比较合成目录中的规范路径与绑定摘要，不访问文件系统或按显示名猜测项目。
+export function matchesServiceBinding(project: ProjectRef, owner: OwnerFacts): boolean {
+  const parsed = ownerFactsSchema.safeParse(owner);
+  if (!parsed.success) return false;
+  const services = parsed.data.projectServiceLabels;
+  const target = services.find(item => item.projectId === project.projectId);
+  if (!target || !isAbsolute(target.root) || resolve(target.root) !== target.root
+    || `root-${createHash('sha256').update(target.root).digest('hex')}` !== project.rootBindingId) return false;
+  return !services.some(item => item !== target && (item.projectId === target.projectId || item.root === target.root
+    || item.serviceLabel === target.serviceLabel || item.port === target.port));
+}
+
 function isPlanUnmodified(given: TakeoverPlan, expected: TakeoverPlan): boolean {
-  return given.planId === expected.planId
-    && given.fingerprint === expected.fingerprint
-    && given.confirmable === expected.confirmable
-    && given.previewOnly === expected.previewOnly
-    && given.isolatedDrill === true
-    && given.realExecutionEnabled === false
-    && given.mutations === 0
-    && given.project?.projectId === expected.project?.projectId
-    && given.project?.rootBindingId === expected.project?.rootBindingId
-    && Array.isArray(given.steps) && given.steps.length === expected.steps.length
-    && given.steps.every((s, idx) => s === expected.steps[idx])
-    && Array.isArray(given.rollbackOrder) && given.rollbackOrder.length === expected.rollbackOrder.length
-    && given.rollbackOrder.every((s, idx) => s === expected.rollbackOrder[idx]);
+  return isDeepStrictEqual(given, expected);
 }
 
 function isReceiptUnmodified(given: TakeoverReceipt, expected: TakeoverReceipt): boolean {
-  return given.receiptId === expected.receiptId
-    && given.planId === expected.planId
-    && given.fingerprint === expected.fingerprint
-    && given.status === expected.status
-    && given.isolatedDrill === true
-    && given.realExecutionEnabled === false
-    && given.realEffectApplied === false
-    && given.mutations === 0
-    && given.project?.projectId === expected.project?.projectId
-    && given.project?.rootBindingId === expected.project?.rootBindingId
-    && Array.isArray(given.completedSteps) && given.completedSteps.length === expected.completedSteps.length
-    && given.completedSteps.every((s, idx) => s === expected.completedSteps[idx]);
+  return isDeepStrictEqual(given, expected);
 }
 
 function buildPlanRequiredChecks(hasLoginResume: boolean): readonly RequiredTakeoverCheck[] {
@@ -654,6 +669,7 @@ function computeTakeoverFingerprint(facts: SerenaFacts, owner: OwnerFacts): stri
         .sort((a, b) => a.id.localeCompare(b.id)),
       projectServiceLabels: [...owner.projectServiceLabels]
         .map(p => ({
+          root: p.root,
           projectId: p.projectId,
           serviceLabel: p.serviceLabel,
           port: p.port,
@@ -690,6 +706,7 @@ function evaluateTakeoverBlockReasons(
     reasons.push('unverified-facts');
   } else {
     const parsedProj = projectRefSchema.safeParse(facts.project);
+    if (parsedProj.success && !matchesServiceBinding(parsedProj.data, owner)) reasons.push('project-mismatch');
     if (!parsedProj.success
       || facts.rootState !== 'valid'
       || facts.overall === 'unverified'
@@ -784,17 +801,7 @@ export function planTakeover(facts: SerenaFacts, previous: OwnerFacts): Takeover
     ? Object.freeze({ projectId: facts.project.projectId, rootBindingId: facts.project.rootBindingId })
     : undefined;
 
-  // 无论本次预览通过、阻断还是输入非法，只要存在目标作用域，立即淘汰同目标旧未消费 planId，绝不让旧批准存活。
-  if (project) {
-    const scopeKey = `${project.projectId}::${project.rootBindingId}`;
-    for (const [oldId, oldEntry] of pendingPlans.entries()) {
-      if (oldEntry.scopeKey === scopeKey) {
-        pendingPlans.delete(oldId);
-        removeFromOrder(pendingPlanOrder, oldId);
-        appendBounded(consumedPlanSet, consumedPlanRing, oldId);
-      }
-    }
-  }
+  if (facts?.project?.rootBindingId) invalidateTakeoverPreview(facts.project.rootBindingId);
 
   const parsedOwner = ownerFactsSchema.safeParse(previous);
   if (!parsedOwner.success || !facts || typeof facts !== 'object') {
@@ -850,12 +857,10 @@ export function planTakeover(facts: SerenaFacts, previous: OwnerFacts): Takeover
   });
 
   if (confirmable && project) {
-    const scopeKey = `${project.projectId}::${project.rootBindingId}`;
     pendingPlans.set(planId, {
-      plan,
-      scopeKey,
+      plan: structuredClone(plan),
       project,
-      facts,
+      facts: structuredClone(facts),
       owner,
       requiredCheckIds: requiredChecks.map(c => c.id),
     });
@@ -924,15 +929,14 @@ export function confirmTakeoverPlan(
     target: entry.project.rootBindingId,
     fingerprint: plan.fingerprint,
   });
+  registerApproval(approval);
   planApprovalRegistry.set(approval, {
     kind: 'apply-takeover',
-    planId: plan.planId,
-    scopeKey: entry.scopeKey,
+    plan: entry.plan,
     project: entry.project,
-    fingerprint: plan.fingerprint,
+    fingerprint: entry.plan.fingerprint,
     facts: entry.facts,
     owner: entry.owner,
-    steps: plan.steps,
     used: false,
   });
   return Object.freeze({ ok: true, status: 'approved', approval });
@@ -940,7 +944,7 @@ export function confirmTakeoverPlan(
 
 function registerRollbackCandidate(entry: RollbackCandidateEntry): void {
   const id = entry.receipt.receiptId;
-  rollbackCandidates.set(id, entry);
+  rollbackCandidates.set(id, { ...entry, receipt: structuredClone(entry.receipt) });
   rollbackCandidateOrder.push(id);
   while (rollbackCandidateOrder.length > MAX_PENDING_PLANS) {
     const oldest = rollbackCandidateOrder.shift();
@@ -965,6 +969,8 @@ export function confirmTakeoverRollback(
   if (!candidate || candidate.completed || !isReceiptUnmodified(receipt, candidate.receipt)) {
     return Object.freeze({ ok: false, status: 'rejected', reasonCode: 'forged-receipt' });
   }
+  // 同一回执重新决定时，取消和拒绝也使先前尚未使用的回退批准失效。
+  outstandingApprovals.delete(candidate.project.rootBindingId);
   if (!decision || typeof decision !== 'object') {
     return Object.freeze({ ok: false, status: 'rejected', reasonCode: 'permission-denied' });
   }
@@ -990,6 +996,7 @@ export function confirmTakeoverRollback(
     target: candidate.project.rootBindingId,
     fingerprint: receipt.fingerprint,
   });
+  registerApproval(approval);
   rollbackApprovalRegistry.set(approval, {
     kind: 'rollback-takeover',
     receiptId: receipt.receiptId,
@@ -1045,43 +1052,40 @@ export async function applyTakeover(
     });
   };
 
-  if (!plan || !plan.confirmable || plan.previewOnly || !plan.project) {
-    return rejectReceipt(plan?.reasonCode || 'permission-denied', '交接计划未通过前置停写与安全门禁，已拒绝。');
-  }
-  if (!approval || typeof approval !== 'object') {
-    return rejectReceipt('forged-approval', '缺少一次性受控批准，已拒绝交接演练。', { project: plan.project });
-  }
+  // 在检查调用方提供的计划前消费有效凭据，篡改计划被拒后也不能重试旧批准。
   const grant = planApprovalRegistry.get(approval);
   if (!grant) {
-    return rejectReceipt('forged-approval', '交接批准令牌非受控签发，已拒绝伪造批准。', { project: plan.project });
+    return rejectReceipt('forged-approval', '交接批准令牌非受控签发，已拒绝伪造批准。');
   }
   if (grant.used) {
-    return rejectReceipt('approval-replayed', '一次性交接批准已被消费，禁止重放。', { project: plan.project });
+    return rejectReceipt('approval-replayed', '一次性交接批准已被消费，禁止重放。', { project: grant.project });
   }
-  if (grant.kind !== 'apply-takeover' || approval.action !== 'apply-takeover') {
-    grant.used = true;
-    return rejectReceipt('action-mismatch', '批准动作与交接不匹配，已拒绝。', { project: plan.project });
+  grant.used = true;
+  if (!consumeApproval(approval)) {
+    return rejectReceipt('stale-plan', '同根交接批准已失效，请重新预览并确认。', { project: grant.project });
   }
-  if (grant.planId !== plan.planId || grant.fingerprint !== plan.fingerprint
-    || approval.fingerprint !== plan.fingerprint
-    || approval.target !== plan.project.rootBindingId
-    || grant.project.projectId !== plan.project.projectId
-    || grant.project.rootBindingId !== plan.project.rootBindingId) {
-    grant.used = true;
-    return rejectReceipt('cross-target-approval', '批准绑定目标或指纹与当前交接计划不匹配，已拒绝。', { project: plan.project });
+  if (grant.kind !== 'apply-takeover' || approval.action !== grant.kind) {
+    return rejectReceipt('action-mismatch', '批准动作与交接不匹配，已拒绝。', { project: grant.project });
   }
+  if (grant.plan.planId !== plan?.planId || approval.target !== plan.project?.rootBindingId
+    || grant.project.projectId !== plan.project.projectId) {
+    return rejectReceipt('cross-target-approval', '批准绑定目标与当前交接计划不匹配，已拒绝。', { project: grant.project });
+  }
+  if (!isPlanUnmodified(plan, grant.plan)) {
+    return rejectReceipt('forged-plan', '计划与签发批准时的完整快照不一致，已拒绝。', { project: grant.project });
+  }
+  // 后续探针可能异步挂起，不再从调用方持有的对象读取回执字段。
+  plan = grant.plan;
 
   // 全局唯一交接互斥锁：绝不允许同项目或跨项目并发争用全局唯一 CLI 与登录恢复项。
   const lockToken = `${grant.project.projectId}::${grant.project.rootBindingId}::${receiptId}`;
   if (globalHandoffLockHolder !== null) {
-    grant.used = true;
     return rejectReceipt('concurrent-takeover', '已有在途交接或回退操作占用全局唯一 CLI/恢复项互斥锁，已拒绝并发请求。', {
       project: grant.project,
       simState: makeInitialSimState(grant.owner),
     });
   }
 
-  grant.used = true;
   globalHandoffLockHolder = lockToken;
   try {
     let simState = makeInitialSimState(grant.owner);
@@ -1377,9 +1381,6 @@ export async function rollbackTakeover(
     });
   };
 
-  if (!receipt || !receipt.receiptId) {
-    return rejectRollback('invalid-receipt', '缺少有效交接回执，无法执行逆序回退。');
-  }
   if (!approval || typeof approval !== 'object') {
     return rejectRollback('forged-approval', '缺少一次性回退批准，已拒绝。');
   }
@@ -1390,27 +1391,31 @@ export async function rollbackTakeover(
   if (grant.used) {
     return rejectRollback('approval-replayed', '一次性回退批准已消费，禁止重放。');
   }
+  grant.used = true;
+  if (!consumeApproval(approval)) {
+    return rejectRollback('approval-replayed', '回退批准已失效，请重新确认。');
+  }
+  if (!receipt || !receipt.receiptId) {
+    return rejectRollback('invalid-receipt', '缺少有效交接回执，无法执行逆序回退。');
+  }
   if (grant.receiptId !== receipt.receiptId || grant.fingerprint !== receipt.fingerprint
     || approval.action !== 'rollback-takeover' || approval.target !== grant.project.rootBindingId) {
-    grant.used = true;
     return rejectRollback('cross-target-approval', '回退批准与交接回执目标或指纹不匹配，已拒绝。');
   }
 
   const candidate = rollbackCandidates.get(receipt.receiptId);
   if (!candidate || candidate.completed || !isReceiptUnmodified(receipt, candidate.receipt)) {
-    grant.used = true;
     return rejectRollback('forged-receipt', '交接回执已完成回退、不存在或已被篡改，已拒绝。');
   }
 
+  receipt = candidate.receipt;
   const lockToken = `rb::${grant.project.projectId}::${grant.project.rootBindingId}::${receipt.receiptId}`;
   if (globalHandoffLockHolder !== null) {
-    grant.used = true;
     return rejectRollback('concurrent-takeover', '已有在途交接或回退操作占用全局唯一互斥锁，已拒绝并发回退。', {
       simState: candidate.simState,
     });
   }
 
-  grant.used = true;
   globalHandoffLockHolder = lockToken;
   try {
     let simState = cloneSimState(candidate.simState);
@@ -1691,7 +1696,9 @@ export function createTakeoverDesktopHandlers(
     if (!parsedProj.success || item.rootBindingId !== expectedBinding) {
       throw new Error('invalid-takeover-bindings');
     }
-    byScope.set(`${item.projectId}::${item.rootBindingId}`, item);
+    const key = `${item.projectId}::${item.rootBindingId}`;
+    if (byScope.has(key)) throw new Error('duplicate-takeover-binding');
+    byScope.set(key, Object.freeze({ ...item }));
   }
 
   interface PendingDesktopTakeover {
@@ -1736,16 +1743,8 @@ export function createTakeoverDesktopHandlers(
     && facts.project.rootBindingId === binding.rootBindingId,
   );
 
-  const ownerMatchesBinding = (owner: OwnerFacts, binding: TakeoverProjectBinding): boolean => {
-    const parsed = ownerFactsSchema.safeParse(owner);
-    if (!parsed.success) return false;
-    for (const svc of parsed.data.projectServiceLabels) {
-      if (svc.root === binding.root && svc.projectId !== binding.projectId) {
-        return false;
-      }
-    }
-    return true;
-  };
+  const ownerMatchesBinding = (owner: OwnerFacts, binding: TakeoverProjectBinding): boolean =>
+    matchesServiceBinding(binding, owner);
 
   return {
     async previewTakeover(params) {
@@ -1755,6 +1754,7 @@ export function createTakeoverDesktopHandlers(
 
       // 无论本次预览成功还是被阻断，先淘汰同作用域旧未消费预览 ID，绝不复活旧批准。
       evictScopeOp(scopeKey, params.operation);
+      if (params.operation !== 'resume-desired') invalidateTakeoverPreview(binding.rootBindingId);
 
       const project: ProjectRef = { projectId: binding.projectId, rootBindingId: binding.rootBindingId };
 

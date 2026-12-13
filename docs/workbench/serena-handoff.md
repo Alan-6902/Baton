@@ -19,13 +19,13 @@
 4. **`handover-login-resume`（唯一登录恢复项两阶段切换）**：先停用全部旧恢复项并动态核验启用数归零，再启用唯一 Baton 登录恢复项（`local.baton.serena.resume`），保持逐项目服务标识独立且不重名。
 5. **`enable-baton-owner`（启用 Baton 单一管理权）**：推进模拟归属代次并将活跃管理方与模拟逐项目归属切至 `baton`；全程保留既有登记、端口、期望状态、索引、锁与白名单。
 
-> **批准有效期与防篡改边界**：无论 CLI、桌面适配器还是 Go Bridge，任何新预览（包括被阻断或失败的预览）都会立即淘汰同作用域旧未消费预览与批准；确认及每步执行前重新拉取实时受信事实与管理方状态，若停写证明被撤回、项目身份错配（含同根不同项目）或计划/回执被篡改，立即保守阻断，绝不复用旧快照或布尔开关自证通过。
+> **批准有效期与快照一致性**：同根发起新的交接预览时，即使新预览被阻断，也不再接受旧的待确认计划或尚未使用的批准。已持锁的交接逐步复核事实。项目 ID 与服务根必须唯一、双向匹配；交接和回退在签发及使用批准时均与内部保留的完整计划或回执比对。停写证明撤回、身份错配或快照被改动都不放行。登录恢复只读预览不消耗登录机会。
 
 ## 3. 登录恢复规则（RF4 多源交叉核验与只读预览）
 
 - **唯一恢复项与旧 CLI 门禁**：仅当当前活跃管理方与 CLI 归属均已为 `baton`、启用登录恢复项恰好为 1 个且归属 `baton`、与逐项目服务标识无重名且执行器不依赖旧 App 包时才允许进入恢复分类；旧 CLI 仍在（`cliOwner !== "baton"`）或存在双恢复项时整体阻断，0 项目被唤醒。
 - **只读预览不消费幂等**：CLI `resume-preview` 与桌面 `resume-desired` 均为纯只读演练（步骤为 `verify-unique-login-resume → reconcile-owner-desired-states → classify-resume-candidates`），可安全重复执行，**绝不消耗 `loginSessionId` 幂等记录**；仅实际演练 `resume` 在首次合法执行后登记同会话幂等，防止重复拉起。
-- **多源交叉核验意图**：不只采信单条 `projects` 自述，逐项交叉比对项目 ID、规范根、服务标识、端口、归属以及 `projects`、`owner.projectServiceLabels`、`owner.preservedState.desiredStates` 三方期望状态；三方任一标为 `stopped` 即保持停用不唤醒，任一字段错配、缺失、重复身份或端口冲突均归入异常保留。
+- **多源交叉核验意图**：分别在项目清单和管理方服务目录内核对项目 ID、规范根、服务标识和端口是否唯一，停用记录同样参与判重。冲突目标保留原状，不影响其他独立项目。再逐项核对归属及 `projects`、`owner.projectServiceLabels`、`owner.preservedState.desiredStates` 三方的运行意图；任一方标为 `stopped` 或事实不完整、不一致，均不列入拟唤醒清单。
 - **异常状态零破坏**：外置盘离线（`offline`）、目录临时缺失（`missing`）、无权限（`permission-denied`）、软链、错配或未知状态一律**不注销、不擅自启停、不清空**，完整保留原端口、登记记录、期望状态、索引、锁与白名单。
 
 ## 4. 失败暂停与严格逆序补偿回退
@@ -47,7 +47,7 @@
 
 - 若交接已完成或已冻结旧方写权，却观测到旧方 `proxy-rs` 反扑出现，直接以 `legacy-reassert-risk` 阻断回退；归属或代次不匹配（`wrong-owner` / `owner-mismatch`）同样保守阻断，不按枚举宽容放行。
 - 对交接后由 Baton 合法记录的结构化后续改动（如用户主动将某项目 `desiredState` 改为 `stopped`），回退将其**真实合入返回与持久模拟态的 `preservedState` 与 `projectServiceLabels`**，并在中断续跑中持续保留，绝不让旧快照里的 `running` 静默覆盖。
-- 若发现存在不可安全合并的冲突（`safeToPreserve: false`）或非 Baton 外源写入（`post-handoff-change-conflict`），立即暂停回退并交由人工核对。
+- 若后续改动标记为 `conflict: true`，或写入方不是 Baton，模型返回 `post-handoff-change-conflict`，暂停回退并交由人工核对。
 
 ## 6. 需独立授权的跨仓退役条件（不混入 Baton 提交）
 

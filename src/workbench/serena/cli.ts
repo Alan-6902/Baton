@@ -12,6 +12,8 @@ import {
 import { resumeDesired, type ResumeDesiredInput } from './resume.js';
 import {
   applyTakeover,
+  invalidateTakeoverPreview,
+  matchesServiceBinding,
   confirmTakeoverPlan,
   confirmTakeoverRollback,
   planTakeover,
@@ -200,13 +202,15 @@ export async function runNative(argv: string[], context?: NativeCliContext): Pro
       stderr('missing-root: 交接命令必须显式指定 --root <规范绝对路径>。');
       return 2;
     }
-    if (!context?.takeover) {
-      stderr('no-trusted-source: 缺少受信隔离交接事实来源，默认拒绝且禁止真实切换。');
-      return 3;
-    }
     if (!root.startsWith('/')) {
       stderr('invalid-root: 交接命令的 --root 必须是规范绝对路径。');
       return 2;
+    }
+    const expectedBinding = `root-${createHash('sha256').update(root).digest('hex')}`;
+    invalidateTakeoverPreview(expectedBinding);
+    if (!context?.takeover) {
+      stderr('no-trusted-source: 缺少受信隔离交接事实来源，默认拒绝且禁止真实切换。');
+      return 3;
     }
     let facts: SerenaFacts;
     let owner: OwnerFacts;
@@ -219,7 +223,6 @@ export async function runNative(argv: string[], context?: NativeCliContext): Pro
       stderr('source-unavailable: 读取隔离交接事实或管理方状态失败，已保守拒绝。');
       return 3;
     }
-    const expectedBinding = `root-${createHash('sha256').update(root).digest('hex')}`;
     if (!facts.project || facts.project.rootBindingId !== expectedBinding) {
       stderr('wrong-root: 命令行 --root 与当前交接事实的项目绑定不一致，已零探测拒绝。');
       return 3;
@@ -282,46 +285,46 @@ export async function runNative(argv: string[], context?: NativeCliContext): Pro
       return 3;
     }
     const expectedBinding = `root-${createHash('sha256').update(root).digest('hex')}`;
-    const receiptTarget = context.takeover.receipt.project;
+    const takeover = context.takeover;
+    const receipt = context.takeover.receipt;
+    const receiptTarget = receipt.project;
     if (!receiptTarget || receiptTarget.rootBindingId !== expectedBinding) {
       stderr('wrong-root: 命令行 --root 与回执绑定的目标项目不一致，已拒绝逆序回退。');
       return 3;
     }
-    // 确认前实时核对目标事实与回执归属一致，防止错根或错项目回退。
-    try {
-      const liveFacts = await context.takeover.inspectFacts();
-      if (!liveFacts.project
-        || liveFacts.project.rootBindingId !== expectedBinding
-        || liveFacts.project.projectId !== receiptTarget.projectId) {
-        stderr('project-mismatch: 实时项目事实与回执绑定目标不一致，已拒绝逆序回退。');
-        return 3;
+    const currentTarget = async () => {
+      try {
+        const [facts, owner] = await Promise.all([takeover.inspectFacts(), takeover.inspectOwner()]);
+        if (facts.project?.rootBindingId === expectedBinding && facts.project.projectId === receiptTarget.projectId
+          && matchesServiceBinding(receiptTarget, owner)) return true;
+        stderr('project-mismatch: 项目或服务目录与回执目标不一致，已拒绝逆序回退。');
+      } catch {
+        stderr('source-unavailable: 实时核验目标项目事实时发生异常，已保守拒绝回退。');
       }
-    } catch {
-      stderr('source-unavailable: 实时核验目标项目事实时发生异常，已保守拒绝回退。');
-      return 3;
-    }
+      return false;
+    };
+    if (!await currentTarget()) return 3;
     if (typeof context.confirmTakeoverRollback !== 'function') {
       stderr('approval-missing: 逆序回退必须完成逐项确认。');
       return 3;
     }
     let rbDecision: TakeoverConfirmDecision;
     try {
-      rbDecision = await context.confirmTakeoverRollback(context.takeover.receipt);
+      rbDecision = await context.confirmTakeoverRollback(receipt);
     } catch {
       stderr('cancelled: 回退逐项确认中断。');
       return 3;
     }
-    const issued = confirmTakeoverRollback(context.takeover.receipt, rbDecision);
+    if (!await currentTarget()) return 3;
+    const issued = confirmTakeoverRollback(receipt, rbDecision);
     if (!issued.ok) {
       stderr(`${issued.reasonCode}: 回退逐项确认未通过，已拒绝。`);
       return 3;
     }
     const rb = await rollbackTakeover(
-      context.takeover.receipt,
+      receipt,
       issued.approval,
-      context.takeover.inspectRollbackCurrent
-        ? { inspectCurrent: context.takeover.inspectRollbackCurrent }
-        : undefined,
+      takeover.inspectRollbackCurrent ? { inspectCurrent: takeover.inspectRollbackCurrent } : undefined,
     );
     if (!rb.ok) {
       stderr(`${rb.reasonCode}: ${rb.notice}`);

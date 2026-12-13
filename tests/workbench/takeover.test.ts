@@ -364,6 +364,197 @@ async function createSocketBridge(home: string, socketPath: string): Promise<{
 }
 
 describe('oneManager', () => {
+  describe('交接授权快照和恢复身份', () => {
+    const root = '/synthetic/alpha';
+    const project = makeProjectRef('alpha', root);
+    const facts = makeReadyFacts(project);
+    const owner = makeValidOwnerFacts(project, root);
+    const service = owner.projectServiceLabels[0]!;
+    const noProof = { ...owner, stopWriteProof: undefined };
+    const approve = (plan: TakeoverPlan) => ({ approved: true, decision: 'approve', acknowledgedChecks: allPlanChecks(plan) });
+    const rollbackDecision = {
+      approved: true, decision: 'approve',
+      acknowledgedChecks: ['revoke-new-owner-first', 'preserve-post-handoff-changes', 'isolated-drill-only'],
+    };
+
+    function issue() {
+      const plan = planTakeover(facts, owner);
+      const grant = confirmTakeoverPlan(plan, approve(plan));
+      if (!grant.ok) throw new Error(grant.reasonCode);
+      return { plan, approval: grant.approval };
+    }
+
+    it.each(['有效', '撤证', '同根异名', '非法输入'])('同根新预览（%s）撤销已签发但未使用的批准', async variant => {
+      const { plan, approval } = issue();
+      const nextFacts = variant === '同根异名' ? makeReadyFacts({ ...project, projectId: 'changed' }) : facts;
+      const nextOwner = variant === '非法输入' ? { ...owner, ownerEpoch: 0 } : variant === '有效' ? owner : noProof;
+      expect(planTakeover(nextFacts, nextOwner).confirmable).toBe(variant === '有效');
+      expect(await applyTakeover(plan, approval)).toMatchObject({ status: 'rejected', mutations: 0, completedSteps: [] });
+    });
+
+    it('交接确认和执行均核对完整计划，拒绝改停写标记及嵌套核对项', async () => {
+      const before = planTakeover(facts, owner);
+      expect.soft(confirmTakeoverPlan({ ...before, stopWriteVerified: false }, approve(before)).ok).toBe(false);
+      const altered = planTakeover(facts, owner);
+      const checks = altered.requiredChecks.map(item => ({ ...item, label: '替换说明' }));
+      expect.soft(confirmTakeoverPlan({ ...altered, requiredChecks: checks }, approve(altered)).ok).toBe(false);
+      const { plan, approval } = issue();
+      const result = await applyTakeover({ ...plan, stopWriteVerified: false }, approval);
+      expect.soft(result).toMatchObject({ status: 'rejected', completedSteps: [], mutations: 0 });
+      expect((await applyTakeover(plan, approval)).status).toBe('rejected');
+    });
+
+    it('回退签发及执行均核对归属代次、模拟状态和恢复步骤，失败后须重新确认', async () => {
+      const { plan, approval } = issue();
+      const receipt = await applyTakeover(plan, approval);
+      expect(receipt.status).toBe('drill-validated');
+      const badEpoch = { ...receipt, resultingOwnerEpoch: receipt.resultingOwnerEpoch + 1 };
+      expect.soft(confirmTakeoverRollback(badEpoch, rollbackDecision).ok).toBe(false);
+      expect.soft(confirmTakeoverRollback({ ...receipt, rollbackOrder: [] }, rollbackDecision).ok).toBe(false);
+      const grant = confirmTakeoverRollback(receipt, rollbackDecision);
+      if (!grant.ok) throw new Error(grant.reasonCode);
+      const changed = { ...receipt, resultingState: { ...receipt.resultingState!, ownerEpoch: badEpoch.resultingOwnerEpoch } };
+      expect.soft(await rollbackTakeover(changed, grant.approval)).toMatchObject({ ok: false, rollbackStepsExecuted: [] });
+      expect((await rollbackTakeover(receipt, grant.approval)).ok).toBe(false);
+      const retry = confirmTakeoverRollback(receipt, rollbackDecision);
+      if (!retry.ok) throw new Error(retry.reasonCode);
+      expect(await rollbackTakeover(receipt, retry.approval)).toMatchObject({ ok: true, restoredOwner: 'proxy-rs', mutations: 0 });
+    });
+
+    it('同根 CLI 缺少来源或桌面探针失败时也淘汰旧授权，异根批准互不影响', async () => {
+      const first = issue();
+      const other = makeProjectRef('beta', '/synthetic/beta');
+      const otherPlan = planTakeover(makeReadyFacts(other), makeValidOwnerFacts(other, '/synthetic/beta'));
+      const otherGrant = confirmTakeoverPlan(otherPlan, approve(otherPlan));
+      if (!otherGrant.ok) throw new Error(otherGrant.reasonCode);
+      expect(await runNative(['takeover-preview', '--root', root])).not.toBe(0);
+      expect.soft((await applyTakeover(first.plan, first.approval)).status).toBe('rejected');
+      expect((await applyTakeover(otherPlan, otherGrant.approval)).status).toBe('drill-validated');
+      const second = issue();
+      const desktop = createTakeoverDesktopHandlers([{ ...project, root, inspectFacts: async () => facts,
+        inspectOwner: async () => { throw new Error('synthetic-interruption'); } }]);
+      expect((await desktop.previewTakeover!({ ...project, operation: 'apply-takeover' })).ok).toBe(false);
+      expect((await applyTakeover(second.plan, second.approval)).status).toBe('rejected');
+    });
+
+    it('拒绝的交接尝试和取消的回退不能重新使用先前批准', async () => {
+      const { plan, approval } = issue();
+      expect((await applyTakeover({ ...plan, previewOnly: true }, approval)).status).toBe('rejected');
+      expect.soft((await applyTakeover(plan, approval)).status).toBe('rejected');
+      const fresh = issue();
+      const receipt = await applyTakeover(fresh.plan, fresh.approval);
+      const grant = confirmTakeoverRollback(receipt, rollbackDecision);
+      if (!grant.ok) throw new Error(grant.reasonCode);
+      expect(confirmTakeoverRollback(receipt, { approved: false, decision: 'cancel' }).status).toBe('cancelled');
+      expect((await rollbackTakeover(receipt, grant.approval)).ok).toBe(false);
+    });
+
+    it('接手后只用内部快照生成回执；CLI 复核确认期间的绑定，正常回退仍可用', async () => {
+      const { plan, approval } = issue();
+      const copy = { ...plan };
+      const receipt = await applyTakeover(copy, approval, { inspectCurrent: async () => {
+        copy.planId = 'changed-after-validation';
+        return { facts, owner };
+      } });
+      expect.soft(receipt.planId).toBe(plan.planId);
+      let current = owner;
+      const takeover = { receipt, inspectFacts: async () => facts, inspectOwner: async () => current };
+      const args = ['takeover-rollback', '--root', root];
+      expect(await runNative(args, { takeover, confirmTakeoverRollback: async () => {
+        current = { ...owner, projectServiceLabels: [] };
+        return rollbackDecision;
+      } })).not.toBe(0);
+      current = owner;
+      expect(await runNative(args, { takeover, confirmTakeoverRollback: async () => rollbackDecision })).toBe(0);
+    });
+
+    it('旧回退批准不能跨越一次中断和重新确认，合法续跑保留已完成步骤', async () => {
+      const { plan, approval } = issue();
+      const receipt = await applyTakeover(plan, approval);
+      const old = confirmTakeoverRollback(receipt, rollbackDecision);
+      const next = confirmTakeoverRollback(receipt, rollbackDecision);
+      if (!old.ok || !next.ok) throw new Error('合成回执应可确认');
+      expect(await rollbackTakeover(receipt, next.approval, { injectRollbackFailureAtStep: 'restore-previous-cli' }))
+        .toMatchObject({ ok: false, retryable: true, newOwnerRevoked: true });
+      expect((await rollbackTakeover(receipt, old.approval)).ok).toBe(false);
+      const retry = confirmTakeoverRollback(receipt, rollbackDecision);
+      if (!retry.ok) throw new Error(retry.reasonCode);
+      expect((await rollbackTakeover(receipt, retry.approval)).rollbackStepTrace.map(s => s.step))
+        .toEqual(['restore-previous-cli', 'verify-single-owner-restored']);
+    });
+
+    it.each([
+      { name: '同项目错根', entries: [{ ...service, root: '/synthetic/beta' }] },
+      { name: '同根错项目', entries: [{ ...service, projectId: 'beta' }] },
+      { name: '重复绑定', entries: [service, service] },
+      { name: '同项目多根', entries: [service, { ...service, root: '/synthetic/other' }] },
+      { name: '同根多项目', entries: [service, { ...service, projectId: 'other' }] },
+      { name: '无目标服务', entries: [] },
+    ])('$name：模型、CLI 和桌面均不得放行，不能按错误目录回退', async ({ entries }) => {
+      const { plan, approval } = issue();
+      const receipt = await applyTakeover(plan, approval);
+      const mismatched = { ...owner, projectServiceLabels: entries };
+      const source = { inspectFacts: async () => facts, inspectOwner: async () => mismatched };
+      expect.soft(planTakeover(facts, mismatched).confirmable).toBe(false);
+      expect.soft(await runNative(['takeover', '--root', root], { takeover: source, confirmTakeover: async p => approve(p) })).not.toBe(0);
+      const desktop = createTakeoverDesktopHandlers([{ ...project, root, ...source }]);
+      const preview = await desktop.previewTakeover!({ ...project, operation: 'apply-takeover' });
+      expect.soft(preview.ok && preview.data.confirmable).toBe(false);
+      expect(await runNative(['takeover-rollback', '--root', root], {
+        takeover: { ...source, receipt }, confirmTakeoverRollback: async () => rollbackDecision,
+      })).not.toBe(0);
+    });
+
+    it('桌面回退和 CLI 交接在逐项确认期间换根也不能继续', async () => {
+      let current = owner;
+      const changed = { ...owner, projectServiceLabels: [{ ...service, root: '/synthetic/other' }] };
+      const source = { inspectFacts: async () => facts, inspectOwner: async () => current };
+      const desktop = createTakeoverDesktopHandlers([{ ...project, root, ...source }]);
+      const prepare = async (operation: 'apply-takeover' | 'rollback-takeover') => {
+        const p = await desktop.previewTakeover!({ ...project, operation });
+        if (!p.ok || !p.data.confirmable) throw new Error('正例预览应可确认');
+        const { previewId, previewFingerprint, requiredChecks } = p.data;
+        return () => desktop.confirmTakeover!({ ...project, operation, previewId, previewFingerprint,
+          decision: 'approve', acknowledgedChecks: requiredChecks.map(c => c.id) });
+      };
+      expect(await (await prepare('apply-takeover'))()).toMatchObject({ ok: true, data: { outcome: 'drill-validated' } });
+      const rollback = await prepare('rollback-takeover');
+      current = changed;
+      expect.soft((await rollback()).ok).toBe(false);
+      current = owner;
+      expect(await runNative(['takeover', '--root', root], {
+        takeover: source, confirmTakeover: async p => { current = changed; return approve(p); },
+      })).not.toBe(0);
+    });
+
+    it.each(['projectId', 'root', 'serviceLabel', 'port'] as const)('恢复时分别识别两份目录里的重复 %s，停用记录也参与判重', async key => {
+      const candidate = { ...service, owner: 'baton' as const };
+      const good = { ...candidate, root: '/synthetic/good', projectId: 'good', serviceLabel: 'svc.good', port: 39302 };
+      const stopped = { ...candidate, root: '/synthetic/stopped', projectId: 'stop', serviceLabel: 'svc.stop', port: 39303,
+        desiredState: 'stopped' as const, [key]: candidate[key] };
+      const entry = ({ projectId, root, serviceLabel, port, desiredState }: typeof candidate): ResumeProjectEntry => ({
+        projectId, root, serviceLabel, port, desiredState, admissionState: 'registered', volumeState: 'online',
+        rootState: 'verified', permissionsOk: true, hasWhitelist: true, hasIndexes: true, hasLocks: true,
+      });
+      for (const duplicateIn of ['projects', 'owner']) {
+        const result = await resumeDesired({
+          loginSessionId: `resume-${key}-${duplicateIn}`,
+          owner: {
+            ...owner, activeOwner: 'baton', cliOwner: 'baton', cliBinaryRef: owner.candidateBatonExecutorRef,
+            loginResumeItems: [{ id: 'baton-resume', label: 'local.baton.resume', owner: 'baton', enabled: true,
+              targetExecutorRef: owner.candidateBatonExecutorRef }],
+            projectServiceLabels: duplicateIn === 'owner' ? [candidate, stopped, good] : [candidate, good],
+            preservedState: { ...owner.preservedState, ports: [39301, 39302, 39303],
+              desiredStates: { alpha: 'running', stop: 'stopped', good: 'running' } },
+          },
+          projects: (duplicateIn === 'projects' ? [candidate, stopped, good] : [candidate, good]).map(entry),
+        });
+        expect(result.wokenProjects.map(item => item.projectId), duplicateIn).toEqual(['good']);
+        expect(result.preservedProjects.every(item => !item.cleared && !item.unregistered && !item.realStarted)).toBe(true);
+      }
+    });
+  });
+
   it('无停写证明、伪造或导入证明、旧版重启更新可覆写、双管理双恢复、旧应用包依赖与未验证快照均阻断仅预览', async () => {
     const root = '/tmp/baton-t21-block-alpha';
     const project = makeProjectRef('proj-tk-block', root);
@@ -746,10 +937,7 @@ describe('oneManager', () => {
     // 5. 同目标并发交接互斥拒绝
     const pConc1 = planTakeover(facts, owner);
     const gConc1 = confirmTakeoverPlan(pConc1, { approved: true, decision: 'approve', acknowledgedChecks: allPlanChecks(pConc1) });
-    const pConc2 = planTakeover(facts, owner);
-    const gConc2 = confirmTakeoverPlan(pConc2, { approved: true, decision: 'approve', acknowledgedChecks: allPlanChecks(pConc2) });
-    expect(gConc1.ok && gConc2.ok).toBe(true);
-    if (!gConc1.ok || !gConc2.ok) throw new Error('expected concurrent grants');
+    if (!gConc1.ok) throw new Error('expected first concurrent grant');
 
     const concGate: { entered: (() => void) | null; release: (() => void) | null } = { entered: null, release: null };
     let holdOnce = true;
@@ -765,6 +953,11 @@ describe('oneManager', () => {
       },
     });
     await entered;
+    // 先让第一跳消费批准并持锁，再签发第二跳，测的是并发互斥而非旧授权失效。
+    const pConc2 = planTakeover(facts, owner);
+    const gConc2 = confirmTakeoverPlan(pConc2, { approved: true, decision: 'approve', acknowledgedChecks: allPlanChecks(pConc2) });
+    expect(gConc1.ok && gConc2.ok).toBe(true);
+    if (!gConc2.ok) throw new Error('expected second concurrent grant');
     const concRejected = await applyTakeover(pConc2, gConc2.approval);
     expect(concRejected.status).toBe('rejected');
     expect(concRejected.reasonCode).toBe('concurrent-takeover');
