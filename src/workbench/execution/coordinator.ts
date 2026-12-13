@@ -35,6 +35,7 @@ import {
   type AuthorizedLocation,
 } from './handoff.js';
 import type { LocalExecutor } from './local.js';
+import { OrcaExecutor } from './orca.js';
 import type { AttemptStatusEvent, RequiredAction, StatusChannel } from './status-channel.js';
 import type { FocusResult } from './tmux.js';
 
@@ -1551,11 +1552,16 @@ export function createLocalCoordinator(options: LocalCoordinatorOptions): LocalC
 export async function startRun(
   plan: RunPlan,
   requestId: string,
-  coordinator?: LocalCoordinator,
+  coordinator?: LocalCoordinator | OrcaExecutor,
 ): Promise<RunView> {
-  const target = coordinator ?? defaultLocalCoordinator;
-  if (!target) {
-    throw new CoordinatorError('coordinator-not-configured');
+  if (plan.backend === 'orca') {
+    if (!(coordinator instanceof OrcaExecutor)) throw new CoordinatorError('backend-unavailable');
+    return coordinator.startRun(plan, requestId);
   }
+  if (plan.backend !== 'local' || coordinator instanceof OrcaExecutor) {
+    throw new CoordinatorError('backend-unavailable');
+  }
+  const target = coordinator ?? defaultLocalCoordinator;
+  if (!target) throw new CoordinatorError('coordinator-not-configured');
   return target.startRun(plan, requestId);
 }
