@@ -18,7 +18,9 @@ export function renderResources(container, state, handlers) {
   const snapshot = state.snapshot;
   const inventory = snapshot.inventory;
   const isOffline = state.mode === 'real' && state.connection !== 'connected';
-  const busyRefresh = state.inflight.has('workbench.state');
+  const hasAuth = Boolean(state.hasAuthorizedProject);
+  const blockedReal = isOffline || (state.mode === 'real' && !hasAuth);
+  const busyRefresh = state.isBusy('workbench.state');
 
   const header = el(doc, 'section', { className: 'card' }, [
     el(doc, 'div', { className: 'section-head' }, [
@@ -30,7 +32,7 @@ export function renderResources(container, state, handlers) {
         type: 'button',
         className: 'btn btn-secondary',
         'data-action': 'workbench.state',
-        disabled: isOffline || busyRefresh,
+        disabled: blockedReal || busyRefresh,
         onClick: () => handlers.refreshState(),
       }, [busyRefresh ? '正在核对…' : '重新核对资源']),
     ]),
@@ -47,7 +49,15 @@ export function renderResources(container, state, handlers) {
   ]);
 
   let inventorySection;
-  if (inventory.state === 'disconnected') {
+  if (state.mode === 'real' && state.projectSyncState === 'failed' && inventory.state !== 'connected') {
+    inventorySection = el(doc, 'section', { className: 'card warn-card', 'data-inventory-state': 'unverified' }, [
+      el(doc, 'div', { className: 'section-head' }, [
+        el(doc, 'h3', { text: '当前项目资源状态未核实' }),
+        statusBadge(doc, 'unverified', '核对失败（未核实）'),
+      ]),
+      el(doc, 'p', { className: 'muted', text: '未能从本机任务服务核实当前项目的公共资源清单，已阻止借用其他项目或过期快照，请稍后重新核对。' }),
+    ]);
+  } else if (inventory.state === 'disconnected') {
     inventorySection = el(doc, 'section', { className: 'card warn-card', 'data-inventory-state': 'disconnected' }, [
       el(doc, 'div', { className: 'section-head' }, [
         el(doc, 'h3', { text: '原版 Magpie 未连接' }),
@@ -79,8 +89,9 @@ export function renderResources(container, state, handlers) {
               : ref.route;
             const operation = entry.state === 'registered' ? 'distribute'
               : (entry.state === 'applied' || entry.state === 'verified' ? 'restore' : null);
-            const busyItem = state.inflight.has(`resource.apply:${key}`);
-            const checked = state.resourceConfirmed.has(key);
+            const busyItem = state.isBusy('resource.apply', key);
+            const confirmToken = operation ? state.resourceConfirmToken(inventory.revision, entry, operation) : null;
+            const checked = operation ? state.isResourceConfirmed(inventory.revision, entry, operation) : false;
 
             return el(doc, 'li', { className: 'resource-row', 'data-resource-key': key }, [
               el(doc, 'div', { className: 'resource-info' }, [
@@ -93,14 +104,15 @@ export function renderResources(container, state, handlers) {
                 ]),
                 statusBadge(doc, entry.state),
               ]),
-              operation
+              operation && confirmToken
                 ? el(doc, 'div', { className: 'resource-actions' }, [
                     el(doc, 'label', { className: 'checkbox-row small' }, [
                       el(doc, 'input', {
                         type: 'checkbox',
                         'data-confirm-resource': key,
                         checked,
-                        onChange: () => handlers.toggleResourceConfirm(key),
+                        disabled: blockedReal || busyItem,
+                        onChange: () => handlers.toggleResourceConfirm(confirmToken),
                       }),
                       el(doc, 'span', { text: operation === 'distribute' ? '确认经 Magpie 分发并复核' : '确认经 Magpie 恢复未挂载' }),
                     ]),
@@ -108,9 +120,9 @@ export function renderResources(container, state, handlers) {
                       type: 'button',
                       className: 'btn btn-secondary',
                       'data-apply-resource': key,
-                      disabled: isOffline || busyItem || !checked,
+                      disabled: blockedReal || busyItem || !checked,
                       'aria-busy': busyItem ? 'true' : undefined,
-                      onClick: () => handlers.applyResource(ref, operation, inventory.revision),
+                      onClick: () => handlers.applyResource(ref, operation, inventory.revision, confirmToken),
                     }, [busyItem ? '正在复核…' : (operation === 'distribute' ? '分发并复核' : '恢复并复核')]),
                   ])
                 : el(doc, 'p', { className: 'muted small', text: '当前资源在目标宿主不受支持，请在原版 Magpie 中查看。' }),

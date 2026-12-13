@@ -190,6 +190,10 @@ class LightNode {
   }
 
   replaceChildren(...nodes: LightNode[]): void {
+    const active = this.ownerDocument.activeElement;
+    if (active && isContainedIn(this, active) && active !== this) {
+      this.ownerDocument.activeElement = null;
+    }
     for (const child of this.children) child.parentNode = null;
     this.children.length = 0;
     this.#text = '';
@@ -275,6 +279,15 @@ class LightNode {
   }
 }
 
+function isContainedIn(ancestor: LightNode, target: LightNode | null): boolean {
+  let cur: LightNode | null = target;
+  while (cur) {
+    if (cur === ancestor) return true;
+    cur = cur.parentNode;
+  }
+  return false;
+}
+
 function matchesDescendant(node: LightNode, sel: string): boolean {
   const parts = sel.split(/\s+/).filter(Boolean);
   if (parts.length === 0) return false;
@@ -353,7 +366,11 @@ async function flushMicrotasks(rounds = 8): Promise<void> {
 interface IsolatedStackOptions {
   magpieConnected?: boolean;
   delayAction?: (action: string, params: Record<string, unknown>) => Promise<void> | void;
+  failAction?: (action: string, params: Record<string, unknown>) => string | undefined;
   missingSessionAttemptId?: string;
+  manualFocusAttemptId?: string;
+  graphRunExitCode?: number;
+  extraSameIdBinding?: boolean;
 }
 
 async function createIsolatedStack(opts: IsolatedStackOptions = {}) {
@@ -363,20 +380,32 @@ async function createIsolatedStack(opts: IsolatedStackOptions = {}) {
   const prefBeta = join(base, 'pref-beta');
   const repoAlpha = join(base, 'repo-alpha');
   const repoBeta = join(base, 'repo-beta');
-  for (const dir of [home, prefAlpha, prefBeta, join(repoAlpha, '.git'), join(repoBeta, '.git')]) {
+  const repoAlphaAlt = join(base, 'repo-alpha-alt');
+  for (const dir of [home, prefAlpha, prefBeta, join(repoAlpha, '.git'), join(repoBeta, '.git'), join(repoAlphaAlt, '.git')]) {
     await fs.mkdir(dir, { recursive: true, mode: 0o700 });
   }
   const realAlpha = await fs.realpath(repoAlpha);
   const realBeta = await fs.realpath(repoBeta);
+  const realAlphaAlt = await fs.realpath(repoAlphaAlt);
   const bindAlpha = `root-${createHash('sha256').update(realAlpha).digest('hex')}`;
   const bindBeta = `root-${createHash('sha256').update(realBeta).digest('hex')}`;
+  const bindAlphaAlt = `root-${createHash('sha256').update(realAlphaAlt).digest('hex')}`;
   const projAlpha: ProjectRef = { projectId: 'proj-alpha', rootBindingId: bindAlpha };
   const projBeta: ProjectRef = { projectId: 'proj-beta', rootBindingId: bindBeta };
+  const projAlphaAlt: ProjectRef = { projectId: 'proj-alpha', rootBindingId: bindAlphaAlt };
 
+  const projectKey = (pid: string, rid: string) => `${pid}::${rid}`;
   const projects = new Map<string, { ref: ProjectRef; root: string; preferences: string; name: string }>([
-    [projAlpha.projectId, { ref: projAlpha, root: realAlpha, preferences: prefAlpha, name: '隔离样例项目 Alpha' }],
-    [projBeta.projectId, { ref: projBeta, root: realBeta, preferences: prefBeta, name: '隔离样例项目 Beta' }],
+    [projectKey(projAlpha.projectId, projAlpha.rootBindingId), { ref: projAlpha, root: realAlpha, preferences: prefAlpha, name: '隔离样例项目 Alpha' }],
+    [projectKey(projBeta.projectId, projBeta.rootBindingId), { ref: projBeta, root: realBeta, preferences: prefBeta, name: '隔离样例项目 Beta' }],
   ]);
+  if (opts.extraSameIdBinding) {
+    const prefAlphaAlt = join(base, 'pref-alpha-alt');
+    await fs.mkdir(prefAlphaAlt, { recursive: true, mode: 0o700 });
+    projects.set(projectKey(projAlphaAlt.projectId, projAlphaAlt.rootBindingId), {
+      ref: projAlphaAlt, root: realAlphaAlt, preferences: prefAlphaAlt, name: '隔离样例项目 Alpha 另一绑定',
+    });
+  }
 
   // Task 13 真实 Magpie 受控所有者替身
   let magpieConnected = opts.magpieConnected ?? true;
@@ -433,6 +462,9 @@ async function createIsolatedStack(opts: IsolatedStackOptions = {}) {
       return true;
     },
     async run(root, args) {
+      if (opts.graphRunExitCode !== undefined && opts.graphRunExitCode !== 0) {
+        return { root, exit: opts.graphRunExitCode };
+      }
       if (args[0] === 'extract' || args[0] === 'update') {
         await fs.mkdir(join(root, 'graphify-out'), { recursive: true });
         await fs.writeFile(join(root, 'graphify-out', 'graph.json'), JSON.stringify({ nodes: [], links: [] }));
@@ -557,7 +589,7 @@ async function createIsolatedStack(opts: IsolatedStackOptions = {}) {
   ]);
   activeJumpRefs.add('jump-beta-1');
 
-  baseRuns.set('proj-alpha', {
+  baseRuns.set(projectKey(projAlpha.projectId, projAlpha.rootBindingId), {
     runId: 'run-alpha-1', projectId: 'proj-alpha', rootBindingId: bindAlpha,
     teamId: 'tpl-review-duo', teamVersion: '0.9.0', backend: 'local', isolated: true,
     tasks: [
@@ -588,30 +620,36 @@ async function createIsolatedStack(opts: IsolatedStackOptions = {}) {
   let focusCalls: Array<Record<string, unknown>> = [];
 
   function resolveAuthorizedProject(projectId: string, rootBindingId: string) {
-    const found = projects.get(projectId);
-    if (!found || found.ref.rootBindingId !== rootBindingId) return undefined;
-    return found;
+    return projects.get(projectKey(projectId, rootBindingId));
   }
+
+  let checkCounter = 0;
 
   const service: ServiceHandle = await serveWorkbench(home, {}, {
     readBoard: () => projectBoardRows(),
     desktop: {
       async workbenchState(params) {
         await opts.delayAction?.('workbench.state', params);
+        const failCode = opts.failAction?.('workbench.state', params);
+        if (failCode) return { ok: false, code: failCode as never };
         const proj = resolveAuthorizedProject(params.projectId, params.rootBindingId);
         if (!proj) return { ok: false, code: 'project-mismatch' };
+        const pkey = projectKey(proj.ref.projectId, proj.ref.rootBindingId);
         const inventory = await readInventory(magpieConnected ? magpieOwner : undefined);
         const inventoryData = inventory.state === 'connected'
           ? { state: 'connected' as const, revision: inventory.revision, resources: inventory.resources.map(r => ({ ref: { ...r.ref }, state: r.state })) }
           : inventory;
-        const rows = await projectBoardRows(proj.ref.projectId);
-        const readiness = readinessCache.get(proj.ref.projectId);
-        const saved = savedTeams.get(proj.ref.projectId);
-        const run = baseRuns.get(proj.ref.projectId);
+        const isPrimaryAlpha = pkey === projectKey(projAlpha.projectId, projAlpha.rootBindingId);
+        const rows = isPrimaryAlpha || pkey === projectKey(projBeta.projectId, projBeta.rootBindingId)
+          ? await projectBoardRows(proj.ref.projectId)
+          : [];
+        const readiness = readinessCache.get(pkey);
+        const saved = savedTeams.get(pkey);
+        const run = baseRuns.get(pkey);
         return {
           ok: true,
           data: {
-            mode: params.mode,
+            mode: 'real' as const,
             project: proj.ref,
             projects: [...projects.values()].map(p => ({ projectId: p.ref.projectId, rootBindingId: p.ref.rootBindingId, label: p.name })),
             configured: Boolean(saved && readiness?.state === 'checked' && readiness.blockers.length === 0),
@@ -662,6 +700,9 @@ async function createIsolatedStack(opts: IsolatedStackOptions = {}) {
         await opts.delayAction?.('project.check', params);
         const proj = resolveAuthorizedProject(params.projectId, params.rootBindingId);
         if (!proj) return { ok: false, code: 'project-mismatch' };
+        const pkey = projectKey(proj.ref.projectId, proj.ref.rootBindingId);
+        checkCounter += 1;
+        const headCommit = `fe05779-${checkCounter}`;
         const access: ProjectAccess = {
           root: proj.root,
           projectId: proj.ref.projectId,
@@ -669,7 +710,7 @@ async function createIsolatedStack(opts: IsolatedStackOptions = {}) {
           required: ['graphifyy', 'claude'],
           inventory: { state: magpieConnected ? 'connected' : 'disconnected' },
           async inspect(r) {
-            return { root: r, files: 120, head: 'fe05779', headTime: fixedHeadTime, graphify: 'available', toolRevision: '1.0.0' };
+            return { root: r, files: 120, head: headCommit, headTime: fixedHeadTime, graphify: 'available', toolRevision: '1.0.0' };
           },
           async command(id) {
             if (id === 'pi') return 'missing'; // 可选 CLI 缺失，不阻断全局
@@ -678,7 +719,7 @@ async function createIsolatedStack(opts: IsolatedStackOptions = {}) {
           graph: graphTools,
         };
         const readiness = await probeProject(proj.root, access);
-        readinessCache.set(proj.ref.projectId, readiness);
+        readinessCache.set(pkey, readiness);
         let graphPreviewFingerprint: string | undefined;
         if (readiness.project && (readiness.graph === 'missing' || readiness.graph === 'stale')) {
           const approval = await approveGraph(readiness.project);
@@ -710,10 +751,11 @@ async function createIsolatedStack(opts: IsolatedStackOptions = {}) {
         if (!entry) return { ok: false, code: 'stale-preview' };
         if (entry.projectId !== proj.ref.projectId) return { ok: false, code: 'project-mismatch' };
         pendingGraphApprovals.delete(params.previewFingerprint);
+        const pkey = projectKey(proj.ref.projectId, proj.ref.rootBindingId);
         const status = await prepareGraph(entry.project, entry.approval);
-        const prev = readinessCache.get(proj.ref.projectId);
+        const prev = readinessCache.get(pkey);
         if (prev) {
-          readinessCache.set(proj.ref.projectId, {
+          readinessCache.set(pkey, {
             ...prev,
             graph: status,
             blockers: prev.blockers.filter(b => !(b === 'graphifyy' && status === 'queryable')),
@@ -790,7 +832,7 @@ async function createIsolatedStack(opts: IsolatedStackOptions = {}) {
         try {
           const approval = await approveTeam(cached.diff);
           const saved = await saveTeam(cached.diff, approval);
-          savedTeams.set(proj.ref.projectId, saved);
+          savedTeams.set(projectKey(proj.ref.projectId, proj.ref.rootBindingId), saved);
           return {
             ok: true,
             data: {
@@ -832,7 +874,8 @@ async function createIsolatedStack(opts: IsolatedStackOptions = {}) {
         await opts.delayAction?.('review.start', params);
         const proj = resolveAuthorizedProject(params.projectId, params.rootBindingId);
         if (!proj) return { ok: false, code: 'project-mismatch' };
-        const saved = savedTeams.get(proj.ref.projectId);
+        const pkey = projectKey(proj.ref.projectId, proj.ref.rootBindingId);
+        const saved = savedTeams.get(pkey);
         if (!saved || saved.id !== params.templateId) return { ok: false, code: 'dependency-missing' };
         reviewStarts += 1;
         const runId = `run-review-${reviewStarts}`;
@@ -849,7 +892,7 @@ async function createIsolatedStack(opts: IsolatedStackOptions = {}) {
             { taskId: 'review-quality', roleId: 'reviewer', phase: 'review', state: 'running' as const, attemptId: `att-qual-${reviewStarts}` },
           ],
         };
-        baseRuns.set(proj.ref.projectId, run);
+        baseRuns.set(pkey, run);
         const list = observationsByProject.get(proj.ref.projectId) ?? [];
         const newJump = `jump-rev-${reviewStarts}`;
         activeJumpRefs.add(newJump);
@@ -877,6 +920,9 @@ async function createIsolatedStack(opts: IsolatedStackOptions = {}) {
           && row.jumpRef === params.jumpRef);
         if (!matched) return { ok: false, code: 'project-mismatch' };
         if (!activeJumpRefs.has(params.jumpRef)) return { ok: false, code: 'session-not-found' };
+        const focusState = opts.manualFocusAttemptId === matched.ref.attemptId
+          ? ('manual-entry-required' as const)
+          : ('focused-isolated' as const);
         return {
           ok: true,
           data: {
@@ -884,7 +930,7 @@ async function createIsolatedStack(opts: IsolatedStackOptions = {}) {
             ref: matched.ref,
             ownerEpoch: matched.ownerEpoch,
             jumpRef: params.jumpRef,
-            focusState: 'focused-isolated',
+            focusState,
           },
         };
       },
@@ -928,11 +974,20 @@ async function createIsolatedStack(opts: IsolatedStackOptions = {}) {
     bridge,
     projAlpha,
     projBeta,
+    projAlphaAlt,
     getBridgeCalls: () => bridgeCalls,
     getReviewStarts: () => reviewStarts,
     getFocusCalls: () => focusCalls,
     setMagpieConnected(connected: boolean) {
       magpieConnected = connected;
+    },
+    mutateGithubResource(mounted: boolean, verified: boolean) {
+      const entry = mountedState.get('mcp:github:claude');
+      if (entry) {
+        entry.mounted = mounted;
+        entry.verified = verified;
+        magpieRevision += 1;
+      }
     },
     async close() {
       for (const s of sockets) s.destroy();
@@ -1384,5 +1439,341 @@ describe('firstTask', () => {
     expect(css).toContain('prefers-color-scheme');
     expect(css).not.toMatch(/https?:\/\//i);
     expect(css).not.toMatch(/@import/i);
+  });
+
+  // -------------------------------------------------------------------------
+  // D3 返工缺口专项回归：串项目隔离、不误报成功、原预览确认绑定与异步焦点保持
+  // -------------------------------------------------------------------------
+  it('缺口1：切项目立即清空旧快照、慢A不吞掉B、B失败不借用A、同ID不同绑定可切换、未绑定拒绝占位符且默认服务不泄readBoard', async () => {
+    let releaseSlowStateA: (() => void) | undefined;
+    let slowStateAGate: Promise<void> | undefined;
+    let failBeta = false;
+    const stack = await createIsolatedStack({
+      extraSameIdBinding: true,
+      delayAction(action, params) {
+        if (action === 'workbench.state' && params.projectId === 'proj-alpha' && slowStateAGate) {
+          return slowStateAGate;
+        }
+      },
+      failAction(action, params) {
+        if (action === 'workbench.state' && params.projectId === 'proj-beta' && failBeta) {
+          return 'source-unavailable';
+        }
+      },
+    });
+    try {
+      const { root } = createDomRoot();
+      await mount(root as never, stack.bridge, {
+        initialProjects: [
+          { projectId: stack.projAlpha.projectId, rootBindingId: stack.projAlpha.rootBindingId, label: '隔离样例项目 Alpha' },
+          { projectId: stack.projBeta.projectId, rootBindingId: stack.projBeta.rootBindingId, label: '隔离样例项目 Beta' },
+          { projectId: stack.projAlphaAlt.projectId, rootBindingId: stack.projAlphaAlt.rootBindingId, label: '隔离样例项目 Alpha 另一绑定' },
+        ],
+      } as never);
+
+      // 1. 先在 A 同步并保存团队偏好、同步待办与资源
+      root.querySelector('[role="tab"][data-view="team"]')?.click();
+      await vi.waitFor(() => expect(root.querySelector('button[data-select-template="tpl-review-duo"]')).not.toBeNull());
+      root.querySelector('button[data-select-template="tpl-review-duo"]')?.click();
+      root.querySelector('button[data-action="team.preview-package"]')?.click();
+      await vi.waitFor(() => expect(root.querySelector('[data-team-preview="package"]')).not.toBeNull());
+      for (const box of root.querySelectorAll('input[data-confirm-item]')) box.click();
+      root.querySelector('button[data-action="team.apply"]')?.click();
+      await vi.waitFor(() => expect(root.textContent).toContain('模板 tpl-review-duo'));
+
+      // 2. 切回首页，构造慢 A 刷新期间切到 B（同时先让 B 失败）
+      root.querySelector('[role="tab"][data-view="setup"]')?.click();
+      slowStateAGate = new Promise<void>(resolve => { releaseSlowStateA = resolve; });
+      failBeta = true;
+      // 发起 A 的慢刷新（先去资源页点刷新再立刻切回首页切 B）
+      root.querySelector('[role="tab"][data-view="resources"]')?.click();
+      root.querySelector('button[data-action="workbench.state"]')?.click();
+      root.querySelector('[role="tab"][data-view="setup"]')?.click();
+      // 切到 B：必须立即清空 A 的团队/资源/运行/待办（加载前与失败后均不得借用 A 数据）
+      root.querySelector(`button[data-select-project="${stack.projBeta.projectId}"][data-root-binding="${stack.projBeta.rootBindingId}"]`)?.click()
+        ?? root.querySelector(`button[data-select-project="${stack.projBeta.projectId}"]`)?.click();
+      expect(root.dataset.projectId).toBe('proj-beta');
+      expect(root.dataset.rootBindingId).toBe(stack.projBeta.rootBindingId);
+      // 加载前即已清空 A 数据
+      root.querySelector('[role="tab"][data-view="board"]')?.click();
+      expect(root.textContent).not.toContain('run-alpha-1');
+      expect(root.textContent).not.toContain('tpl-review-duo');
+      expect(root.querySelector('button[data-action="review.start"]')?.disabled).toBe(true);
+      // 等待 B 刷新失败回包真实落地后，仍只显示未核实且不能拿 A 数据操作
+      await vi.waitFor(() => expect(root.dataset.syncState).toBe('failed'));
+      expect(root.textContent).not.toContain('run-alpha-1');
+      expect(root.textContent).not.toContain('tpl-review-duo');
+      expect(root.querySelector('button[data-action="review.start"]')?.disabled).toBe(true);
+      root.querySelector('[role="tab"][data-view="resources"]')?.click();
+      await vi.waitFor(() => expect(root.querySelector('[data-inventory-state="unverified"]')).not.toBeNull());
+
+      // 3. 解除 B 失败，即使慢 A 仍在途，B 刷新不能被慢 A 的锁吞掉，必须加载出 B 自己的待办 run-beta-1
+      failBeta = false;
+      root.querySelector('[role="tab"][data-view="resources"]')?.click();
+      root.querySelector('button[data-action="workbench.state"]')?.click();
+      await vi.waitFor(() => expect(root.querySelector('[data-inventory-state="connected"]')).not.toBeNull());
+      root.querySelector('[role="tab"][data-view="board"]')?.click();
+      expect(root.textContent).toContain('run-beta-1');
+      expect(root.textContent).not.toContain('run-alpha-1');
+      // 放行慢 A 后，B 不被污染且按钮不留禁用态
+      releaseSlowStateA?.();
+      await flushMicrotasks(20);
+      expect(root.dataset.projectId).toBe('proj-beta');
+      expect(root.textContent).toContain('run-beta-1');
+      expect(root.textContent).not.toContain('run-alpha-1');
+      root.querySelector('[role="tab"][data-view="setup"]')?.click();
+      expect(root.querySelector('button[data-action="project.check"]')?.disabled).toBe(false);
+
+      // 4. 同 projectId 不同 rootBindingId 切换：必须识别为不同工作区并清空旧数据
+      root.querySelector(`button[data-root-binding="${stack.projAlpha.rootBindingId}"]`)?.click();
+      await vi.waitFor(() => expect(root.dataset.rootBindingId).toBe(stack.projAlpha.rootBindingId));
+      root.querySelector(`button[data-root-binding="${stack.projAlphaAlt.rootBindingId}"]`)?.click();
+      await vi.waitFor(() => expect(root.dataset.rootBindingId).toBe(stack.projAlphaAlt.rootBindingId));
+      root.querySelector('[role="tab"][data-view="board"]')?.click();
+      expect(root.textContent).not.toContain('run-alpha-1');
+
+      // 5. 未绑定项目时，不能拿占位符当已授权项目向服务发起请求
+      const unboundDom = createDomRoot();
+      const callsBefore = stack.getBridgeCalls();
+      await mount(unboundDom.root as never, stack.bridge);
+      expect(stack.getBridgeCalls()).toBe(callsBefore + 1); // 仅 health
+      expect(unboundDom.root.querySelector('button[data-action="project.check"]')?.disabled).toBe(true);
+      unboundDom.root.querySelector('[role="tab"][data-view="team"]')?.click();
+      await flushMicrotasks(10);
+      expect(stack.getBridgeCalls()).toBe(callsBefore + 1); // 切页绝不拿占位符查后端
+
+      // 6. service.ts 默认 workbench.state 无可信绑定时不泄露 readBoard 真实行，且拒绝 demo 模式
+      const rawHome = await scratchDir('bt-raw-svc-');
+      const leakRow: BoardRow = {
+        ref: { projectId: 'proj-secret', runId: 'run-secret', taskId: 'task-secret', attemptId: 'att-secret' },
+        source: 'local', roleId: 'dev', phase: 'dev', ownerEpoch: 1,
+        instance: { instanceId: 'inst-secret', processEpoch: 1 },
+        state: 'waiting-user', observedAt: Date.now(), jumpRef: 'jump-secret',
+      };
+      const rawSvc = await serveWorkbench(rawHome, {}, { readBoard: async () => [leakRow] });
+      try {
+        const rawBridge = async (payload: string) => {
+          const s = connect(rawSvc.socketPath);
+          try {
+            const itLines = createInterface({ input: s })[Symbol.asyncIterator]();
+            const rd = async () => JSON.parse((await itLines.next()).value ?? '');
+            const ch = await rd();
+            const k = await fs.readFile(join(rawHome, 'workbench.key'));
+            const pr = createHmac('sha256', k).update(`baton:${IPC_VERSION}:${ch.challenge}`).digest('hex');
+            s.write(`${JSON.stringify({ version: IPC_VERSION, action: 'hello', proof: pr })}\n`);
+            await rd();
+            s.write(`${Buffer.from(payload, 'base64').toString('utf8')}\n`);
+            return Buffer.from(JSON.stringify(await rd()), 'utf8').toString('base64');
+          } finally {
+            s.destroy();
+          }
+        };
+        const demoAttempt = await dispatchAction('workbench.state', {
+          projectId: 'proj-secret', rootBindingId: 'forged-root', mode: 'demo',
+        }, { bridge: rawBridge });
+        expect(demoAttempt).toMatchObject({ ok: false, code: 'action-unavailable' });
+
+        const forgedReal = await dispatchAction('workbench.state', {
+          projectId: 'proj-secret', rootBindingId: 'forged-root', mode: 'real',
+        }, { bridge: rawBridge });
+        expect(forgedReal.ok).toBe(true);
+        if (forgedReal.ok) {
+          expect(forgedReal.data.board).toEqual([]);
+          expect(forgedReal.data.configured).toBe(false);
+        }
+      } finally {
+        await rawSvc.close();
+      }
+    } finally {
+      await stack.close();
+    }
+  });
+
+  it('缺口2：三端拒绝缺data或引用错配的伪成功、manual-entry-required不报已定位、图谱失败不报可查询', async () => {
+    // 1. 前端 dispatchAction 拒绝缺 data、缺 project、focus 同项目错 attempt/epoch/jumpRef 与伪可执行流程
+    const fakeReplyBridge = (replyObj: Record<string, unknown>) => async (payload: string) => {
+      const req = JSON.parse(Buffer.from(payload, 'base64').toString('utf8'));
+      return Buffer.from(JSON.stringify({ version: 1, requestId: req.requestId, ...replyObj }), 'utf8').toString('base64');
+    };
+    const noData = await dispatchAction('project.check', { projectId: 'proj-1', rootBindingId: 'root-1' }, {
+      bridge: fakeReplyBridge({ ok: true }),
+    });
+    expect(noData).toMatchObject({ ok: false, code: 'invalid-response' });
+
+    const wrongAttempt = await dispatchAction('board.focus', {
+      projectId: 'proj-1', rootBindingId: 'root-1', runId: 'run-1', taskId: 'task-1', attemptId: 'att-1', ownerEpoch: 1, jumpRef: 'jump-1',
+    }, {
+      bridge: fakeReplyBridge({
+        ok: true,
+        data: {
+          project: { projectId: 'proj-1', rootBindingId: 'root-1' },
+          ref: { projectId: 'proj-1', runId: 'run-1', taskId: 'task-1', attemptId: 'att-wrong' },
+          ownerEpoch: 1, jumpRef: 'jump-1', focusState: 'focused-isolated',
+        },
+      }),
+    });
+    expect(wrongAttempt).toMatchObject({ ok: false, code: 'invalid-response' });
+
+    const spoofWorkflow = await dispatchAction('workbench.state', {
+      projectId: 'proj-1', rootBindingId: 'root-1', mode: 'real',
+    }, {
+      bridge: fakeReplyBridge({
+        ok: true,
+        data: {
+          mode: 'real',
+          project: { projectId: 'proj-1', rootBindingId: 'root-1' },
+          projects: [],
+          configured: true,
+          workflow: { state: 'ready', actionable: true, reasonCode: 'ok' },
+          readiness: { state: 'checked', graph: 'queryable', workflow: 'unverified', tools: [], blockers: [] },
+          templates: [],
+          inventory: { state: 'disconnected', guidance: 'install-or-open-magpie' },
+          serena: { managedBy: 'independent', state: 'unverified' },
+          board: [],
+        },
+      }),
+    });
+    expect(spoofWorkflow).toMatchObject({ ok: false, code: 'invalid-response' });
+
+    // 2. 后端 service.ts 拦截处理器返回的同项目错配引用（attemptId / ownerEpoch / jumpRef）
+    const svcHome = await scratchDir('bt-mismatch-svc-');
+    const badSvc = await serveWorkbench(svcHome, {}, {
+      desktop: {
+        async focusOrigin(params) {
+          return {
+            ok: true,
+            data: {
+              project: { projectId: params.projectId, rootBindingId: params.rootBindingId },
+              ref: { projectId: params.projectId, runId: params.runId, taskId: params.taskId, attemptId: 'att-different' },
+              ownerEpoch: params.ownerEpoch,
+              jumpRef: params.jumpRef,
+              focusState: 'focused-isolated',
+            },
+          };
+        },
+      },
+    });
+    try {
+      const svcBridge = async (payload: string) => {
+        const s = connect(badSvc.socketPath);
+        try {
+          const itLines = createInterface({ input: s })[Symbol.asyncIterator]();
+          const rd = async () => JSON.parse((await itLines.next()).value ?? '');
+          const ch = await rd();
+          const k = await fs.readFile(join(svcHome, 'workbench.key'));
+          const pr = createHmac('sha256', k).update(`baton:${IPC_VERSION}:${ch.challenge}`).digest('hex');
+          s.write(`${JSON.stringify({ version: IPC_VERSION, action: 'hello', proof: pr })}\n`);
+          await rd();
+          s.write(`${Buffer.from(payload, 'base64').toString('utf8')}\n`);
+          return Buffer.from(JSON.stringify(await rd()), 'utf8').toString('base64');
+        } finally {
+          s.destroy();
+        }
+      };
+      const svcRejected = await dispatchAction('board.focus', {
+        projectId: 'proj-1', rootBindingId: 'root-1', runId: 'run-1', taskId: 'task-1', attemptId: 'att-1', ownerEpoch: 1, jumpRef: 'jump-1',
+      }, { bridge: svcBridge });
+      expect(svcRejected).toMatchObject({ ok: false, code: 'invalid-response' });
+    } finally {
+      await badSvc.close();
+    }
+
+    // 3. UI 端：manual-entry-required 必须明确提示未自动跳转；图谱 failed 绝不误报可查询
+    const stack = await createIsolatedStack({
+      manualFocusAttemptId: 'att-wait-alpha',
+      graphRunExitCode: 2,
+    });
+    try {
+      const { root } = createDomRoot();
+      await mount(root as never, stack.bridge, {
+        initialProjects: [
+          { projectId: stack.projAlpha.projectId, rootBindingId: stack.projAlpha.rootBindingId, label: '隔离样例项目 Alpha' },
+        ],
+      } as never);
+      // 触发图谱检查并确认建图，替身返回 exit=2 -> graph='failed'
+      root.querySelector('button[data-action="project.check"]')?.click();
+      await vi.waitFor(() => expect(root.querySelector('input[data-confirm="prepare-graph"]')).not.toBeNull());
+      root.querySelector('input[data-confirm="prepare-graph"]')?.click();
+      root.querySelector('button[data-action="project.prepare-graph"]')?.click();
+      await vi.waitFor(() => expect(root.querySelector('[data-status="failed"]')).not.toBeNull());
+      expect(root.textContent).not.toContain('图谱现已可查询');
+
+      // 切到看板点击返回原会话 -> 返回 manual-entry-required，不得显示「已定位至原会话」
+      root.querySelector('[role="tab"][data-view="board"]')?.click();
+      await vi.waitFor(() => expect(root.querySelector('button[data-focus-attempt="att-wait-alpha"]')).not.toBeNull());
+      root.querySelector('button[data-focus-attempt="att-wait-alpha"]')?.click();
+      await vi.waitFor(() => expect(root.querySelector('[data-focus-outcome="manual"]')).not.toBeNull());
+      expect(root.textContent).not.toContain('已定位至原会话');
+      expect(root.textContent).toContain('未自动跳转');
+    } finally {
+      await stack.close();
+    }
+  });
+
+  it('缺口3：资源/图谱/团队确认严格绑定原预览与修订、异步换模板不覆写且键盘切页异步取数后保持活DOM有效焦点', async () => {
+    let releaseSlowPkgPreview: (() => void) | undefined;
+    const slowPkgGate = new Promise<void>(resolve => { releaseSlowPkgPreview = resolve; });
+    const stack = await createIsolatedStack({
+      delayAction(action, params) {
+        if (action === 'team.preview' && params.sourceKind === 'package') return slowPkgGate;
+      },
+    });
+    try {
+      const { doc, root } = createDomRoot();
+      await mount(root as never, stack.bridge, {
+        initialProjects: [
+          { projectId: stack.projAlpha.projectId, rootBindingId: stack.projAlpha.rootBindingId, label: '隔离样例项目 Alpha' },
+        ],
+      } as never);
+
+      // 1. 键盘切页触发异步 workbench.state 后，activeElement 必须仍在当前活 DOM 树内（不是被移除的旧节点）
+      const setupTab = root.querySelector('[role="tab"][data-view="setup"]');
+      expect(setupTab).not.toBeNull();
+      setupTab!.focus();
+      setupTab!.dispatchEvent(new LightEvent('keydown', { key: 'ArrowRight' }));
+      await vi.waitFor(() => expect(root.querySelector('button[data-select-template="tpl-review-duo"]')).not.toBeNull());
+      expect(doc.activeElement?.getAttribute('data-view')).toBe('team');
+      expect(isContainedIn(root, doc.activeElement)).toBe(true);
+
+      // 2. 团队预览异步换来源/模板：发起慢 package 预览后立刻切 local 预览，放行慢 package 不得覆盖 local
+      root.querySelector('button[data-select-template="tpl-review-duo"]')?.click();
+      root.querySelector('button[data-action="team.preview-package"]')?.click();
+      root.querySelector('button[data-action="team.preview-local"]')?.click();
+      await vi.waitFor(() => expect(root.querySelector('[data-team-preview="local"]')).not.toBeNull());
+      releaseSlowPkgPreview!();
+      await flushMicrotasks(20);
+      expect(root.querySelector('[data-team-preview="local"]')).not.toBeNull();
+      expect(root.querySelector('[data-team-preview="package"]')).toBeNull();
+      // 勾选确认后重新预览或切换模板，旧确认必须自动失效
+      for (const box of root.querySelectorAll('input[data-confirm-item]')) box.click();
+      expect(root.querySelector('button[data-action="team.apply"]')?.disabled).toBe(false);
+      root.querySelector('button[data-action="team.preview-local"]')?.click();
+      await vi.waitFor(() => expect(root.querySelector('[data-team-preview="local"]')).not.toBeNull());
+      expect(root.querySelector('button[data-action="team.apply"]')?.disabled).toBe(true);
+
+      // 3. 图谱确认绑定原指纹：勾选后重新检查得到新指纹，旧勾选必须失效
+      root.querySelector('[role="tab"][data-view="setup"]')?.click();
+      root.querySelector('button[data-action="project.check"]')?.click();
+      await vi.waitFor(() => expect(root.querySelector('input[data-confirm="prepare-graph"]')).not.toBeNull());
+      root.querySelector('input[data-confirm="prepare-graph"]')?.click();
+      expect(root.querySelector('button[data-action="project.prepare-graph"]')?.disabled).toBe(false);
+      // 再次检查产生新 head -> 新指纹，必须重置勾选并重新禁用按钮
+      root.querySelector('button[data-action="project.check"]')?.click();
+      await vi.waitFor(() => expect(root.querySelector('button[data-action="project.prepare-graph"]')?.disabled).toBe(true));
+
+      // 4. 资源确认绑定原修订与操作：勾选 distribute(r1) 后后端变为 applied(r2/restore)，刷新后旧勾选必须失效
+      root.querySelector('[role="tab"][data-view="resources"]')?.click();
+      await vi.waitFor(() => expect(root.querySelector('input[data-confirm-resource="mcp:github:claude"]')).not.toBeNull());
+      root.querySelector('input[data-confirm-resource="mcp:github:claude"]')?.click();
+      expect(root.querySelector('button[data-apply-resource="mcp:github:claude"]')?.disabled).toBe(false);
+      // 模拟外部修订变更：github 变为已挂载 applied(r2)，操作从 distribute 变 restore
+      stack.mutateGithubResource(true, false);
+      root.querySelector('button[data-action="workbench.state"]')?.click();
+      await vi.waitFor(() => expect(root.textContent).toContain('r2'));
+      expect(root.querySelector('input[data-confirm-resource="mcp:github:claude"]')?.checked).toBe(false);
+      expect(root.querySelector('button[data-apply-resource="mcp:github:claude"]')?.disabled).toBe(true);
+    } finally {
+      await stack.close();
+    }
   });
 });

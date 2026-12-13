@@ -26,6 +26,12 @@ const ALLOWED_RESOURCE_KINDS = new Set(['mcp', 'skill']);
 const ALLOWED_AGENTS = new Set(['claude', 'codex', 'pi', 'agy']);
 const ALLOWED_RESOURCE_OPS = new Set(['distribute', 'restore']);
 const ALLOWED_BACKENDS = new Set(['local', 'orca']);
+const ALLOWED_GRAPH_STATUSES = new Set([
+  'not-installed', 'command-unavailable', 'unverified', 'missing', 'stale',
+  'unqueryable', 'queryable', 'unsafe-index', 'failed',
+]);
+const ALLOWED_RESOURCE_RESULTS = new Set(['registered', 'applied', 'verified']);
+const ALLOWED_FOCUS_STATES = new Set(['focused-isolated', 'manual-entry-required']);
 
 export const ERROR_MESSAGES = Object.freeze({
   'bridge-rejected': '请求不符合安全白名单要求，已被本地桥接拦截。',
@@ -316,6 +322,107 @@ export function validateActionRef(action, ref) {
 }
 
 /**
+ * 按动作校验返回投影结构、必需字段与引用一致性，拒绝缺 data、缺 project、引用错配或伪流程成功。
+ * @param {string} action
+ * @param {Record<string, any>} params
+ * @param {any} data
+ * @returns {boolean}
+ */
+function verifyActionReplyData(action, params, data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  const proj = data.project;
+  if (!proj || typeof proj !== 'object' || Array.isArray(proj)
+    || !hasOnlyKeys(proj, ['projectId', 'rootBindingId'])
+    || proj.projectId !== params.projectId
+    || proj.rootBindingId !== params.rootBindingId) {
+    return false;
+  }
+
+  const checkBoard = (/** @type {any} */ rows) => Array.isArray(rows) && rows.every((/** @type {any} */ row) => (
+    row && typeof row === 'object' && !Array.isArray(row)
+    && hasOnlyKeys(row, ['ref', 'source', 'roleId', 'phase', 'ownerEpoch', 'state', 'observedAt'], ['instance', 'jumpRef', 'reasonCode'])
+    && row.ref && typeof row.ref === 'object' && hasOnlyKeys(row.ref, ['projectId', 'runId', 'taskId', 'attemptId'])
+    && row.ref.projectId === params.projectId
+  ));
+
+  const checkRun = (/** @type {any} */ run, /** @type {boolean} */ strictMatch) => (
+    run && typeof run === 'object' && !Array.isArray(run)
+    && hasOnlyKeys(run, ['runId', 'projectId', 'rootBindingId', 'teamId', 'teamVersion', 'backend', 'isolated', 'tasks'])
+    && run.projectId === params.projectId
+    && run.rootBindingId === params.rootBindingId
+    && run.isolated === true
+    && Array.isArray(run.tasks)
+    && (!strictMatch || (run.teamId === params.templateId && run.backend === params.backend))
+  );
+
+  const checkReadiness = (/** @type {any} */ readiness) => (
+    readiness && typeof readiness === 'object' && !Array.isArray(readiness)
+    && hasOnlyKeys(readiness, ['state', 'graph', 'workflow', 'tools', 'blockers'], ['files', 'installGuides', 'graphPreviewFingerprint'])
+    && readiness.workflow === 'unverified'
+    && typeof readiness.graph === 'string' && ALLOWED_GRAPH_STATUSES.has(readiness.graph)
+    && Array.isArray(readiness.tools) && Array.isArray(readiness.blockers)
+  );
+
+  switch (action) {
+    case 'workbench.state': {
+      if (!hasOnlyKeys(data,
+        ['mode', 'project', 'projects', 'configured', 'workflow', 'readiness', 'templates', 'inventory', 'serena', 'board'],
+        ['activeTeam', 'run'])) {
+        return false;
+      }
+      const wf = data.workflow;
+      if (data.mode !== 'real' || data.mode !== params.mode || typeof data.configured !== 'boolean'
+        || !wf || typeof wf !== 'object' || !hasOnlyKeys(wf, ['state', 'actionable', 'reasonCode'])
+        || wf.state !== 'not-integrated' || wf.actionable !== false || wf.reasonCode !== 'workflow-not-connected') {
+        return false;
+      }
+      if (!checkReadiness(data.readiness) || !Array.isArray(data.projects) || !Array.isArray(data.templates)
+        || !data.inventory || typeof data.inventory !== 'object' || !checkBoard(data.board)) {
+        return false;
+      }
+      if (data.run !== undefined && !checkRun(data.run, false)) return false;
+      return true;
+    }
+    case 'project.check':
+      return hasOnlyKeys(data, ['project', 'readiness']) && checkReadiness(data.readiness);
+    case 'project.prepare-graph':
+      return hasOnlyKeys(data, ['project', 'graph']) && typeof data.graph === 'string' && ALLOWED_GRAPH_STATUSES.has(data.graph);
+    case 'team.preview':
+      return hasOnlyKeys(data, ['project', 'previewFingerprint', 'source', 'team', 'changes', 'actualModel', 'blocked'])
+        && validHex64(data.previewFingerprint)
+        && data.source === params.sourceKind
+        && data.actualModel === 'unconfirmed'
+        && typeof data.blocked === 'boolean'
+        && Array.isArray(data.changes)
+        && data.team && typeof data.team === 'object'
+        && (params.templateId === undefined || data.team.id === params.templateId);
+    case 'team.apply':
+      return hasOnlyKeys(data, ['project', 'team'])
+        && data.team && typeof data.team === 'object'
+        && data.team.actualModel === 'unconfirmed'
+        && (params.templateId === undefined || data.team.id === params.templateId);
+    case 'resource.apply':
+      return hasOnlyKeys(data, ['project', 'resultState', 'inventory'])
+        && typeof data.resultState === 'string' && ALLOWED_RESOURCE_RESULTS.has(data.resultState)
+        && data.inventory && typeof data.inventory === 'object';
+    case 'review.start':
+      return hasOnlyKeys(data, ['project', 'run', 'board']) && checkRun(data.run, true) && checkBoard(data.board);
+    case 'board.focus':
+      return hasOnlyKeys(data, ['project', 'ref', 'ownerEpoch', 'jumpRef', 'focusState'])
+        && data.ref && typeof data.ref === 'object' && hasOnlyKeys(data.ref, ['projectId', 'runId', 'taskId', 'attemptId'])
+        && data.ref.projectId === params.projectId
+        && data.ref.runId === params.runId
+        && data.ref.taskId === params.taskId
+        && data.ref.attemptId === params.attemptId
+        && data.ownerEpoch === params.ownerEpoch
+        && data.jumpRef === params.jumpRef
+        && typeof data.focusState === 'string' && ALLOWED_FOCUS_STATES.has(data.focusState);
+    default:
+      return false;
+  }
+}
+
+/**
  * 所有用户操作唯一受控出口：白名单校验 + 防重 + 安全编解码 + 响应归属核验 + 人话错误映射。
  * @param {string} id
  * @param {Record<string, unknown>} ref
@@ -354,15 +461,20 @@ export async function dispatchAction(id, ref, options) {
       if (reply.requestId !== reqId) {
         return { ok: false, code: 'invalid-response', message: messageForCode('invalid-response'), requestId: reqId };
       }
-      if (checked.projectId && reply.data && typeof reply.data === 'object') {
-        const proj = reply.data.project;
-        if (proj && (proj.projectId !== checked.projectId || proj.rootBindingId !== checked.rootBindingId)) {
-          return { ok: false, code: 'project-mismatch', message: messageForCode('project-mismatch'), requestId: reqId };
+      if (id === 'health') {
+        if (!hasOnlyKeys(reply, ['version', 'requestId', 'ok'])) {
+          return { ok: false, code: 'invalid-response', message: messageForCode('invalid-response'), requestId: reqId };
         }
-        const dataRef = reply.data.ref;
-        if (dataRef && dataRef.projectId !== checked.projectId) {
-          return { ok: false, code: 'project-mismatch', message: messageForCode('project-mismatch'), requestId: reqId };
-        }
+        return { ok: true, requestId: reqId };
+      }
+      if (!hasOnlyKeys(reply, ['version', 'requestId', 'ok', 'data'])) {
+        return { ok: false, code: 'invalid-response', message: messageForCode('invalid-response'), requestId: reqId };
+      }
+      if (!verifyActionReplyData(id, checked.params, reply.data)) {
+        const proj = reply.data && typeof reply.data === 'object' ? reply.data.project : undefined;
+        const mismatch = proj && (proj.projectId !== checked.projectId || proj.rootBindingId !== checked.rootBindingId);
+        const code = mismatch ? 'project-mismatch' : 'invalid-response';
+        return { ok: false, code, message: messageForCode(code), requestId: reqId };
       }
       return { ok: true, requestId: reqId, data: reply.data };
     }

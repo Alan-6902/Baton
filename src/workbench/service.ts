@@ -161,7 +161,7 @@ const isolatedRunSchema = z.strictObject({
 
 const desktopDataSchemas = {
   'workbench.state': z.strictObject({
-    mode: z.enum(['real', 'demo']),
+    mode: z.literal('real'),
     project: projectRefSchema,
     projects: z.array(z.strictObject({ projectId: runIdSchema, rootBindingId: runIdSchema, label: safeLabel })),
     configured: z.boolean(),
@@ -299,26 +299,71 @@ function buildDesktopActionMap(
   const desktop = options?.desktop;
   const runDesktop = async <K extends DesktopActionName>(
     action: K,
-    params: { projectId: string; rootBindingId: string },
+    params: Extract<Request, { action: K }>['params'],
     invoke?: () => Promise<DesktopActionOutcome<K>>,
   ): Promise<DesktopActionOutcome<K>> => {
     if (!invoke) return { ok: false, code: 'action-unavailable' };
     const outcome = await invoke();
     if (!outcome.ok) {
-      return { ok: false, code: desktopErrorCodeSchema.parse(outcome.code) };
+      const codeParsed = desktopErrorCodeSchema.safeParse(outcome.code);
+      return { ok: false, code: codeParsed.success ? codeParsed.data : 'service-rejected' };
     }
-    const parsed = desktopDataSchemas[action].parse(outcome.data) as DesktopActionDataMap[K];
+    const dataParsed = desktopDataSchemas[action].safeParse(outcome.data);
+    if (!dataParsed.success) {
+      return { ok: false, code: 'invalid-response' };
+    }
+    const parsed = dataParsed.data as DesktopActionDataMap[K];
     if (parsed.project.projectId !== params.projectId || parsed.project.rootBindingId !== params.rootBindingId) {
       return { ok: false, code: 'project-mismatch' };
     }
-    if ('ref' in parsed && parsed.ref.projectId !== params.projectId) {
-      return { ok: false, code: 'project-mismatch' };
+    if ('ref' in parsed) {
+      if (parsed.ref.projectId !== params.projectId) {
+        return { ok: false, code: 'project-mismatch' };
+      }
+      const focusParams = params as Extract<Request, { action: 'board.focus' }>['params'];
+      const focusData = parsed as DesktopActionDataMap['board.focus'];
+      if (focusData.ref.runId !== focusParams.runId
+        || focusData.ref.taskId !== focusParams.taskId
+        || focusData.ref.attemptId !== focusParams.attemptId
+        || focusData.ownerEpoch !== focusParams.ownerEpoch
+        || focusData.jumpRef !== focusParams.jumpRef) {
+        return { ok: false, code: 'invalid-response' };
+      }
     }
-    if ('run' in parsed && parsed.run && (parsed.run.projectId !== params.projectId || parsed.run.rootBindingId !== params.rootBindingId)) {
-      return { ok: false, code: 'project-mismatch' };
+    if ('run' in parsed && parsed.run) {
+      if (parsed.run.projectId !== params.projectId || parsed.run.rootBindingId !== params.rootBindingId) {
+        return { ok: false, code: 'project-mismatch' };
+      }
+      if (action === 'review.start') {
+        const revParams = params as Extract<Request, { action: 'review.start' }>['params'];
+        if (parsed.run.teamId !== revParams.templateId || parsed.run.backend !== revParams.backend || !parsed.run.isolated) {
+          return { ok: false, code: 'invalid-response' };
+        }
+      }
     }
     if ('board' in parsed && parsed.board.some(row => row.ref.projectId !== params.projectId)) {
       return { ok: false, code: 'project-mismatch' };
+    }
+    if (action === 'workbench.state') {
+      const stateParams = params as Extract<Request, { action: 'workbench.state' }>['params'];
+      const stateData = parsed as DesktopActionDataMap['workbench.state'];
+      if (stateData.mode !== stateParams.mode) {
+        return { ok: false, code: 'invalid-response' };
+      }
+    }
+    if (action === 'team.preview') {
+      const prevParams = params as Extract<Request, { action: 'team.preview' }>['params'];
+      const prevData = parsed as DesktopActionDataMap['team.preview'];
+      if (prevData.source !== prevParams.sourceKind || (prevParams.templateId && prevData.team.id !== prevParams.templateId)) {
+        return { ok: false, code: 'invalid-response' };
+      }
+    }
+    if (action === 'team.apply') {
+      const applyParams = params as Extract<Request, { action: 'team.apply' }>['params'];
+      const applyData = parsed as DesktopActionDataMap['team.apply'];
+      if (applyParams.templateId && applyData.team.id !== applyParams.templateId) {
+        return { ok: false, code: 'invalid-response' };
+      }
     }
     return { ok: true, data: parsed };
   };
@@ -326,17 +371,20 @@ function buildDesktopActionMap(
   return {
     ...handlers,
     'workbench.state': async params => {
+      // 真实本机服务不承接演练模式，防止演练请求读到或混入真实状态。
+      if (params.mode !== 'real') {
+        return { ok: false, code: 'action-unavailable' };
+      }
       if (desktop?.workbenchState) {
         return runDesktop('workbench.state', params, () => desktop.workbenchState!(params));
       }
-      const rows = options?.readBoard ? boardSnapshot.parse(await options.readBoard()) : [];
-      const filtered = rows.filter(row => row.ref.projectId === params.projectId);
+      // 无可信服务侧项目绑定验证器时，保守不下发 readBoard 真实看板行，防止任意 rootBindingId 越权读取。
       return {
         ok: true,
         data: desktopDataSchemas['workbench.state'].parse({
-          mode: params.mode,
+          mode: 'real',
           project: { projectId: params.projectId, rootBindingId: params.rootBindingId },
-          projects: [{ projectId: params.projectId, rootBindingId: params.rootBindingId, label: params.projectId }],
+          projects: [],
           configured: false,
           workflow: { state: 'not-integrated', actionable: false, reasonCode: 'workflow-not-connected' },
           readiness: {
@@ -353,7 +401,7 @@ function buildDesktopActionMap(
           templates: [],
           inventory: { state: 'disconnected', guidance: 'install-or-open-magpie' },
           serena: { managedBy: 'independent', state: 'unverified' },
-          board: filtered,
+          board: [],
         }),
       };
     },

@@ -16,7 +16,9 @@ export function renderBoard(container, state, handlers) {
   const doc = container.ownerDocument;
   const snapshot = state.snapshot;
   const isOffline = state.mode === 'real' && state.connection !== 'connected';
-  const busyReview = state.inflight.has('review.start');
+  const hasAuth = Boolean(state.hasAuthorizedProject);
+  const blockedReal = isOffline || (state.mode === 'real' && !hasAuth);
+  const busyReview = state.isBusy('review.start');
   const activeTeam = snapshot.activeTeam;
   const rows = snapshot.board ?? [];
   const run = snapshot.run;
@@ -27,7 +29,7 @@ export function renderBoard(container, state, handlers) {
         el(doc, 'h2', { text: '隔离受控评审与待办看板' }),
         el(doc, 'p', { className: 'muted', text: '仅展示已鉴别的结构化状态与最小引用标识，绝不采集或展示会话正文、提示词、日志或凭据。' }),
       ]),
-      el(doc, 'span', { className: 'tag-note', text: '隔离受控评审（非真实 CLI 派发）' }),
+      el(doc, 'span', { className: 'tag-note', text: '隔离受控评审（非真实 CLI 派发，不代表流程已接入）' }),
     ]),
     el(doc, 'div', { className: 'review-controls' }, [
       el(doc, 'div', { className: 'inline-group', role: 'group', 'aria-label': '选择隔离执行方式' }, [
@@ -44,14 +46,14 @@ export function renderBoard(container, state, handlers) {
         type: 'button',
         className: 'btn btn-primary',
         'data-action': 'review.start',
-        disabled: isOffline || busyReview || !activeTeam,
+        disabled: blockedReal || busyReview || !activeTeam,
         'aria-busy': busyReview ? 'true' : undefined,
         onClick: () => activeTeam && handlers.startReview(activeTeam.id, state.reviewBackend),
       }, [busyReview ? '正在发起隔离评审…' : '发起隔离评审']),
     ]),
     !activeTeam
       ? el(doc, 'p', { className: 'muted small', text: '尚未确认本项目团队模板，请先在「团队模板」页预览并逐项确认后再发起隔离评审。' })
-      : el(doc, 'p', { className: 'muted small', text: `将使用已确认团队 ${activeTeam.id} v${activeTeam.version} 在当前绑定项目发起隔离评审。` }),
+      : el(doc, 'p', { className: 'muted small', text: `将使用已确认团队 ${activeTeam.id} v${activeTeam.version} 在当前绑定项目发起隔离评审（独立运行，不触发 Super-X 流程）。` }),
   ]);
 
   const nodes = [reviewCard];
@@ -72,18 +74,27 @@ export function renderBoard(container, state, handlers) {
 
   if (state.focusOutcome) {
     const out = state.focusOutcome;
+    const isFocused = out.kind === 'focused';
+    const isManual = out.kind === 'manual';
+    const outcomeAttr = isFocused ? 'focused' : (isManual ? 'manual' : 'blocked');
+    const titleText = isFocused
+      ? '已定位至原会话（隔离受控）'
+      : (isManual ? '未自动跳转：需人工返回原协调会话' : out.message);
+    const detailText = isFocused
+      ? `Ref: ${out.ref.projectId} / ${out.ref.runId} / ${out.ref.taskId} / ${out.ref.attemptId} · 代次 ${out.ownerEpoch} · 定位引用 ${out.jumpRef}`
+      : (isManual
+          ? `未自动切换焦点 · Ref: ${out.ref.projectId} / ${out.ref.runId} / ${out.ref.taskId} / ${out.ref.attemptId} · 绑定 ${out.rootBindingId} · 代次 ${out.ownerEpoch} · 引用 ${out.jumpRef}（请手动返回原会话，不猜测最近窗口）`
+          : `所属项目：${out.projectId}（绑定 ${out.rootBindingId}） · 原运行 ${out.runId} / 尝试 ${out.attemptId} · 不猜测最近窗口`);
     nodes.push(el(doc, 'section', {
-      className: out.ok ? 'card ok-card' : 'card warn-card',
-      'data-focus-outcome': out.ok ? 'focused' : 'blocked',
+      className: isFocused ? 'card ok-card' : 'card warn-card',
+      'data-focus-outcome': outcomeAttr,
       role: 'status',
       'aria-live': 'polite',
     }, [
-      el(doc, 'strong', { text: out.ok ? '已定位至原会话（隔离受控）' : out.message }),
+      el(doc, 'strong', { text: titleText }),
       el(doc, 'p', {
         className: 'muted mono small',
-        text: out.ok
-          ? `Ref: ${out.ref.projectId} / ${out.ref.runId} / ${out.ref.taskId} / ${out.ref.attemptId} · 代次 ${out.ownerEpoch} · 定位引用 ${out.jumpRef}`
-          : `所属项目：${out.projectId}（绑定 ${out.rootBindingId}） · 原运行 ${out.runId} / 尝试 ${out.attemptId} · 不猜测最近窗口`,
+        text: detailText,
       }),
     ]));
   }
@@ -107,7 +118,7 @@ export function renderBoard(container, state, handlers) {
           const sourceText = hasOwnKey(SOURCE_LABELS, row.source)
             ? SOURCE_LABELS[/** @type {keyof typeof SOURCE_LABELS} */ (row.source)]
             : row.source;
-          const focusBusy = state.inflight.has(`board.focus:${row.ref.attemptId}`);
+          const focusBusy = state.isBusy('board.focus', row.ref.attemptId);
           return el(doc, 'li', {
             className: 'board-row',
             'data-attempt-id': row.ref.attemptId,
@@ -129,7 +140,7 @@ export function renderBoard(container, state, handlers) {
                     type: 'button',
                     className: 'btn btn-secondary',
                     'data-focus-attempt': row.ref.attemptId,
-                    disabled: isOffline || focusBusy,
+                    disabled: blockedReal || focusBusy,
                     'aria-busy': focusBusy ? 'true' : undefined,
                     onClick: () => handlers.focusOrigin(row),
                   }, [focusBusy ? '正在定位…' : '返回原会话'])
@@ -140,7 +151,12 @@ export function renderBoard(container, state, handlers) {
             ]),
           ]);
         }))
-      : el(doc, 'p', { className: 'muted', text: '当前项目暂无待办或活动状态行。' }),
+      : el(doc, 'p', {
+          className: 'muted',
+          text: state.mode === 'real' && state.projectSyncState === 'failed'
+            ? '当前项目状态核对失败（未核实），已阻止展示其他工作区待办，请稍后重试。'
+            : '当前项目暂无待办或活动状态行。',
+        }),
   ]);
   nodes.push(boardCard);
 

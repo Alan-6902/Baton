@@ -707,9 +707,58 @@ func TestActionScope(t *testing.T) {
 			seen = append(seen, req)
 			params, _ := req["params"].(map[string]any)
 			action, _ := req["action"].(string)
-			data := map[string]any{"action": action}
-			if pid, ok := params["projectId"]; ok {
-				data["project"] = map[string]any{"projectId": pid, "rootBindingId": params["rootBindingId"]}
+			proj := map[string]any{"projectId": params["projectId"], "rootBindingId": params["rootBindingId"]}
+			var data map[string]any
+			switch action {
+			case actionWorkbenchState:
+				data = map[string]any{
+					"mode": params["mode"], "project": proj, "projects": []any{}, "configured": false,
+					"workflow":  map[string]any{"state": "not-integrated", "actionable": false, "reasonCode": "workflow-not-connected"},
+					"readiness": map[string]any{"state": "unverified", "graph": "unverified", "workflow": "unverified", "tools": []any{}, "blockers": []any{}},
+					"templates": []any{}, "inventory": map[string]any{"state": "disconnected", "guidance": "install-or-open-magpie"},
+					"serena": map[string]any{"managedBy": "independent", "state": "unverified"}, "board": []any{},
+				}
+			case actionProjectCheck:
+				data = map[string]any{
+					"project":   proj,
+					"readiness": map[string]any{"state": "checked", "graph": "queryable", "workflow": "unverified", "tools": []any{}, "blockers": []any{}},
+				}
+			case actionPrepareGraph:
+				data = map[string]any{"project": proj, "graph": "queryable"}
+			case actionTeamPreview:
+				data = map[string]any{
+					"project": proj, "previewFingerprint": strings.Repeat("c", 64), "source": params["sourceKind"],
+					"team":    map[string]any{"id": params["templateId"], "version": "1.0.0", "roles": []any{}},
+					"changes": []any{}, "actualModel": "unconfirmed", "blocked": false,
+				}
+			case actionTeamApply:
+				data = map[string]any{
+					"project": proj,
+					"team":    map[string]any{"id": params["templateId"], "version": "1.0.0", "actualModel": "unconfirmed", "roles": []any{}},
+				}
+			case actionResourceApply:
+				data = map[string]any{
+					"project": proj, "resultState": "verified",
+					"inventory": map[string]any{"state": "connected", "revision": 3, "resources": []any{}},
+				}
+			case actionReviewStart:
+				data = map[string]any{
+					"project": proj,
+					"run": map[string]any{
+						"runId": "run-1", "projectId": params["projectId"], "rootBindingId": params["rootBindingId"],
+						"teamId": params["templateId"], "teamVersion": "1.0.0", "backend": params["backend"],
+						"isolated": true, "tasks": []any{},
+					},
+					"board": []any{},
+				}
+			case actionBoardFocus:
+				data = map[string]any{
+					"project":    proj,
+					"ref":        map[string]any{"projectId": params["projectId"], "runId": params["runId"], "taskId": params["taskId"], "attemptId": params["attemptId"]},
+					"ownerEpoch": params["ownerEpoch"],
+					"jumpRef":    params["jumpRef"],
+					"focusState": "focused-isolated",
+				}
 			}
 			return map[string]any{"version": 1, "requestId": req["requestId"], "ok": true, "data": data}
 		})
@@ -880,6 +929,165 @@ func TestActionScope(t *testing.T) {
 		var errDecoded map[string]any
 		if err := json.Unmarshal(checkReply, &errDecoded); err != nil || errDecoded["ok"] != false || errDecoded["code"] != "action-unavailable" || errDecoded["requestId"] != checkID {
 			t.Fatalf("未注入适配器应返回 action-unavailable：%s", checkReply)
+		}
+	})
+
+	t.Run("拒绝缺少data或project的伪成功及动作引用错配与多余私密字段", func(t *testing.T) {
+		scenario := "missing-data"
+		rt := startMockActionServer(t, func(req map[string]any) map[string]any {
+			id := req["requestId"]
+			switch scenario {
+			case "missing-data":
+				return map[string]any{"version": 1, "requestId": id, "ok": true}
+			case "missing-project":
+				return map[string]any{"version": 1, "requestId": id, "ok": true, "data": map[string]any{"graph": "queryable"}}
+			case "focus-attempt-mismatch":
+				return map[string]any{
+					"version": 1, "requestId": id, "ok": true,
+					"data": map[string]any{
+						"project":    map[string]any{"projectId": "proj-1", "rootBindingId": "root-1"},
+						"ref":        map[string]any{"projectId": "proj-1", "runId": "run-1", "taskId": "task-1", "attemptId": "att-other"},
+						"ownerEpoch": 1,
+						"jumpRef":    "jump-1",
+						"focusState": "focused-isolated",
+					},
+				}
+			case "focus-epoch-mismatch":
+				return map[string]any{
+					"version": 1, "requestId": id, "ok": true,
+					"data": map[string]any{
+						"project":    map[string]any{"projectId": "proj-1", "rootBindingId": "root-1"},
+						"ref":        map[string]any{"projectId": "proj-1", "runId": "run-1", "taskId": "task-1", "attemptId": "att-1"},
+						"ownerEpoch": 9,
+						"jumpRef":    "jump-1",
+						"focusState": "focused-isolated",
+					},
+				}
+			case "focus-extra-secret":
+				return map[string]any{
+					"version": 1, "requestId": id, "ok": true,
+					"data": map[string]any{
+						"project":    map[string]any{"projectId": "proj-1", "rootBindingId": "root-1"},
+						"ref":        map[string]any{"projectId": "proj-1", "runId": "run-1", "taskId": "task-1", "attemptId": "att-1"},
+						"ownerEpoch": 1,
+						"jumpRef":    "jump-1",
+						"focusState": "focused-isolated",
+						"transcript": "SECRET_PROMPT_LEAK",
+					},
+				}
+			case "focus-jumpref-mismatch":
+				return map[string]any{
+					"version": 1, "requestId": id, "ok": true,
+					"data": map[string]any{
+						"project":    map[string]any{"projectId": "proj-1", "rootBindingId": "root-1"},
+						"ref":        map[string]any{"projectId": "proj-1", "runId": "run-1", "taskId": "task-1", "attemptId": "att-1"},
+						"ownerEpoch": 1,
+						"jumpRef":    "jump-other",
+						"focusState": "focused-isolated",
+					},
+				}
+			case "nested-secret-in-project":
+				return map[string]any{
+					"version": 1, "requestId": id, "ok": true,
+					"data": map[string]any{
+						"mode":       "real",
+						"project":    map[string]any{"projectId": "proj-1", "rootBindingId": "root-1"},
+						"projects":   []any{map[string]any{"projectId": "proj-1", "rootBindingId": "root-1", "label": "P1", "rootPath": "/Users/secret"}},
+						"configured": false,
+						"workflow":   map[string]any{"state": "not-integrated", "actionable": false, "reasonCode": "workflow-not-connected"},
+						"readiness":  map[string]any{"state": "unverified", "graph": "unverified", "workflow": "unverified", "tools": []any{}, "blockers": []any{}},
+						"templates":  []any{},
+						"inventory":  map[string]any{"state": "disconnected", "guidance": "install-or-open-magpie"},
+						"serena":     map[string]any{"managedBy": "independent", "state": "unverified"},
+						"board":      []any{},
+					},
+				}
+			case "state-demo-mode-leak":
+				return map[string]any{
+					"version": 1, "requestId": id, "ok": true,
+					"data": map[string]any{
+						"mode":       "demo",
+						"project":    map[string]any{"projectId": "proj-1", "rootBindingId": "root-1"},
+						"projects":   []any{},
+						"configured": false,
+						"workflow":   map[string]any{"state": "not-integrated", "actionable": false, "reasonCode": "workflow-not-connected"},
+						"readiness":  map[string]any{"state": "unverified", "graph": "unverified", "workflow": "unverified", "tools": []any{}, "blockers": []any{}},
+						"templates":  []any{},
+						"inventory":  map[string]any{"state": "disconnected", "guidance": "install-or-open-magpie"},
+						"serena":     map[string]any{"managedBy": "independent", "state": "unverified"},
+						"board":      []any{},
+					},
+				}
+			case "workflow-spoof":
+				return map[string]any{
+					"version": 1, "requestId": id, "ok": true,
+					"data": map[string]any{
+						"mode":       "real",
+						"project":    map[string]any{"projectId": "proj-1", "rootBindingId": "root-1"},
+						"projects":   []any{},
+						"configured": true,
+						"workflow":   map[string]any{"state": "ready", "actionable": true, "reasonCode": "ok"},
+						"readiness":  map[string]any{"state": "checked", "graph": "queryable", "workflow": "unverified", "tools": []any{}, "blockers": []any{}},
+						"templates":  []any{},
+						"inventory":  map[string]any{"state": "disconnected", "guidance": "install-or-open-magpie"},
+						"serena":     map[string]any{"managedBy": "independent", "state": "unverified"},
+						"board":      []any{},
+					},
+				}
+			default:
+				return map[string]any{
+					"version": 1, "requestId": id, "ok": true,
+					"data": map[string]any{
+						"project":    map[string]any{"projectId": "proj-1", "rootBindingId": "root-1"},
+						"ref":        map[string]any{"projectId": "proj-1", "runId": "run-1", "taskId": "task-1", "attemptId": "att-1"},
+						"ownerEpoch": 1,
+						"jumpRef":    "jump-1",
+						"focusState": "manual-entry-required",
+					},
+				}
+			}
+		})
+		bridge := &Bridge{runtime: rt}
+		t.Cleanup(func() { _ = bridge.ServiceShutdown() })
+
+		focusReq := func() []byte {
+			return []byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"board.focus","params":{"projectId":"proj-1","rootBindingId":"root-1","runId":"run-1","taskId":"task-1","attemptId":"att-1","ownerEpoch":1,"jumpRef":"jump-1"}}`)
+		}
+		graphReq := func() []byte {
+			return []byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"project.prepare-graph","params":{"projectId":"proj-1","rootBindingId":"root-1","previewFingerprint":"` + strings.Repeat("b", 64) + `"}}`)
+		}
+		stateReq := func() []byte {
+			return []byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"workbench.state","params":{"projectId":"proj-1","rootBindingId":"root-1","mode":"real"}}`)
+		}
+
+		badCases := []struct {
+			name string
+			req  func() []byte
+		}{
+			{"missing-data", focusReq},
+			{"missing-project", graphReq},
+			{"focus-attempt-mismatch", focusReq},
+			{"focus-epoch-mismatch", focusReq},
+			{"focus-jumpref-mismatch", focusReq},
+			{"focus-extra-secret", focusReq},
+			{"nested-secret-in-project", stateReq},
+			{"state-demo-mode-leak", stateReq},
+			{"workflow-spoof", stateReq},
+		}
+		for _, tc := range badCases {
+			scenario = tc.name
+			if reply, err := bridge.Call(tc.req()); !errors.Is(err, errServiceUnavailable) || reply != nil {
+				t.Errorf("异常回包 %s 应被拦截，实际 reply=%q err=%v", tc.name, reply, err)
+			}
+		}
+
+		scenario = "valid-manual"
+		reply, err := bridge.Call(focusReq())
+		if err != nil {
+			t.Fatalf("合法 manual-entry-required 回包应放行，实际 err=%v", err)
+		}
+		if !strings.Contains(string(reply), `"manual-entry-required"`) {
+			t.Fatalf("合法回包应保留 focusState：%s", reply)
 		}
 	})
 }

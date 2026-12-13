@@ -37,16 +37,30 @@ function isDomContainer(root) {
   return Boolean(root && root.ownerDocument && typeof root.ownerDocument.createElement === 'function' && typeof root.replaceChildren === 'function');
 }
 
+const UNSELECTED_PROJECT_ID = 'proj-unselected';
+const UNSELECTED_ROOT_BINDING_ID = 'root-unselected';
+
 /**
+ * 组合完整项目标识与规范根绑定键，避免同 projectId 不同 rootBindingId 混淆。
+ * @param {string} projectId
+ * @param {string} rootBindingId
+ * @returns {string}
+ */
+function projectScopeKey(projectId, rootBindingId) {
+  return `${projectId}::${rootBindingId}`;
+}
+
+/**
+ * 为指定工作区创建全新未核实快照（不含任何旧项目团队、资源、运行或待办数据）。
+ * @param {{ projectId: string, rootBindingId: string }} selected
  * @param {Array<{ projectId: string, rootBindingId: string, label: string }>} projects
  * @returns {any}
  */
-function createOfflineRealSnapshot(projects) {
-  const primary = projects[0] ?? { projectId: 'proj-unselected', rootBindingId: 'root-unselected', label: '未选择项目（离线预览）' };
+function createUnverifiedProjectSnapshot(selected, projects) {
   return {
     mode: 'real',
-    project: { projectId: primary.projectId, rootBindingId: primary.rootBindingId },
-    projects: projects.length > 0 ? projects.map(p => ({ ...p })) : [primary],
+    project: { projectId: selected.projectId, rootBindingId: selected.rootBindingId },
+    projects: projects.map(p => ({ ...p })),
     configured: false,
     workflow: { state: 'not-integrated', actionable: false, reasonCode: 'workflow-not-connected' },
     readiness: {
@@ -72,6 +86,102 @@ function createOfflineRealSnapshot(projects) {
     run: undefined,
     board: [],
   };
+}
+
+/**
+ * @param {Array<{ projectId: string, rootBindingId: string, label: string }>} projects
+ * @returns {any}
+ */
+function createOfflineRealSnapshot(projects) {
+  const primary = projects[0] ?? { projectId: UNSELECTED_PROJECT_ID, rootBindingId: UNSELECTED_ROOT_BINDING_ID };
+  return createUnverifiedProjectSnapshot({ projectId: primary.projectId, rootBindingId: primary.rootBindingId }, projects);
+}
+
+/**
+ * 判断节点是否在指定根容器内（同时兼容浏览器 DOM 与测试轻 DOM）。
+ * @param {any} container
+ * @param {any} node
+ * @returns {boolean}
+ */
+function isWithinRoot(container, node) {
+  let cur = node;
+  while (cur) {
+    if (cur === container) return true;
+    cur = cur.parentNode ?? null;
+  }
+  return false;
+}
+
+/**
+ * 捕获当前聚焦元素的稳定选择器，供整树重绘后恢复活 DOM 焦点。
+ * @param {any} root
+ * @param {any} active
+ * @returns {string | null}
+ */
+function captureFocusSelector(root, active) {
+  if (!active || active === root || !isWithinRoot(root, active)) return null;
+  const attr = (/** @type {string} */ name) => (typeof active.getAttribute === 'function' ? active.getAttribute(name) : null);
+  const role = attr('role');
+  const view = attr('data-view');
+  if (role === 'tab' && view) return `[role="tab"][data-view="${view}"]`;
+  const selectProj = attr('data-select-project');
+  const rootBinding = attr('data-root-binding');
+  if (selectProj && rootBinding) return `button[data-select-project="${selectProj}"][data-root-binding="${rootBinding}"]`;
+  const pairs = [
+    ['data-action', 'button'],
+    ['data-nav', 'button'],
+    ['data-goto-step', 'button'],
+    ['data-goto-view', 'button'],
+    ['data-select-template', 'button'],
+    ['data-select-backend', 'button'],
+    ['data-confirm', 'input'],
+    ['data-confirm-item', 'input'],
+    ['data-confirm-resource', 'input'],
+    ['data-apply-resource', 'button'],
+    ['data-focus-attempt', 'button'],
+  ];
+  for (const [key, tag] of pairs) {
+    const val = attr(key);
+    if (val !== null) return `${tag}[${key}="${val}"]`;
+  }
+  if (active.id) return `#${active.id}`;
+  return null;
+}
+
+/**
+ * 生成图谱准备确认令牌（绑定完整项目、图谱状态与预览指纹）。
+ * @param {{ projectId: string, rootBindingId: string }} proj
+ * @param {any} readiness
+ * @returns {string | null}
+ */
+function makeGraphConfirmToken(proj, readiness) {
+  const fp = readiness?.graphPreviewFingerprint;
+  if (!fp || (readiness.graph !== 'missing' && readiness.graph !== 'stale')) return null;
+  return `${projectScopeKey(proj.projectId, proj.rootBindingId)}::${readiness.graph}::${fp}`;
+}
+
+/**
+ * 生成团队逐项确认令牌（绑定完整项目、来源、模板、版本、预览指纹与条目序号）。
+ * @param {{ projectId: string, rootBindingId: string }} proj
+ * @param {any} preview
+ * @param {number} idx
+ * @returns {string}
+ */
+function makeTeamConfirmToken(proj, preview, idx) {
+  return `${projectScopeKey(proj.projectId, proj.rootBindingId)}::${preview.source}::${preview.team.id}::${preview.team.version}::${preview.previewFingerprint}::${idx}`;
+}
+
+/**
+ * 生成资源确认令牌（绑定完整项目、修订号、资源引用、当前状态与预期动作）。
+ * @param {{ projectId: string, rootBindingId: string }} proj
+ * @param {number} revision
+ * @param {any} entry
+ * @param {'distribute' | 'restore'} operation
+ * @returns {string}
+ */
+function makeResourceConfirmToken(proj, revision, entry, operation) {
+  const ref = entry.ref;
+  return `${projectScopeKey(proj.projectId, proj.rootBindingId)}::r${revision}::${ref.kind}:${ref.id}:${ref.agent}::${entry.state}::${operation}`;
 }
 
 /**
@@ -106,6 +216,18 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
   /** @type {any} */
   const opts = rest[0] ?? {};
   const initialProjects = Array.isArray(opts.initialProjects) ? opts.initialProjects : [];
+
+  /**
+   * 为当前视图代次构造隔离的在途锁键，避免旧项目慢请求阻断或污染新项目控件。
+   * @param {string} action
+   * @param {...any} lockRest
+   * @returns {string}
+   */
+  function scopedLockKey(action, ...lockRest) {
+    const extra = lockRest[0] !== undefined && lockRest[0] !== '' ? `:${String(lockRest[0])}` : '';
+    return `${state.viewToken}:${action}${extra}`;
+  }
+
   /** @type {any} */
   const state = Object.assign({
     connection: 'connecting',
@@ -113,20 +235,66 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     view: 'setup',
     setupStep: 1,
     viewToken: 0,
+    stateRefreshToken: 0,
+    teamPreviewToken: 0,
+    projectSyncState: 'unverified',
     inflight: new Set(),
     syncedProjects: new Set(),
     realSnapshot: createOfflineRealSnapshot(initialProjects),
     demoSnapshot: createDemoSnapshot(),
     selectedTemplateId: /** @type {any} */ (undefined),
     teamPreview: /** @type {any} */ (null),
-    teamConfirmedItems: new Set(),
-    graphConfirmed: false,
-    resourceConfirmed: new Set(),
+    teamConfirmedTokens: new Set(),
+    graphConfirmedToken: /** @type {string | null} */ (null),
+    resourceConfirmedTokens: new Set(),
     reviewBackend: 'local',
     focusOutcome: /** @type {any} */ (null),
     banner: /** @type {any} */ (null),
     get snapshot() {
       return state.mode === 'demo' ? state.demoSnapshot : state.realSnapshot;
+    },
+    get hasAuthorizedProject() {
+      if (state.mode === 'demo') return true;
+      const cur = state.realSnapshot.project;
+      if (!cur || cur.projectId === UNSELECTED_PROJECT_ID || cur.rootBindingId === UNSELECTED_ROOT_BINDING_ID) {
+        return false;
+      }
+      return (state.realSnapshot.projects ?? []).some((/** @type {any} */ p) => (
+        p.projectId === cur.projectId && p.rootBindingId === cur.rootBindingId
+      ));
+    },
+    /**
+     * @param {string} action
+     * @param {...any} busyRest
+     */
+    isBusy(action, ...busyRest) {
+      if (action === 'workbench.state') {
+        return state.inflight.has(scopedLockKey('workbench.state', String(state.stateRefreshToken)));
+      }
+      return state.inflight.has(scopedLockKey(action, busyRest[0]));
+    },
+    isTeamPreviewBusy(/** @type {string} */ sourceKind, /** @type {string} */ templateId) {
+      return state.inflight.has(scopedLockKey('team.preview', `${sourceKind}:${templateId || ''}`));
+    },
+    graphConfirmToken() {
+      const snap = state.snapshot;
+      return makeGraphConfirmToken(snap.project, snap.readiness);
+    },
+    isGraphConfirmed() {
+      const tok = state.graphConfirmToken();
+      return tok !== null && state.graphConfirmedToken === tok;
+    },
+    teamConfirmToken(/** @type {any} */ preview, /** @type {number} */ idx) {
+      return makeTeamConfirmToken(state.snapshot.project, preview, idx);
+    },
+    isTeamItemConfirmed(/** @type {any} */ preview, /** @type {number} */ idx) {
+      return state.teamConfirmedTokens.has(makeTeamConfirmToken(state.snapshot.project, preview, idx));
+    },
+    resourceConfirmToken(/** @type {number} */ revision, /** @type {any} */ entry, /** @type {'distribute' | 'restore'} */ operation) {
+      return makeResourceConfirmToken(state.snapshot.project, revision, entry, operation);
+    },
+    isResourceConfirmed(/** @type {number} */ revision, /** @type {any} */ entry, /** @type {'distribute' | 'restore'} */ operation) {
+      return state.resourceConfirmedTokens.has(makeResourceConfirmToken(state.snapshot.project, revision, entry, operation));
     },
   });
 
@@ -135,11 +303,15 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     return { projectId: p.projectId, rootBindingId: p.rootBindingId };
   }
 
+  function clearPendingConfirmations() {
+    state.teamConfirmedTokens.clear();
+    state.graphConfirmedToken = null;
+    state.resourceConfirmedTokens.clear();
+  }
+
   function resetTransientSelection() {
     state.teamPreview = null;
-    state.teamConfirmedItems.clear();
-    state.graphConfirmed = false;
-    state.resourceConfirmed.clear();
+    clearPendingConfirmations();
     state.focusOutcome = null;
   }
 
@@ -148,13 +320,32 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
   }
 
   /**
-   * 仅在视图代数与目标项目仍匹配时才允许应用异步结果，防止慢响应跨项目或跨模式污染。
+   * 仅在视图代次、运行模式、项目 ID 与根绑定 ID 四者全部匹配时才允许落地异步结果。
    * @param {number} token
    * @param {string} mode
-   * @param {string} projectId
+   * @param {{ projectId: string, rootBindingId: string }} proj
+   * @returns {boolean}
    */
-  function stillCurrent(token, mode, projectId) {
-    return state.viewToken === token && state.mode === mode && state.snapshot.project.projectId === projectId;
+  function stillCurrent(token, mode, proj) {
+    const cur = state.snapshot.project;
+    return state.viewToken === token
+      && state.mode === mode
+      && cur.projectId === proj.projectId
+      && cur.rootBindingId === proj.rootBindingId;
+  }
+
+  function guardAuthorizedRealAction() {
+    if (state.connection !== 'connected') {
+      setBanner('warn', messageForCode('service-unavailable'));
+      renderApp();
+      return false;
+    }
+    if (!state.hasAuthorizedProject) {
+      setBanner('warn', '尚未绑定已授权项目，已阻止向本机任务服务发起请求。');
+      renderApp();
+      return false;
+    }
+    return true;
   }
 
   async function refreshState() {
@@ -163,37 +354,48 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       renderApp();
       return;
     }
-    if (state.connection !== 'connected') {
-      setBanner('warn', messageForCode('service-unavailable'));
-      renderApp();
-      return;
-    }
+    if (!guardAuthorizedRealAction()) return;
     const proj = currentProjectRef();
     const token = state.viewToken;
-    const result = await dispatchAction(
+    state.stateRefreshToken += 1;
+    const refreshSeq = state.stateRefreshToken;
+    const lockKey = scopedLockKey('workbench.state', String(refreshSeq));
+    state.projectSyncState = 'loading';
+    const promise = dispatchAction(
       'workbench.state',
       { projectId: proj.projectId, rootBindingId: proj.rootBindingId, mode: 'real' },
-      { bridge, expectedProject: proj, inflight: state.inflight, lockKey: 'workbench.state' },
+      { bridge, expectedProject: proj, inflight: state.inflight, lockKey },
     );
-    if (!stillCurrent(token, 'real', proj.projectId)) return;
+    renderApp();
+    const result = await promise;
+    if (!stillCurrent(token, 'real', proj) || state.stateRefreshToken !== refreshSeq) return;
+    clearPendingConfirmations();
     if (result.ok && result.data) {
       state.realSnapshot = result.data;
-      state.syncedProjects.add(proj.projectId);
-      if (!state.selectedTemplateId && result.data.templates?.[0]) {
-        state.selectedTemplateId = result.data.templates[0].id;
+      state.teamPreview = null;
+      state.projectSyncState = 'synced';
+      state.syncedProjects.add(projectScopeKey(proj.projectId, proj.rootBindingId));
+      const templates = result.data.templates ?? [];
+      if (!state.selectedTemplateId || !templates.some((/** @type {any} */ t) => t.id === state.selectedTemplateId)) {
+        state.selectedTemplateId = templates[0]?.id;
       }
       setBanner('ok', '已同步当前受控项目的最新状态投影。');
     } else if (!result.ok) {
+      state.projectSyncState = 'failed';
+      state.teamPreview = null;
+      state.syncedProjects.delete(projectScopeKey(proj.projectId, proj.rootBindingId));
+      state.realSnapshot = createUnverifiedProjectSnapshot(proj, state.realSnapshot.projects ?? []);
       setBanner('warn', result.message);
     }
     renderApp();
   }
 
   async function ensureSyncedForCurrentProject() {
-    if (state.mode !== 'real' || state.connection !== 'connected') return;
+    if (state.mode !== 'real' || state.connection !== 'connected' || !state.hasAuthorizedProject) return;
     const proj = currentProjectRef();
-    if (proj.projectId === 'proj-unselected') return;
-    if (state.syncedProjects.has(proj.projectId)) return;
+    const scope = projectScopeKey(proj.projectId, proj.rootBindingId);
+    if (state.syncedProjects.has(scope)) return;
+    if (state.isBusy('workbench.state') && state.projectSyncState === 'loading') return;
     await refreshState();
   }
 
@@ -202,36 +404,41 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       state.setupStep = nextStep;
       renderApp();
     },
-    async setView(/** @type {string} */ nextView, /** @type {boolean} */ moveFocus = false) {
+    /**
+     * @param {string} nextView
+     * @param {...any} viewRest
+     */
+    async setView(nextView, ...viewRest) {
+      const moveFocus = Boolean(viewRest[0]);
       state.view = nextView;
-      renderApp();
-      if (moveFocus) {
-        const tab = root.querySelector(`[role="tab"][data-view="${nextView}"]`);
-        tab?.focus();
-      }
+      renderApp(moveFocus ? `[role="tab"][data-view="${nextView}"]` : undefined);
       if (nextView === 'team' || nextView === 'resources' || nextView === 'board') {
         await ensureSyncedForCurrentProject();
       }
     },
     async selectProject(/** @type {{ projectId: string, rootBindingId: string, label: string }} */ proj) {
       if (state.mode === 'demo') return;
-      if (proj.projectId === state.realSnapshot.project.projectId) return;
+      const cur = state.realSnapshot.project;
+      if (proj.projectId === cur.projectId && proj.rootBindingId === cur.rootBindingId) return;
       state.viewToken += 1;
+      state.teamPreviewToken += 1;
       resetTransientSelection();
-      state.realSnapshot = {
-        ...state.realSnapshot,
-        project: { projectId: proj.projectId, rootBindingId: proj.rootBindingId },
-        configured: false,
-      };
       state.selectedTemplateId = undefined;
-      setBanner('info', `已切换受控工作区：${proj.label}`);
+      state.projectSyncState = 'unverified';
+      state.syncedProjects.delete(projectScopeKey(proj.projectId, proj.rootBindingId));
+      state.realSnapshot = createUnverifiedProjectSnapshot(
+        { projectId: proj.projectId, rootBindingId: proj.rootBindingId },
+        state.realSnapshot.projects ?? [],
+      );
+      setBanner('info', `已切换受控工作区：${proj.label}（旧项目快照已清空，正在核实当前绑定）`);
       renderApp();
-      if (state.connection === 'connected') {
+      if (state.connection === 'connected' && state.hasAuthorizedProject) {
         await refreshState();
       }
     },
     toggleDemoMode() {
       state.viewToken += 1;
+      state.teamPreviewToken += 1;
       resetTransientSelection();
       state.mode = state.mode === 'demo' ? 'real' : 'demo';
       state.selectedTemplateId = state.snapshot.templates?.[0]?.id;
@@ -254,26 +461,24 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
             graph: 'missing',
           },
         };
+        state.graphConfirmedToken = null;
         setBanner('info', '隔离演练：已刷新合成项目环境状态（未访问真实磁盘或命令）。');
         renderApp();
         return;
       }
-      if (state.connection !== 'connected') {
-        setBanner('warn', messageForCode('service-unavailable'));
-        renderApp();
-        return;
-      }
+      if (!guardAuthorizedRealAction()) return;
       const proj = currentProjectRef();
       const token = state.viewToken;
-      state.graphConfirmed = false;
+      state.graphConfirmedToken = null;
       const promise = dispatchAction(
         'project.check',
         { projectId: proj.projectId, rootBindingId: proj.rootBindingId },
-        { bridge, expectedProject: proj, inflight: state.inflight, lockKey: 'project.check' },
+        { bridge, expectedProject: proj, inflight: state.inflight, lockKey: scopedLockKey('project.check') },
       );
       renderApp();
       const result = await promise;
-      if (!stillCurrent(token, 'real', proj.projectId)) return;
+      if (!stillCurrent(token, 'real', proj)) return;
+      state.graphConfirmedToken = null;
       if (result.ok && result.data) {
         state.realSnapshot = {
           ...state.realSnapshot,
@@ -286,13 +491,21 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       }
       renderApp();
     },
-    toggleGraphConfirm() {
-      state.graphConfirmed = !state.graphConfirmed;
+    toggleGraphConfirm(/** @type {string} */ expectedToken) {
+      const currentToken = state.graphConfirmToken();
+      if (!currentToken || currentToken !== expectedToken) {
+        state.graphConfirmedToken = null;
+      } else if (state.graphConfirmedToken === currentToken) {
+        state.graphConfirmedToken = null;
+      } else {
+        state.graphConfirmedToken = currentToken;
+      }
       renderApp();
     },
     async prepareGraph() {
       const fp = state.snapshot.readiness?.graphPreviewFingerprint;
-      if (!state.graphConfirmed || !fp) {
+      if (!state.isGraphConfirmed() || !fp) {
+        state.graphConfirmedToken = null;
         setBanner('warn', messageForCode('permission-denied'));
         renderApp();
         return;
@@ -302,22 +515,24 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
           ...state.demoSnapshot,
           readiness: { ...state.demoSnapshot.readiness, graph: 'queryable', blockers: [] },
         };
-        state.graphConfirmed = false;
+        state.graphConfirmedToken = null;
         setBanner('info', '隔离演练：合成图谱状态已切换为可查询。');
         renderApp();
         return;
       }
+      if (!guardAuthorizedRealAction()) return;
       const proj = currentProjectRef();
       const token = state.viewToken;
+      state.graphConfirmedToken = null;
       const promise = dispatchAction(
         'project.prepare-graph',
         { projectId: proj.projectId, rootBindingId: proj.rootBindingId, previewFingerprint: fp },
-        { bridge, expectedProject: proj, inflight: state.inflight, lockKey: 'project.prepare-graph' },
+        { bridge, expectedProject: proj, inflight: state.inflight, lockKey: scopedLockKey('project.prepare-graph') },
       );
       renderApp();
       const result = await promise;
-      if (!stillCurrent(token, 'real', proj.projectId)) return;
-      state.graphConfirmed = false;
+      if (!stillCurrent(token, 'real', proj)) return;
+      state.graphConfirmedToken = null;
       if (result.ok && result.data) {
         const nextGraph = result.data.graph;
         const blockers = (state.realSnapshot.readiness.blockers ?? []).filter((/** @type {string} */ b) => !(b === 'graphifyy' && nextGraph === 'queryable'));
@@ -331,7 +546,13 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
           },
           configured: Boolean(state.realSnapshot.activeTeam && state.realSnapshot.readiness.state === 'checked' && blockers.length === 0),
         };
-        setBanner('ok', '已完成受控图谱准备，图谱现已可查询。');
+        if (nextGraph === 'queryable') {
+          setBanner('ok', '已完成受控图谱准备，图谱现已可查询。');
+        } else if (nextGraph === 'failed') {
+          setBanner('danger', '受控图谱准备失败，未能建立可查询图谱，请核查后重新检查项目环境。');
+        } else {
+          setBanner('warn', '图谱未通过同根查询校验，当前不可查询。');
+        }
       } else if (!result.ok) {
         setBanner('warn', result.message);
       }
@@ -339,13 +560,15 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     },
     selectTemplate(/** @type {string} */ tplId) {
       state.selectedTemplateId = tplId;
+      state.teamPreviewToken += 1;
       state.teamPreview = null;
-      state.teamConfirmedItems.clear();
+      state.teamConfirmedTokens.clear();
       renderApp();
     },
     async previewTeam(/** @type {'package' | 'local'} */ sourceKind, /** @type {string} */ templateId) {
       if (state.mode === 'demo') {
         const tpl = state.demoSnapshot.templates[0];
+        state.teamPreviewToken += 1;
         state.teamPreview = {
           source: sourceKind,
           previewFingerprint: 'd'.repeat(64),
@@ -358,21 +581,31 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
           actualModel: 'unconfirmed',
           blocked: false,
         };
-        state.teamConfirmedItems.clear();
+        state.teamConfirmedTokens.clear();
         setBanner('info', '隔离演练：已生成本地合成团队预览。');
         renderApp();
         return;
       }
+      if (!guardAuthorizedRealAction()) return;
       const proj = currentProjectRef();
       const token = state.viewToken;
-      state.teamConfirmedItems.clear();
+      state.teamPreviewToken += 1;
+      const previewToken = state.teamPreviewToken;
+      state.teamPreview = null;
+      state.teamConfirmedTokens.clear();
       const ref = templateId
         ? { projectId: proj.projectId, rootBindingId: proj.rootBindingId, sourceKind, templateId }
         : { projectId: proj.projectId, rootBindingId: proj.rootBindingId, sourceKind };
-      const promise = dispatchAction('team.preview', ref, { bridge, expectedProject: proj, inflight: state.inflight, lockKey: 'team.preview' });
+      const lockKey = scopedLockKey('team.preview', `${sourceKind}:${templateId || ''}`);
+      const promise = dispatchAction('team.preview', ref, { bridge, expectedProject: proj, inflight: state.inflight, lockKey });
       renderApp();
       const result = await promise;
-      if (!stillCurrent(token, 'real', proj.projectId)) return;
+      if (!stillCurrent(token, 'real', proj)) return;
+      if (state.teamPreviewToken !== previewToken) {
+        renderApp();
+        return;
+      }
+      state.teamConfirmedTokens.clear();
       if (result.ok && result.data) {
         state.teamPreview = result.data;
         setBanner(result.data.blocked ? 'warn' : 'info', result.data.blocked ? '预览存在阻塞项，已禁止保存。' : '已生成团队预览，请逐项勾选确认后保存。');
@@ -382,15 +615,16 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       }
       renderApp();
     },
-    toggleTeamConfirmItem(/** @type {number} */ idx) {
-      if (state.teamConfirmedItems.has(idx)) state.teamConfirmedItems.delete(idx);
-      else state.teamConfirmedItems.add(idx);
+    toggleTeamConfirmItem(/** @type {string} */ token) {
+      if (state.teamConfirmedTokens.has(token)) state.teamConfirmedTokens.delete(token);
+      else state.teamConfirmedTokens.add(token);
       renderApp();
     },
     async applyTeam() {
       const preview = state.teamPreview;
       if (!preview || preview.blocked) return;
-      const allConfirmed = preview.changes.length > 0 && preview.changes.every((/** @type {any} */ _, /** @type {number} */ i) => state.teamConfirmedItems.has(i));
+      const allConfirmed = preview.changes.length > 0
+        && preview.changes.every((/** @type {any} */ _, /** @type {number} */ i) => state.isTeamItemConfirmed(preview, i));
       if (!allConfirmed) {
         setBanner('warn', messageForCode('permission-denied'));
         renderApp();
@@ -402,13 +636,16 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
           activeTeam: { ...preview.team, actualModel: 'unconfirmed' },
         };
         state.teamPreview = null;
-        state.teamConfirmedItems.clear();
+        state.teamConfirmedTokens.clear();
         setBanner('info', '隔离演练：已在合成样例中保存团队偏好，不影响真实项目。');
         renderApp();
         return;
       }
+      if (!guardAuthorizedRealAction()) return;
       const proj = currentProjectRef();
       const token = state.viewToken;
+      const previewToken = state.teamPreviewToken;
+      state.teamConfirmedTokens.clear();
       const promise = dispatchAction(
         'team.apply',
         {
@@ -418,35 +655,55 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
           templateId: preview.team.id,
           previewFingerprint: preview.previewFingerprint,
         },
-        { bridge, expectedProject: proj, inflight: state.inflight, lockKey: 'team.apply' },
+        { bridge, expectedProject: proj, inflight: state.inflight, lockKey: scopedLockKey('team.apply') },
       );
       renderApp();
       const result = await promise;
-      if (!stillCurrent(token, 'real', proj.projectId)) return;
+      if (!stillCurrent(token, 'real', proj)) return;
       if (result.ok && result.data) {
         state.realSnapshot = {
           ...state.realSnapshot,
           activeTeam: result.data.team,
           configured: Boolean(state.realSnapshot.readiness?.state === 'checked' && (state.realSnapshot.readiness.blockers?.length ?? 0) === 0),
         };
-        state.teamPreview = null;
-        state.teamConfirmedItems.clear();
+        if (state.teamPreviewToken === previewToken) {
+          state.teamPreview = null;
+        }
+        state.teamConfirmedTokens.clear();
         setBanner('ok', `已保存当前项目团队模板 ${result.data.team.id}（v${result.data.team.version}）。`);
       } else if (!result.ok) {
         setBanner('warn', result.message);
       }
       renderApp();
     },
-    toggleResourceConfirm(/** @type {string} */ key) {
-      if (state.resourceConfirmed.has(key)) state.resourceConfirmed.delete(key);
-      else state.resourceConfirmed.add(key);
+    toggleResourceConfirm(/** @type {string} */ token) {
+      if (state.resourceConfirmedTokens.has(token)) state.resourceConfirmedTokens.delete(token);
+      else state.resourceConfirmedTokens.add(token);
       renderApp();
     },
-    async applyResource(/** @type {any} */ ref, /** @type {'distribute' | 'restore'} */ operation, /** @type {number} */ revision) {
+    async applyResource(/** @type {any} */ ref, /** @type {'distribute' | 'restore'} */ operation, /** @type {number} */ revision, /** @type {string} */ expectedToken) {
+      if (state.mode === 'demo') return;
+      if (!guardAuthorizedRealAction()) return;
+      const inv = state.realSnapshot.inventory;
       const key = `${ref.kind}:${ref.id}:${ref.agent}`;
-      if (!state.resourceConfirmed.has(key) || state.mode === 'demo') return;
+      const liveEntry = inv?.state === 'connected'
+        ? (inv.resources ?? []).find((/** @type {any} */ e) => e.ref.kind === ref.kind && e.ref.id === ref.id && e.ref.agent === ref.agent)
+        : undefined;
+      const liveOp = liveEntry?.state === 'registered'
+        ? 'distribute'
+        : (liveEntry?.state === 'applied' || liveEntry?.state === 'verified' ? 'restore' : null);
+      const liveToken = liveEntry && liveOp
+        ? state.resourceConfirmToken(inv.revision, liveEntry, liveOp)
+        : null;
+      if (!liveToken || inv.revision !== revision || liveOp !== operation || liveToken !== expectedToken || !state.resourceConfirmedTokens.has(liveToken)) {
+        state.resourceConfirmedTokens.clear();
+        setBanner('warn', messageForCode('stale-preview'));
+        renderApp();
+        return;
+      }
       const proj = currentProjectRef();
       const token = state.viewToken;
+      state.resourceConfirmedTokens.delete(liveToken);
       const promise = dispatchAction(
         'resource.apply',
         {
@@ -458,12 +715,12 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
           operation,
           revision,
         },
-        { bridge, expectedProject: proj, inflight: state.inflight, lockKey: `resource.apply:${key}` },
+        { bridge, expectedProject: proj, inflight: state.inflight, lockKey: scopedLockKey('resource.apply', key) },
       );
       renderApp();
       const result = await promise;
-      if (!stillCurrent(token, 'real', proj.projectId)) return;
-      state.resourceConfirmed.delete(key);
+      if (!stillCurrent(token, 'real', proj)) return;
+      state.resourceConfirmedTokens.clear();
       if (result.ok && result.data) {
         state.realSnapshot = { ...state.realSnapshot, inventory: result.data.inventory };
         setBanner('ok', `已完成资源 ${ref.id} 的受控操作并复核最新状态。`);
@@ -482,23 +739,24 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         renderApp();
         return;
       }
+      if (!guardAuthorizedRealAction()) return;
       const proj = currentProjectRef();
       const token = state.viewToken;
       const promise = dispatchAction(
         'review.start',
         { projectId: proj.projectId, rootBindingId: proj.rootBindingId, templateId, backend },
-        { bridge, expectedProject: proj, inflight: state.inflight, lockKey: 'review.start' },
+        { bridge, expectedProject: proj, inflight: state.inflight, lockKey: scopedLockKey('review.start') },
       );
       renderApp();
       const result = await promise;
-      if (!stillCurrent(token, 'real', proj.projectId)) return;
+      if (!stillCurrent(token, 'real', proj)) return;
       if (result.ok && result.data) {
         state.realSnapshot = {
           ...state.realSnapshot,
           run: result.data.run,
           board: result.data.board,
         };
-        setBanner('ok', `已发起隔离受控评审 ${result.data.run.runId}。`);
+        setBanner('ok', `已发起隔离受控评审 ${result.data.run.runId}（独立隔离运行，不代表流程已接入）。`);
       } else if (!result.ok) {
         setBanner('warn', result.message);
       }
@@ -507,7 +765,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     async focusOrigin(/** @type {any} */ row) {
       if (state.mode === 'demo') {
         state.focusOutcome = {
-          ok: true,
+          kind: 'focused',
           ref: row.ref,
           ownerEpoch: row.ownerEpoch,
           jumpRef: row.jumpRef,
@@ -516,7 +774,13 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         renderApp();
         return;
       }
+      if (!guardAuthorizedRealAction()) return;
       const proj = currentProjectRef();
+      if (row.ref.projectId !== proj.projectId) {
+        setBanner('warn', messageForCode('project-mismatch'));
+        renderApp();
+        return;
+      }
       const token = state.viewToken;
       const promise = dispatchAction(
         'board.focus',
@@ -529,22 +793,46 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
           ownerEpoch: row.ownerEpoch,
           jumpRef: row.jumpRef,
         },
-        { bridge, expectedProject: proj, inflight: state.inflight, lockKey: `board.focus:${row.ref.attemptId}` },
+        { bridge, expectedProject: proj, inflight: state.inflight, lockKey: scopedLockKey('board.focus', row.ref.attemptId) },
       );
       renderApp();
       const result = await promise;
-      if (!stillCurrent(token, 'real', proj.projectId)) return;
+      if (!stillCurrent(token, 'real', proj)) return;
       if (result.ok && result.data) {
-        state.focusOutcome = {
-          ok: true,
-          ref: result.data.ref,
-          ownerEpoch: result.data.ownerEpoch,
-          jumpRef: result.data.jumpRef,
-        };
-        setBanner('ok', '已精确核验并定位到隔离受控原会话。');
+        if (result.data.focusState === 'focused-isolated') {
+          state.focusOutcome = {
+            kind: 'focused',
+            ref: result.data.ref,
+            ownerEpoch: result.data.ownerEpoch,
+            jumpRef: result.data.jumpRef,
+          };
+          setBanner('ok', '已精确核验并定位到隔离受控原会话。');
+        } else if (result.data.focusState === 'manual-entry-required') {
+          state.focusOutcome = {
+            kind: 'manual',
+            ref: result.data.ref,
+            projectId: result.data.project.projectId,
+            rootBindingId: result.data.project.rootBindingId,
+            ownerEpoch: result.data.ownerEpoch,
+            jumpRef: result.data.jumpRef,
+            message: '未自动跳转：该来源需人工返回原协调会话。',
+          };
+          setBanner('warn', '未自动跳转：请按核验后的会话引用人工返回原协调会话（不猜测最近窗口）。');
+        } else {
+          state.focusOutcome = {
+            kind: 'blocked',
+            code: 'invalid-response',
+            message: messageForCode('invalid-response'),
+            projectId: row.ref.projectId,
+            rootBindingId: proj.rootBindingId,
+            runId: row.ref.runId,
+            attemptId: row.ref.attemptId,
+          };
+          setBanner('warn', messageForCode('invalid-response'));
+        }
       } else if (!result.ok) {
         state.focusOutcome = {
-          ok: false,
+          kind: 'blocked',
           code: result.code,
           message: result.message,
           projectId: row.ref.projectId,
@@ -576,14 +864,24 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     }
   }
 
-  function renderApp() {
+  /**
+   * @param {...any} renderRest
+   */
+  function renderApp(...renderRest) {
+    const preferredFocusSelector = typeof renderRest[0] === 'string' ? renderRest[0] : null;
     const doc = root.ownerDocument;
+    const prevActive = doc.activeElement ?? null;
+    const hadFocusInRoot = Boolean(prevActive && prevActive !== root && isWithinRoot(root, prevActive));
+    const focusSelector = preferredFocusSelector ?? captureFocusSelector(root, prevActive);
+
     const snap = state.snapshot;
     root.dataset.state = state.connection;
     root.dataset.mode = state.mode;
     root.dataset.view = state.view;
     root.dataset.configured = String(Boolean(snap.configured));
     root.dataset.projectId = snap.project.projectId;
+    root.dataset.rootBindingId = snap.project.rootBindingId;
+    root.dataset.syncState = state.mode === 'demo' ? 'demo' : state.projectSyncState;
 
     const skipLink = el(doc, 'a', { className: 'skip-link', href: '#workbench-main', text: '跳到主工作区' });
 
@@ -665,6 +963,16 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     root.replaceChildren(
       ...[skipLink, demoBar, topbar, nav, liveFeedback, mainRegion, footer].filter(Boolean),
     );
+
+    if (focusSelector || hadFocusInRoot) {
+      let target = focusSelector ? root.querySelector(focusSelector) : null;
+      if (!target || target.disabled) {
+        target = root.querySelector(`[role="tab"][data-view="${state.view}"]`);
+      }
+      if (target && typeof target.focus === 'function') {
+        target.focus();
+      }
+    }
   }
 
   renderApp();

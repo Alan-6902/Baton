@@ -29,12 +29,18 @@ export function renderSetup(container, state, handlers) {
   const readiness = snapshot.readiness;
   const isOffline = state.mode === 'real' && state.connection !== 'connected';
   const isDemo = state.mode === 'demo';
-  const busyCheck = state.inflight.has('project.check');
-  const busyGraph = state.inflight.has('project.prepare-graph');
+  const hasAuth = Boolean(state.hasAuthorizedProject);
+  const blockedReal = isOffline || (!isDemo && !hasAuth);
+  const busyCheck = state.isBusy('project.check');
+  const busyGraph = state.isBusy('project.prepare-graph');
   const stepIndex = state.setupStep;
 
   const heroStatus = state.connection === 'connected'
-    ? (snapshot.configured ? '服务已连接 · 当前项目已就绪' : '服务已连接，但当前项目与团队尚未就绪（连接不等于可执行）')
+    ? (snapshot.configured
+        ? '服务已连接 · 当前项目通用准备已就绪（Super-X 流程仍未接入）'
+        : (!isDemo && !hasAuth
+            ? '服务已连接，但尚未绑定已授权工作区（已阻止使用占位符发起项目请求）'
+            : '服务已连接，但当前项目与团队尚未就绪（连接不等于可执行）'))
     : '离线预览模式：本机任务服务未连接，可浏览引导与说明，写入与检查已阻止';
 
   const hero = el(doc, 'section', { className: 'card hero-card', 'aria-labelledby': 'setup-hero-title' }, [
@@ -46,7 +52,7 @@ export function renderSetup(container, state, handlers) {
       ]),
       el(doc, 'div', { className: 'hero-badges' }, [
         statusBadge(doc, state.connection),
-        statusBadge(doc, snapshot.configured ? 'available' : 'unverified', snapshot.configured ? '项目已就绪' : '项目尚未就绪'),
+        statusBadge(doc, snapshot.configured ? 'available' : 'unverified', snapshot.configured ? '通用准备已就绪（流程未接入）' : '项目尚未就绪'),
       ]),
     ]),
     el(doc, 'p', { className: 'status-banner-note', text: heroStatus }),
@@ -76,26 +82,33 @@ export function renderSetup(container, state, handlers) {
     const projectSelector = snapshot.projects.length > 0
       ? el(doc, 'div', { className: 'inline-group', role: 'group', 'aria-label': '选择已授权工作区' }, [
           el(doc, 'span', { className: 'field-label', text: '当前工作区：' }),
-          ...snapshot.projects.map((/** @type {any} */ proj) => el(doc, 'button', {
-            type: 'button',
-            className: proj.projectId === snapshot.project.projectId ? 'chip chip-active' : 'chip',
-            'data-select-project': proj.projectId,
-            'aria-pressed': proj.projectId === snapshot.project.projectId ? 'true' : 'false',
-            onClick: () => handlers.selectProject(proj),
-          }, [proj.label])),
+          ...snapshot.projects.map((/** @type {any} */ proj) => {
+            const active = proj.projectId === snapshot.project.projectId
+              && proj.rootBindingId === snapshot.project.rootBindingId;
+            return el(doc, 'button', {
+              type: 'button',
+              className: active ? 'chip chip-active' : 'chip',
+              'data-select-project': proj.projectId,
+              'data-root-binding': proj.rootBindingId,
+              'aria-pressed': active ? 'true' : 'false',
+              onClick: () => handlers.selectProject(proj),
+            }, [proj.label]);
+          }),
         ])
-      : el(doc, 'p', { className: 'muted', text: '尚未绑定已授权项目，离线状态下仅展示通用准备说明。' });
+      : el(doc, 'p', { className: 'muted', text: '尚未绑定已授权项目，当前仅展示通用准备说明（已阻止拿占位符向服务发起请求）。' });
 
     const checkReason = isOffline
       ? '本机任务服务未连接，已阻止环境检查；其他离线预览不受影响。'
-      : (isDemo ? '演练模式仅刷新合成样例状态，绝不触碰真实项目或本机命令。' : '点击后按当前受控项目绑定只读核对工具与图谱状态，不自动安装。');
+      : (!isDemo && !hasAuth
+          ? '当前未绑定已授权工作区，已禁用环境检查，防止使用占位符越权请求。'
+          : (isDemo ? '演练模式仅刷新合成样例状态，绝不触碰真实项目或本机命令。' : '点击后按当前受控项目绑定只读核对工具与图谱状态，不自动安装。'));
 
     const checkRow = el(doc, 'div', { className: 'action-row' }, [
       el(doc, 'button', {
         type: 'button',
         className: 'btn btn-primary',
         'data-action': 'project.check',
-        disabled: isOffline || busyCheck,
+        disabled: blockedReal || busyCheck,
         'aria-busy': busyCheck ? 'true' : undefined,
         onClick: () => handlers.checkProject(),
       }, [busyCheck ? '正在检查环境…' : '检查项目环境']),
@@ -138,7 +151,9 @@ export function renderSetup(container, state, handlers) {
     stepBody.appendChild(summaryMeta);
     stepBody.appendChild(toolList);
 
-    if ((readiness.graph === 'missing' || readiness.graph === 'stale') && readiness.graphPreviewFingerprint) {
+    const graphToken = state.graphConfirmToken();
+    const graphConfirmed = state.isGraphConfirmed();
+    if (graphToken) {
       const actionLabel = readiness.graph === 'missing' ? '本地代码建图（extract . --code-only）' : '增量更新图谱（update .）';
       const graphBox = el(doc, 'div', { className: 'confirm-box', 'data-graph-preview': 'true' }, [
         el(doc, 'h3', { text: '图谱准备预览（需本人确认）' }),
@@ -147,8 +162,9 @@ export function renderSetup(container, state, handlers) {
           el(doc, 'input', {
             type: 'checkbox',
             'data-confirm': 'prepare-graph',
-            checked: state.graphConfirmed,
-            onChange: () => handlers.toggleGraphConfirm(),
+            checked: graphConfirmed,
+            disabled: blockedReal || busyGraph,
+            onChange: () => handlers.toggleGraphConfirm(graphToken),
           }),
           el(doc, 'span', { text: '我已核对目标项目与预览范围，确认执行受控代码建图' }),
         ]),
@@ -156,7 +172,7 @@ export function renderSetup(container, state, handlers) {
           type: 'button',
           className: 'btn btn-secondary',
           'data-action': 'project.prepare-graph',
-          disabled: isOffline || busyGraph || !state.graphConfirmed,
+          disabled: blockedReal || busyGraph || !graphConfirmed,
           onClick: () => handlers.prepareGraph(),
         }, [busyGraph ? '正在准备图谱…' : '确认执行图谱准备']),
       ]);

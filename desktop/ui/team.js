@@ -16,10 +16,13 @@ export function renderTeam(container, state, handlers) {
   const doc = container.ownerDocument;
   const snapshot = state.snapshot;
   const isOffline = state.mode === 'real' && state.connection !== 'connected';
-  const busyPreview = state.inflight.has('team.preview');
-  const busyApply = state.inflight.has('team.apply');
+  const hasAuth = Boolean(state.hasAuthorizedProject);
+  const blockedReal = isOffline || (state.mode === 'real' && !hasAuth);
   const templates = snapshot.templates ?? [];
   const selectedId = state.selectedTemplateId ?? templates[0]?.id;
+  const busyPreviewPkg = state.isTeamPreviewBusy('package', selectedId ?? '');
+  const busyPreviewLocal = state.isTeamPreviewBusy('local', selectedId ?? '');
+  const busyApply = state.isBusy('team.apply');
 
   const header = el(doc, 'section', { className: 'card' }, [
     el(doc, 'div', { className: 'section-head' }, [
@@ -51,22 +54,27 @@ export function renderTeam(container, state, handlers) {
               el(doc, 'li', { text: `${r.roleId} · ${r.cli} ×${r.count} · 配置模型组 ${r.modelGroup}${r.rootSafe ? '（根角色限制）' : ''}` }))),
           ]);
         }))
-      : el(doc, 'p', { className: 'muted', text: '当前尚未加载模板列表，请连接本机任务服务或切至隔离演练模式浏览样例。' }),
+      : el(doc, 'p', {
+          className: 'muted',
+          text: state.mode === 'real' && state.projectSyncState === 'failed'
+            ? '当前项目状态核对失败（未核实），未借用其他项目的团队模板，请重新核对后继续。'
+            : '当前尚未加载模板列表，请连接本机任务服务并绑定受控项目，或切至隔离演练模式浏览样例。',
+        }),
     el(doc, 'div', { className: 'action-row' }, [
       el(doc, 'button', {
         type: 'button',
         className: 'btn btn-primary',
         'data-action': 'team.preview-package',
-        disabled: isOffline || busyPreview || !selectedId,
+        disabled: blockedReal || busyPreviewPkg || !selectedId,
         onClick: () => handlers.previewTeam('package', selectedId),
-      }, [busyPreview ? '正在预览…' : '导入配置包预览']),
+      }, [busyPreviewPkg ? '正在预览…' : '导入配置包预览']),
       el(doc, 'button', {
         type: 'button',
         className: 'btn btn-secondary',
         'data-action': 'team.preview-local',
-        disabled: isOffline || busyPreview || !selectedId,
+        disabled: blockedReal || busyPreviewLocal || !selectedId,
         onClick: () => handlers.previewTeam('local', selectedId),
-      }, ['从本机整理预览']),
+      }, [busyPreviewLocal ? '正在预览…' : '从本机整理预览']),
     ]),
   ]);
 
@@ -74,9 +82,9 @@ export function renderTeam(container, state, handlers) {
 
   if (state.teamPreview) {
     const preview = state.teamPreview;
-    const confirmed = state.teamConfirmedItems;
-    const allChecked = preview.changes.length > 0 && preview.changes.every((/** @type {any} */ _, /** @type {number} */ idx) => confirmed.has(idx));
-    const canApply = !isOffline && !busyApply && !preview.blocked && allChecked;
+    const allChecked = preview.changes.length > 0
+      && preview.changes.every((/** @type {any} */ _, /** @type {number} */ idx) => state.isTeamItemConfirmed(preview, idx));
+    const canApply = !blockedReal && !busyApply && !preview.blocked && allChecked;
 
     const previewSection = el(doc, 'section', { className: 'card confirm-box', 'data-team-preview': preview.source }, [
       el(doc, 'div', { className: 'section-head' }, [
@@ -88,14 +96,16 @@ export function renderTeam(container, state, handlers) {
         const ownerLabel = hasOwnKey(OWNER_LABELS, change.owner)
           ? OWNER_LABELS[/** @type {keyof typeof OWNER_LABELS} */ (change.owner)]
           : change.owner;
+        const itemToken = state.teamConfirmToken(preview, idx);
+        const itemChecked = state.isTeamItemConfirmed(preview, idx);
         return el(doc, 'li', { className: 'change-row' }, [
           el(doc, 'label', { className: 'checkbox-row' }, [
             el(doc, 'input', {
               type: 'checkbox',
               'data-confirm-item': String(idx),
-              checked: confirmed.has(idx),
-              disabled: preview.blocked,
-              onChange: () => handlers.toggleTeamConfirmItem(idx),
+              checked: itemChecked,
+              disabled: preview.blocked || busyApply,
+              onChange: () => handlers.toggleTeamConfirmItem(itemToken),
             }),
             el(doc, 'span', { className: 'owner-tag', text: ownerLabel }),
             el(doc, 'span', { className: 'mono', text: change.item }),

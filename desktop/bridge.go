@@ -85,7 +85,14 @@ var (
 	allowedAgents        = map[string]bool{"claude": true, "codex": true, "pi": true, "agy": true}
 	allowedResourceOps   = map[string]bool{"distribute": true, "restore": true}
 	allowedBackends      = map[string]bool{"local": true, "orca": true}
-	allowedErrorCodes    = map[string]bool{
+	allowedGraphStatuses = map[string]bool{
+		"not-installed": true, "command-unavailable": true, "unverified": true,
+		"missing": true, "stale": true, "unqueryable": true,
+		"queryable": true, "unsafe-index": true, "failed": true,
+	}
+	allowedResourceResultStates = map[string]bool{"registered": true, "applied": true, "verified": true}
+	allowedFocusStates          = map[string]bool{"focused-isolated": true, "manual-entry-required": true}
+	allowedErrorCodes           = map[string]bool{
 		"bridge-rejected":        true,
 		"service-unavailable":    true,
 		"service-rejected":       true,
@@ -219,6 +226,15 @@ type parsedWindowRequest struct {
 	action        string
 	projectID     string
 	rootBindingID string
+	mode          string
+	sourceKind    string
+	templateID    string
+	backend       string
+	runID         string
+	taskID        string
+	attemptID     string
+	ownerEpoch    int
+	jumpRef       string
 }
 
 type healthReply struct {
@@ -433,12 +449,11 @@ func (s *session) exchange(req parsedWindowRequest) ([]byte, error) {
 	}
 	switch {
 	case hasKeys(reply, "version", "requestId", "ok", "data") && string(reply["ok"]) == "true" && jsonString(reply["requestId"]) == req.id:
-		if !verifyResponseScope(reply["data"], req.projectID, req.rootBindingID) {
+		projected, ok := verifyAndProjectResponse(req, reply["data"])
+		if !ok {
 			return nil, errServiceUnavailable
 		}
-		return json.Marshal(actionDataReply{Version: ipcVersion, RequestID: req.id, OK: true, Data: reply["data"]})
-	case hasKeys(reply, "version", "requestId", "ok") && string(reply["ok"]) == "true" && jsonString(reply["requestId"]) == req.id:
-		return json.Marshal(healthReply{Version: ipcVersion, RequestID: req.id, OK: true})
+		return json.Marshal(actionDataReply{Version: ipcVersion, RequestID: req.id, OK: true, Data: projected})
 	case hasKeys(reply, "version", "requestId", "ok", "code") && string(reply["ok"]) == "false" && jsonString(reply["requestId"]) == req.id:
 		code := jsonString(reply["code"])
 		if !allowedErrorCodes[code] {
@@ -530,56 +545,342 @@ func hasOnlyAllowedKeys(fields map[string]json.RawMessage, required []string, op
 	return true
 }
 
-func verifyResponseScope(raw json.RawMessage, projectID, rootBindingID string) bool {
-	var data map[string]json.RawMessage
-	if json.Unmarshal(raw, &data) != nil || data == nil {
+func verifyBoardRows(raw json.RawMessage, projectID string) bool {
+	var rows []map[string]json.RawMessage
+	if json.Unmarshal(raw, &rows) != nil {
 		return false
 	}
-	if projectID == "" {
-		return true
-	}
-	if projRaw, ok := data["project"]; ok {
-		var proj struct {
-			ProjectID     string `json:"projectId"`
-			RootBindingID string `json:"rootBindingId"`
-		}
-		if json.Unmarshal(projRaw, &proj) != nil || proj.ProjectID != projectID || proj.RootBindingID != rootBindingID {
+	for _, row := range rows {
+		if !hasOnlyAllowedKeys(row,
+			[]string{"ref", "source", "roleId", "phase", "ownerEpoch", "state", "observedAt"},
+			[]string{"instance", "jumpRef", "reasonCode"}) {
 			return false
 		}
-	}
-	if refRaw, ok := data["ref"]; ok {
-		var ref struct {
-			ProjectID string `json:"projectId"`
-		}
-		if json.Unmarshal(refRaw, &ref) != nil || ref.ProjectID != projectID {
+		var refFields map[string]json.RawMessage
+		if json.Unmarshal(row["ref"], &refFields) != nil || !hasKeys(refFields, "projectId", "runId", "taskId", "attemptId") {
 			return false
 		}
-	}
-	if runRaw, ok := data["run"]; ok && string(bytes.TrimSpace(runRaw)) != "null" {
-		var run struct {
-			ProjectID     string `json:"projectId"`
-			RootBindingID string `json:"rootBindingId"`
-		}
-		if json.Unmarshal(runRaw, &run) != nil || run.ProjectID != projectID || run.RootBindingID != rootBindingID {
+		if jsonString(refFields["projectId"]) != projectID {
 			return false
 		}
-	}
-	if boardRaw, ok := data["board"]; ok {
-		var rows []struct {
-			Ref struct {
-				ProjectID string `json:"projectId"`
-			} `json:"ref"`
-		}
-		if json.Unmarshal(boardRaw, &rows) != nil {
-			return false
-		}
-		for _, row := range rows {
-			if row.Ref.ProjectID != projectID {
+		if instRaw, ok := row["instance"]; ok && string(bytes.TrimSpace(instRaw)) != "null" {
+			var inst map[string]json.RawMessage
+			if json.Unmarshal(instRaw, &inst) != nil || !hasKeys(inst, "instanceId", "processEpoch") {
 				return false
 			}
 		}
 	}
 	return true
+}
+
+func verifyRunObject(raw json.RawMessage, req parsedWindowRequest, strictMatch bool) bool {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || !hasKeys(fields, "runId", "projectId", "rootBindingId", "teamId", "teamVersion", "backend", "isolated", "tasks") {
+		return false
+	}
+	if jsonString(fields["projectId"]) != req.projectID || jsonString(fields["rootBindingId"]) != req.rootBindingID || string(bytes.TrimSpace(fields["isolated"])) != "true" {
+		return false
+	}
+	if strictMatch {
+		if jsonString(fields["teamId"]) != req.templateID || jsonString(fields["backend"]) != req.backend {
+			return false
+		}
+	}
+	var tasks []map[string]json.RawMessage
+	if json.Unmarshal(fields["tasks"], &tasks) != nil {
+		return false
+	}
+	for _, task := range tasks {
+		if !hasKeys(task, "taskId", "roleId", "phase", "state", "attemptId") {
+			return false
+		}
+	}
+	return true
+}
+
+func verifyReadinessObject(raw json.RawMessage) bool {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(raw, &fields) != nil || !hasOnlyAllowedKeys(fields,
+		[]string{"state", "graph", "workflow", "tools", "blockers"},
+		[]string{"files", "installGuides", "graphPreviewFingerprint"}) {
+		return false
+	}
+	if jsonString(fields["workflow"]) != "unverified" || !allowedGraphStatuses[jsonString(fields["graph"])] {
+		return false
+	}
+	var tools []map[string]json.RawMessage
+	if json.Unmarshal(fields["tools"], &tools) != nil {
+		return false
+	}
+	for _, tool := range tools {
+		if !hasKeys(tool, "id", "state", "required") {
+			return false
+		}
+	}
+	var blockers []string
+	if json.Unmarshal(fields["blockers"], &blockers) != nil {
+		return false
+	}
+	if guidesRaw, ok := fields["installGuides"]; ok && string(bytes.TrimSpace(guidesRaw)) != "null" {
+		var guides []map[string]json.RawMessage
+		if json.Unmarshal(guidesRaw, &guides) != nil {
+			return false
+		}
+		for _, g := range guides {
+			if !hasKeys(g, "id", "guidance", "requiresApproval", "state") {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func verifyProjectsList(raw json.RawMessage) bool {
+	var items []map[string]json.RawMessage
+	if json.Unmarshal(raw, &items) != nil {
+		return false
+	}
+	for _, item := range items {
+		if !hasKeys(item, "projectId", "rootBindingId", "label") {
+			return false
+		}
+	}
+	return true
+}
+
+func verifyRoleList(raw json.RawMessage) bool {
+	var roles []map[string]json.RawMessage
+	if json.Unmarshal(raw, &roles) != nil {
+		return false
+	}
+	for _, role := range roles {
+		if !hasKeys(role, "roleId", "cli", "modelGroup", "count", "rootSafe") {
+			return false
+		}
+	}
+	return true
+}
+
+func verifyTeamObject(raw json.RawMessage, requireActualModel bool, expectedTemplateID string) bool {
+	var team map[string]json.RawMessage
+	if json.Unmarshal(raw, &team) != nil {
+		return false
+	}
+	if requireActualModel {
+		if !hasKeys(team, "id", "version", "actualModel", "roles") || jsonString(team["actualModel"]) != "unconfirmed" {
+			return false
+		}
+	} else {
+		if !hasKeys(team, "id", "version", "roles") {
+			return false
+		}
+	}
+	if expectedTemplateID != "" && jsonString(team["id"]) != expectedTemplateID {
+		return false
+	}
+	return verifyRoleList(team["roles"])
+}
+
+func verifyTemplatesList(raw json.RawMessage) bool {
+	var items []json.RawMessage
+	if json.Unmarshal(raw, &items) != nil {
+		return false
+	}
+	for _, item := range items {
+		if !verifyTeamObject(item, false, "") {
+			return false
+		}
+	}
+	return true
+}
+
+func verifyChangesList(raw json.RawMessage) bool {
+	var changes []map[string]json.RawMessage
+	if json.Unmarshal(raw, &changes) != nil {
+		return false
+	}
+	for _, c := range changes {
+		if !hasKeys(c, "owner", "item", "state") {
+			return false
+		}
+	}
+	return true
+}
+
+func verifyInventoryObject(raw json.RawMessage) bool {
+	var inv map[string]json.RawMessage
+	if json.Unmarshal(raw, &inv) != nil {
+		return false
+	}
+	switch jsonString(inv["state"]) {
+	case "disconnected", "unsupported":
+		return hasKeys(inv, "state", "guidance")
+	case "connected":
+		if !hasKeys(inv, "state", "revision", "resources") {
+			return false
+		}
+		var resources []map[string]json.RawMessage
+		if json.Unmarshal(inv["resources"], &resources) != nil {
+			return false
+		}
+		for _, entry := range resources {
+			if !hasKeys(entry, "ref", "state") {
+				return false
+			}
+			var ref map[string]json.RawMessage
+			if json.Unmarshal(entry["ref"], &ref) != nil || !hasKeys(ref, "kind", "id", "agent", "route", "localOnly", "perCallApproval") {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func verifySerenaObject(raw json.RawMessage) bool {
+	var s map[string]json.RawMessage
+	if json.Unmarshal(raw, &s) != nil || !hasKeys(s, "managedBy", "state") {
+		return false
+	}
+	return jsonString(s["managedBy"]) == "independent"
+}
+
+// verifyAndProjectResponse 按动作逐项校验响应白名单键、项目绑定、引用匹配及非伪流程边界，并重新编码白名单字段，防止多余私密字段穿透。
+func verifyAndProjectResponse(req parsedWindowRequest, raw json.RawMessage) (json.RawMessage, bool) {
+	var data map[string]json.RawMessage
+	if json.Unmarshal(raw, &data) != nil || data == nil {
+		return nil, false
+	}
+	projRaw, hasProj := data["project"]
+	if !hasProj {
+		return nil, false
+	}
+	var projFields map[string]json.RawMessage
+	if json.Unmarshal(projRaw, &projFields) != nil || !hasKeys(projFields, "projectId", "rootBindingId") {
+		return nil, false
+	}
+	if jsonString(projFields["projectId"]) != req.projectID || jsonString(projFields["rootBindingId"]) != req.rootBindingID {
+		return nil, false
+	}
+
+	switch req.action {
+	case actionWorkbenchState:
+		if !hasOnlyAllowedKeys(data,
+			[]string{"mode", "project", "projects", "configured", "workflow", "readiness", "templates", "inventory", "serena", "board"},
+			[]string{"activeTeam", "run"}) {
+			return nil, false
+		}
+		if jsonString(data["mode"]) != "real" || jsonString(data["mode"]) != req.mode {
+			return nil, false
+		}
+		var wf map[string]json.RawMessage
+		if json.Unmarshal(data["workflow"], &wf) != nil || !hasKeys(wf, "state", "actionable", "reasonCode") ||
+			jsonString(wf["state"]) != "not-integrated" || string(bytes.TrimSpace(wf["actionable"])) != "false" ||
+			jsonString(wf["reasonCode"]) != "workflow-not-connected" {
+			return nil, false
+		}
+		if !verifyProjectsList(data["projects"]) || !verifyReadinessObject(data["readiness"]) ||
+			!verifyTemplatesList(data["templates"]) || !verifyInventoryObject(data["inventory"]) ||
+			!verifySerenaObject(data["serena"]) || !verifyBoardRows(data["board"], req.projectID) {
+			return nil, false
+		}
+		if activeTeamRaw, ok := data["activeTeam"]; ok && string(bytes.TrimSpace(activeTeamRaw)) != "null" {
+			if !verifyTeamObject(activeTeamRaw, true, "") {
+				return nil, false
+			}
+		}
+		if runRaw, ok := data["run"]; ok && string(bytes.TrimSpace(runRaw)) != "null" {
+			if !verifyRunObject(runRaw, req, false) {
+				return nil, false
+			}
+		}
+	case actionProjectCheck:
+		if !hasKeys(data, "project", "readiness") || !verifyReadinessObject(data["readiness"]) {
+			return nil, false
+		}
+	case actionPrepareGraph:
+		if !hasKeys(data, "project", "graph") || !allowedGraphStatuses[jsonString(data["graph"])] {
+			return nil, false
+		}
+	case actionTeamPreview:
+		if !hasKeys(data, "project", "previewFingerprint", "source", "team", "changes", "actualModel", "blocked") {
+			return nil, false
+		}
+		if !fingerprintPattern.MatchString(jsonString(data["previewFingerprint"])) ||
+			jsonString(data["source"]) != req.sourceKind || jsonString(data["actualModel"]) != "unconfirmed" ||
+			!verifyTeamObject(data["team"], false, req.templateID) || !verifyChangesList(data["changes"]) {
+			return nil, false
+		}
+	case actionTeamApply:
+		if !hasKeys(data, "project", "team") || !verifyTeamObject(data["team"], true, req.templateID) {
+			return nil, false
+		}
+	case actionResourceApply:
+		if !hasKeys(data, "project", "resultState", "inventory") || !allowedResourceResultStates[jsonString(data["resultState"])] || !verifyInventoryObject(data["inventory"]) {
+			return nil, false
+		}
+	case actionReviewStart:
+		if !hasKeys(data, "project", "run", "board") || !verifyRunObject(data["run"], req, true) || !verifyBoardRows(data["board"], req.projectID) {
+			return nil, false
+		}
+	case actionBoardFocus:
+		if !hasKeys(data, "project", "ref", "ownerEpoch", "jumpRef", "focusState") {
+			return nil, false
+		}
+		var refFields map[string]json.RawMessage
+		if json.Unmarshal(data["ref"], &refFields) != nil || !hasKeys(refFields, "projectId", "runId", "taskId", "attemptId") {
+			return nil, false
+		}
+		epochVal, epochOK := jsonInt(data["ownerEpoch"])
+		focusState := jsonString(data["focusState"])
+		if jsonString(refFields["projectId"]) != req.projectID || jsonString(refFields["runId"]) != req.runID ||
+			jsonString(refFields["taskId"]) != req.taskID || jsonString(refFields["attemptId"]) != req.attemptID ||
+			!epochOK || epochVal != req.ownerEpoch || jsonString(data["jumpRef"]) != req.jumpRef || !allowedFocusStates[focusState] {
+			return nil, false
+		}
+		encoded, err := json.Marshal(struct {
+			Project struct {
+				ProjectID     string `json:"projectId"`
+				RootBindingID string `json:"rootBindingId"`
+			} `json:"project"`
+			Ref struct {
+				ProjectID string `json:"projectId"`
+				RunID     string `json:"runId"`
+				TaskID    string `json:"taskId"`
+				AttemptID string `json:"attemptId"`
+			} `json:"ref"`
+			OwnerEpoch int    `json:"ownerEpoch"`
+			JumpRef    string `json:"jumpRef"`
+			FocusState string `json:"focusState"`
+		}{
+			Project: struct {
+				ProjectID     string `json:"projectId"`
+				RootBindingID string `json:"rootBindingId"`
+			}{req.projectID, req.rootBindingID},
+			Ref: struct {
+				ProjectID string `json:"projectId"`
+				RunID     string `json:"runId"`
+				TaskID    string `json:"taskId"`
+				AttemptID string `json:"attemptId"`
+			}{req.projectID, req.runID, req.taskID, req.attemptID},
+			OwnerEpoch: req.ownerEpoch,
+			JumpRef:    req.jumpRef,
+			FocusState: focusState,
+		})
+		if err != nil {
+			return nil, false
+		}
+		return encoded, true
+	default:
+		return nil, false
+	}
+
+	projected, err := json.Marshal(data)
+	if err != nil {
+		return nil, false
+	}
+	return projected, true
 }
 
 // parseWindowRequest 严格校验窗口请求：键名逐字匹配、只允许白名单受控动作和受限标识参数；转发重新编码的规范请求，不转发窗口原文。
@@ -607,6 +908,15 @@ func parseWindowRequest(raw []byte) (parsedWindowRequest, error) {
 		canonicalParams any
 		projectID       string
 		rootBindingID   string
+		reqMode         string
+		reqSourceKind   string
+		reqTemplateID   string
+		reqBackend      string
+		reqRunID        string
+		reqTaskID       string
+		reqAttemptID    string
+		reqOwnerEpoch   int
+		reqJumpRef      string
 	)
 
 	requireProject := func() bool {
@@ -625,15 +935,15 @@ func parseWindowRequest(raw []byte) (parsedWindowRequest, error) {
 		if !hasKeys(params, "projectId", "rootBindingId", "mode") || !requireProject() {
 			return parsedWindowRequest{}, errBridgeRejected
 		}
-		mode := jsonString(params["mode"])
-		if !allowedModes[mode] {
+		reqMode = jsonString(params["mode"])
+		if !allowedModes[reqMode] {
 			return parsedWindowRequest{}, errBridgeRejected
 		}
 		canonicalParams = struct {
 			ProjectID     string `json:"projectId"`
 			RootBindingID string `json:"rootBindingId"`
 			Mode          string `json:"mode"`
-		}{projectID, rootBindingID, mode}
+		}{projectID, rootBindingID, reqMode}
 	case actionProjectCheck:
 		if !hasKeys(params, "projectId", "rootBindingId") || !requireProject() {
 			return parsedWindowRequest{}, errBridgeRejected
@@ -659,14 +969,13 @@ func parseWindowRequest(raw []byte) (parsedWindowRequest, error) {
 		if !hasOnlyAllowedKeys(params, []string{"projectId", "rootBindingId", "sourceKind"}, []string{"templateId"}) || !requireProject() {
 			return parsedWindowRequest{}, errBridgeRejected
 		}
-		sourceKind := jsonString(params["sourceKind"])
-		if !allowedSourceKinds[sourceKind] {
+		reqSourceKind = jsonString(params["sourceKind"])
+		if !allowedSourceKinds[reqSourceKind] {
 			return parsedWindowRequest{}, errBridgeRejected
 		}
-		tplID := ""
 		if rawTpl, ok := params["templateId"]; ok {
-			tplID = jsonString(rawTpl)
-			if !idPattern.MatchString(tplID) {
+			reqTemplateID = jsonString(rawTpl)
+			if !idPattern.MatchString(reqTemplateID) {
 				return parsedWindowRequest{}, errBridgeRejected
 			}
 		}
@@ -675,20 +984,19 @@ func parseWindowRequest(raw []byte) (parsedWindowRequest, error) {
 			RootBindingID string `json:"rootBindingId"`
 			SourceKind    string `json:"sourceKind"`
 			TemplateID    string `json:"templateId,omitempty"`
-		}{projectID, rootBindingID, sourceKind, tplID}
+		}{projectID, rootBindingID, reqSourceKind, reqTemplateID}
 	case actionTeamApply:
 		if !hasOnlyAllowedKeys(params, []string{"projectId", "rootBindingId", "sourceKind", "previewFingerprint"}, []string{"templateId"}) || !requireProject() {
 			return parsedWindowRequest{}, errBridgeRejected
 		}
-		sourceKind := jsonString(params["sourceKind"])
+		reqSourceKind = jsonString(params["sourceKind"])
 		fp := jsonString(params["previewFingerprint"])
-		if !allowedSourceKinds[sourceKind] || !fingerprintPattern.MatchString(fp) {
+		if !allowedSourceKinds[reqSourceKind] || !fingerprintPattern.MatchString(fp) {
 			return parsedWindowRequest{}, errBridgeRejected
 		}
-		tplID := ""
 		if rawTpl, ok := params["templateId"]; ok {
-			tplID = jsonString(rawTpl)
-			if !idPattern.MatchString(tplID) {
+			reqTemplateID = jsonString(rawTpl)
+			if !idPattern.MatchString(reqTemplateID) {
 				return parsedWindowRequest{}, errBridgeRejected
 			}
 		}
@@ -698,7 +1006,7 @@ func parseWindowRequest(raw []byte) (parsedWindowRequest, error) {
 			SourceKind         string `json:"sourceKind"`
 			TemplateID         string `json:"templateId,omitempty"`
 			PreviewFingerprint string `json:"previewFingerprint"`
-		}{projectID, rootBindingID, sourceKind, tplID, fp}
+		}{projectID, rootBindingID, reqSourceKind, reqTemplateID, fp}
 	case actionResourceApply:
 		if !hasKeys(params, "projectId", "rootBindingId", "resourceKind", "resourceId", "agent", "operation", "revision") || !requireProject() {
 			return parsedWindowRequest{}, errBridgeRejected
@@ -725,9 +1033,9 @@ func parseWindowRequest(raw []byte) (parsedWindowRequest, error) {
 		if !hasKeys(params, "projectId", "rootBindingId", "templateId", "backend") || !requireProject() {
 			return parsedWindowRequest{}, errBridgeRejected
 		}
-		tplID := jsonString(params["templateId"])
-		backend := jsonString(params["backend"])
-		if !idPattern.MatchString(tplID) || !allowedBackends[backend] {
+		reqTemplateID = jsonString(params["templateId"])
+		reqBackend = jsonString(params["backend"])
+		if !idPattern.MatchString(reqTemplateID) || !allowedBackends[reqBackend] {
 			return parsedWindowRequest{}, errBridgeRejected
 		}
 		canonicalParams = struct {
@@ -735,18 +1043,19 @@ func parseWindowRequest(raw []byte) (parsedWindowRequest, error) {
 			RootBindingID string `json:"rootBindingId"`
 			TemplateID    string `json:"templateId"`
 			Backend       string `json:"backend"`
-		}{projectID, rootBindingID, tplID, backend}
+		}{projectID, rootBindingID, reqTemplateID, reqBackend}
 	case actionBoardFocus:
 		if !hasKeys(params, "projectId", "rootBindingId", "runId", "taskId", "attemptId", "ownerEpoch", "jumpRef") || !requireProject() {
 			return parsedWindowRequest{}, errBridgeRejected
 		}
-		runID := jsonString(params["runId"])
-		taskID := jsonString(params["taskId"])
-		attemptID := jsonString(params["attemptId"])
-		ownerEpoch, epochOK := jsonInt(params["ownerEpoch"])
-		jumpRef := jsonString(params["jumpRef"])
-		if !idPattern.MatchString(runID) || !idPattern.MatchString(taskID) || !idPattern.MatchString(attemptID) ||
-			!epochOK || ownerEpoch <= 0 || !idPattern.MatchString(jumpRef) {
+		reqRunID = jsonString(params["runId"])
+		reqTaskID = jsonString(params["taskId"])
+		reqAttemptID = jsonString(params["attemptId"])
+		var epochOK bool
+		reqOwnerEpoch, epochOK = jsonInt(params["ownerEpoch"])
+		reqJumpRef = jsonString(params["jumpRef"])
+		if !idPattern.MatchString(reqRunID) || !idPattern.MatchString(reqTaskID) || !idPattern.MatchString(reqAttemptID) ||
+			!epochOK || reqOwnerEpoch <= 0 || !idPattern.MatchString(reqJumpRef) {
 			return parsedWindowRequest{}, errBridgeRejected
 		}
 		canonicalParams = struct {
@@ -757,7 +1066,7 @@ func parseWindowRequest(raw []byte) (parsedWindowRequest, error) {
 			AttemptID     string `json:"attemptId"`
 			OwnerEpoch    int    `json:"ownerEpoch"`
 			JumpRef       string `json:"jumpRef"`
-		}{projectID, rootBindingID, runID, taskID, attemptID, ownerEpoch, jumpRef}
+		}{projectID, rootBindingID, reqRunID, reqTaskID, reqAttemptID, reqOwnerEpoch, reqJumpRef}
 	default:
 		return parsedWindowRequest{}, errBridgeRejected
 	}
@@ -772,5 +1081,14 @@ func parseWindowRequest(raw []byte) (parsedWindowRequest, error) {
 		action:        action,
 		projectID:     projectID,
 		rootBindingID: rootBindingID,
+		mode:          reqMode,
+		sourceKind:    reqSourceKind,
+		templateID:    reqTemplateID,
+		backend:       reqBackend,
+		runID:         reqRunID,
+		taskID:        reqTaskID,
+		attemptID:     reqAttemptID,
+		ownerEpoch:    reqOwnerEpoch,
+		jumpRef:       reqJumpRef,
 	}, nil
 }
