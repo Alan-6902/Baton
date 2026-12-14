@@ -33,7 +33,7 @@ const (
 	devServerEnv      = "FRONTEND_DEVSERVER_URL"
 )
 
-//go:embed ui/index.html ui/app.js ui/app.css ui/onboarding.js ui/team.js ui/flow.js ui/board.js ui/resources.js ui/serena.js ui/takeover.js ui/commands.js
+//go:embed ui/index.html ui/app.js ui/app.css ui/onboarding.js ui/team.js ui/flow.js ui/board.js ui/resources.js ui/serena.js ui/takeover.js ui/knowledge.js ui/sync.js ui/devices.js ui/commands.js
 var windowFiles embed.FS
 
 // windowAssets 是窗口能取的固定清单：内嵌页面资源与 Wails 运行时脚本，其余路径一律不存在。
@@ -49,6 +49,9 @@ var windowAssets = map[string]bool{
 	"/resources.js":     true,
 	"/serena.js":        true,
 	"/takeover.js":      true,
+	"/knowledge.js":     true,
+	"/sync.js":          true,
+	"/devices.js":       true,
 	"/commands.js":      true,
 	"/wails/runtime.js": true,
 }

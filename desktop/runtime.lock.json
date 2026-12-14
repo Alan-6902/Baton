@@ -28,7 +28,13 @@
       "serena.preview",
       "serena.confirm",
       "serena.takeover.preview",
-      "serena.takeover.confirm"
+      "serena.takeover.confirm",
+      "sync.state",
+      "knowledge.preview",
+      "knowledge.confirm",
+      "sync.connect",
+      "sync.action",
+      "devices.action"
     ],
     "bridgeMethod": "main.Bridge.Call"
   },

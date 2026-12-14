@@ -10,10 +10,13 @@ import {
   requestId,
   statusBadge,
 } from './commands.js';
+import { renderDevices } from './devices.js';
 import { renderFlow } from './flow.js';
+import { renderKnowledge } from './knowledge.js';
 import { renderSetup } from './onboarding.js';
 import { renderResources } from './resources.js';
 import { evaluateDemoSerenaPreview, renderSerena, validateDemoSerenaConfirm } from './serena.js';
+import { renderSync } from './sync.js';
 import { evaluateDemoTakeoverPreview, validateDemoTakeoverConfirm } from './takeover.js';
 import { renderTeam } from './team.js';
 
@@ -30,7 +33,59 @@ const VIEWS = Object.freeze([
   { id: 'resources', label: '资源中心' },
   { id: 'board', label: '待办与评审' },
   { id: 'serena', label: 'Serena 管理' },
+  { id: 'knowledge', label: '知识来源' },
+  { id: 'sync', label: '私人同步' },
+  { id: 'devices', label: '设备切换' },
 ]);
+
+/**
+ * 构造无私库默认隔离视图快照（零网络、零凭据、零自动发布）。
+ * @param {{ projectId: string, rootBindingId: string }} project
+ */
+function createDefaultPrivateSyncState(project) {
+  return {
+    project,
+    isolatedDrill: true,
+    connected: false,
+    repo: {
+      repoKey: 'unconfigured',
+      visibility: 'unconfigured',
+      mode: 'receive-only',
+      initialized: false,
+      remoteHeadOid: null,
+      lastValidSnapshotId: null,
+    },
+    keyHandle: { present: false, handleId: null, unlocked: false, storage: 'local-handle-only' },
+    knowledge: { sources: [] },
+    sync: {
+      status: 'disconnected',
+      decrypted: false,
+      applied: false,
+      paused: false,
+      postRestoreRecheckRequired: false,
+      agentConfiguredBySync: false,
+      serenaAdmissionMigrated: false,
+      lastValidSnapshotId: null,
+      interruptedSourceKeys: [],
+      sources: [],
+    },
+    devices: {
+      ownerState: 'uninitialized',
+      remoteProofVerified: false,
+      clientToggleIgnored: true,
+      currentOwnerDeviceId: null,
+      currentOwnerEpoch: 0,
+      thisDeviceId: 'new-mac',
+      thisDeviceRole: 'receiver-only',
+      lostOldDeviceDetected: false,
+      transferInProgress: false,
+      activeWriterCount: 0,
+      realPublishVerified: false,
+      serenaAdmissionMigrated: false,
+      localAuthMigrated: false,
+    },
+  };
+}
 
 /**
  * @param {any} root
@@ -271,6 +326,9 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     takeoverPreview: /** @type {any} */ (null),
     takeoverOutcome: /** @type {any} */ (null),
     takeoverConfirmedTokens: new Set(),
+    privateSyncState: /** @type {any} */ (createDefaultPrivateSyncState(createOfflineRealSnapshot(initialProjects).project)),
+    knowledgePreview: /** @type {any} */ (null),
+    devicePreview: /** @type {any} */ (null),
     reviewBackend: 'local',
     focusOutcome: /** @type {any} */ (null),
     banner: /** @type {any} */ (null),
@@ -353,6 +411,9 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     state.serenaOutcome = null;
     state.takeoverPreview = null;
     state.takeoverOutcome = null;
+    state.knowledgePreview = null;
+    state.devicePreview = null;
+    state.privateSyncState = createDefaultPrivateSyncState(state.snapshot.project);
     clearPendingConfirmations();
     state.focusOutcome = null;
   }
@@ -445,6 +506,28 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     await refreshState();
   }
 
+  async function refreshSyncState() {
+    if (state.mode === 'demo') {
+      renderApp();
+      return;
+    }
+    if (!guardAuthorizedRealAction()) return;
+    const proj = currentProjectRef();
+    const token = state.viewToken;
+    const result = await dispatchAction(
+      'sync.state',
+      { projectId: proj.projectId, rootBindingId: proj.rootBindingId },
+      { bridge, expectedProject: proj, inflight: state.inflight, lockKey: scopedLockKey('sync.state') },
+    );
+    if (!stillCurrent(token, 'real', proj)) return;
+    if (result.ok && result.data) {
+      state.privateSyncState = result.data;
+    } else if (!result.ok && result.code !== 'duplicate-request' && result.code !== 'action-unavailable') {
+      setBanner('warn', result.message);
+    }
+    renderApp();
+  }
+
   const handlers = {
     setSetupStep(/** @type {number} */ nextStep) {
       state.setupStep = nextStep;
@@ -460,6 +543,8 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       renderApp(moveFocus ? `[role="tab"][data-view="${nextView}"]` : undefined);
       if (nextView === 'team' || nextView === 'resources' || nextView === 'board' || nextView === 'serena') {
         await ensureSyncedForCurrentProject();
+      } else if (nextView === 'knowledge' || nextView === 'sync' || nextView === 'devices') {
+        await refreshSyncState();
       }
     },
     async selectProject(/** @type {{ projectId: string, rootBindingId: string, label: string }} */ proj) {
@@ -1159,6 +1244,130 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       }
       renderApp();
     },
+    async previewKnowledge(/** @type {string} */ sourceKey, /** @type {string} */ operation) {
+      if (!guardAuthorizedRealAction()) return;
+      const proj = currentProjectRef();
+      const token = state.viewToken;
+      const result = await dispatchAction(
+        'knowledge.preview',
+        { projectId: proj.projectId, rootBindingId: proj.rootBindingId, sourceKey, operation },
+        { bridge, expectedProject: proj, inflight: state.inflight, lockKey: scopedLockKey('knowledge.preview', sourceKey) },
+      );
+      if (!stillCurrent(token, 'real', proj)) return;
+      if (result.ok && result.data) {
+        state.knowledgePreview = result.data;
+        setBanner('info', result.data.warningNotice);
+      } else if (!result.ok) {
+        setBanner('warn', result.message);
+      }
+      renderApp();
+    },
+    async confirmKnowledge(/** @type {any} */ preview, /** @type {'approve' | 'cancel'} */ decision) {
+      if (!guardAuthorizedRealAction() || !preview) return;
+      const proj = currentProjectRef();
+      const token = state.viewToken;
+      const result = await dispatchAction(
+        'knowledge.confirm',
+        {
+          projectId: proj.projectId,
+          rootBindingId: proj.rootBindingId,
+          sourceKey: preview.sourceKey,
+          operation: preview.operation,
+          previewFingerprint: preview.previewFingerprint,
+          decision,
+        },
+        { bridge, expectedProject: proj, inflight: state.inflight, lockKey: scopedLockKey('knowledge.confirm', preview.sourceKey) },
+      );
+      if (!stillCurrent(token, 'real', proj)) return;
+      state.knowledgePreview = null;
+      if (result.ok && result.data) {
+        setBanner(result.data.outcome === 'applied' ? 'ok' : 'info', result.data.notice);
+        await refreshSyncState();
+      } else if (!result.ok) {
+        setBanner('warn', result.message);
+        renderApp();
+      }
+    },
+    async connectSync(/** @type {string} */ operation, /** @type {{ repoKey?: string, keyHandleId?: string }} */ extra = {}) {
+      if (!guardAuthorizedRealAction()) return;
+      const proj = currentProjectRef();
+      const token = state.viewToken;
+      const payload = Object.assign(
+        { projectId: proj.projectId, rootBindingId: proj.rootBindingId, operation },
+        extra.repoKey ? { repoKey: extra.repoKey } : {},
+        extra.keyHandleId ? { keyHandleId: extra.keyHandleId } : {},
+      );
+      const result = await dispatchAction(
+        'sync.connect',
+        payload,
+        { bridge, expectedProject: proj, inflight: state.inflight, lockKey: scopedLockKey('sync.connect', operation) },
+      );
+      if (!stillCurrent(token, 'real', proj)) return;
+      if (result.ok && result.data) {
+        setBanner('ok', result.data.notice);
+        await refreshSyncState();
+      } else if (!result.ok) {
+        setBanner('warn', result.message);
+        renderApp();
+      }
+    },
+    async runSyncAction(/** @type {string} */ operation, /** @type {{ sourceKey?: string, conflictKey?: string, resolution?: string }} */ extra = {}) {
+      if (!guardAuthorizedRealAction()) return;
+      const proj = currentProjectRef();
+      const token = state.viewToken;
+      const payload = Object.assign(
+        { projectId: proj.projectId, rootBindingId: proj.rootBindingId, operation },
+        extra.sourceKey ? { sourceKey: extra.sourceKey } : {},
+        extra.conflictKey ? { conflictKey: extra.conflictKey } : {},
+        extra.resolution ? { resolution: extra.resolution } : {},
+      );
+      const result = await dispatchAction(
+        'sync.action',
+        payload,
+        { bridge, expectedProject: proj, inflight: state.inflight, lockKey: scopedLockKey('sync.action', `${operation}:${extra.sourceKey || ''}`) },
+      );
+      if (!stillCurrent(token, 'real', proj)) return;
+      if (result.ok && result.data) {
+        setBanner(result.data.outcome === 'conflict' ? 'warn' : 'ok', result.data.notice);
+        await refreshSyncState();
+      } else if (!result.ok) {
+        setBanner('warn', result.message);
+        renderApp();
+      }
+    },
+    async runDeviceAction(/** @type {string} */ operation, /** @type {{ targetDeviceId?: string, previewFingerprint?: string, decision?: string }} */ extra = {}) {
+      if (!guardAuthorizedRealAction()) return;
+      const proj = currentProjectRef();
+      const token = state.viewToken;
+      const payload = Object.assign(
+        { projectId: proj.projectId, rootBindingId: proj.rootBindingId, operation },
+        extra.targetDeviceId ? { targetDeviceId: extra.targetDeviceId } : {},
+        extra.previewFingerprint ? { previewFingerprint: extra.previewFingerprint } : {},
+        extra.decision ? { decision: extra.decision } : {},
+      );
+      const result = await dispatchAction(
+        'devices.action',
+        payload,
+        { bridge, expectedProject: proj, inflight: state.inflight, lockKey: scopedLockKey('devices.action', operation) },
+      );
+      if (!stillCurrent(token, 'real', proj)) return;
+      if (result.ok && result.data) {
+        if (operation === 'preview-transfer') {
+          state.devicePreview = result.data;
+        } else {
+          state.devicePreview = null;
+        }
+        setBanner('info', result.data.notice);
+        await refreshSyncState();
+      } else if (!result.ok) {
+        setBanner('warn', result.message);
+        renderApp();
+      }
+    },
+    async recheckEnvAfterRestore() {
+      await handlers.checkProject();
+      await refreshSyncState();
+    },
   };
 
   function handleTabKeydown(/** @type {any} */ event, /** @type {number} */ index) {
@@ -1268,6 +1477,49 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         break;
       case 'serena':
         renderSerena(mainRegion, state, handlers);
+        break;
+      case 'knowledge':
+        renderKnowledge({
+          doc,
+          connected: state.privateSyncState.connected,
+          sources: state.privateSyncState.knowledge?.sources ?? [],
+          preview: state.knowledgePreview,
+          busy: state.isBusy('sync.state') || state.isBusy('knowledge.preview') || state.isBusy('knowledge.confirm'),
+          disabled: !state.hasAuthorizedProject && state.mode === 'real',
+          handlers: {
+            onPreview: (/** @type {string} */ sk, /** @type {string} */ op) => void handlers.previewKnowledge(sk, op),
+            onConfirm: (/** @type {any} */ p, /** @type {'approve' | 'cancel'} */ d) => void handlers.confirmKnowledge(p, d),
+          },
+        }, mainRegion);
+        break;
+      case 'sync':
+        renderSync({
+          doc,
+          connected: state.privateSyncState.connected,
+          repo: state.privateSyncState.repo,
+          keyHandle: state.privateSyncState.keyHandle,
+          sync: state.privateSyncState.sync,
+          busy: state.isBusy('sync.state') || state.isBusy('sync.connect') || state.isBusy('sync.action') || state.isBusy('project.check'),
+          disabled: !state.hasAuthorizedProject && state.mode === 'real',
+          handlers: {
+            onConnect: (/** @type {string} */ op, /** @type {any} */ extra) => void handlers.connectSync(op, extra),
+            onSyncAction: (/** @type {string} */ op, /** @type {any} */ extra) => void handlers.runSyncAction(op, extra),
+            onRecheckEnv: () => void handlers.recheckEnvAfterRestore(),
+          },
+        }, mainRegion);
+        break;
+      case 'devices':
+        renderDevices({
+          doc,
+          project: snap.project,
+          devices: state.privateSyncState.devices,
+          preview: state.devicePreview,
+          busy: state.isBusy('sync.state') || state.isBusy('devices.action'),
+          disabled: !state.hasAuthorizedProject && state.mode === 'real',
+          handlers: {
+            onDeviceAction: (/** @type {string} */ op, /** @type {any} */ extra) => void handlers.runDeviceAction(op, extra),
+          },
+        }, mainRegion);
         break;
       default:
         renderSetup(mainRegion, state, handlers);

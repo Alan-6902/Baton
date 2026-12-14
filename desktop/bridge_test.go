@@ -1091,3 +1091,190 @@ func TestActionScope(t *testing.T) {
 		}
 	})
 }
+
+func TestPrivateSetupBridgeScope(t *testing.T) {
+	t.Run("窗口请求拒绝未登记动作与携带密码口令字段", func(t *testing.T) {
+		home := filepath.Join("/tmp", "bt-priv-rej-"+newRequestID()[:8])
+		bridge := &Bridge{runtime: serviceRuntime{home: home, node: "/nonexistent/node", entry: "/nonexistent/service.js"}}
+		fp := strings.Repeat("a", 64)
+		rejected := []string{
+			`{"version":1,"requestId":"` + newRequestID() + `","action":"sync.push","params":{"projectId":"proj-1","rootBindingId":"root-1"}}`,
+			`{"version":1,"requestId":"` + newRequestID() + `","action":"knowledge.delete","params":{"projectId":"proj-1","rootBindingId":"root-1"}}`,
+			`{"version":1,"requestId":"` + newRequestID() + `","action":"sync.connect","params":{"projectId":"proj-1","rootBindingId":"root-1","operation":"unlock-with-handle","keyHandleId":"h1","password":"secret-password"}}`,
+			`{"version":1,"requestId":"` + newRequestID() + `","action":"sync.connect","params":{"projectId":"proj-1","rootBindingId":"root-1","operation":"unlock-with-handle","passphrase":"secret-passphrase"}}`,
+			`{"version":1,"requestId":"` + newRequestID() + `","action":"sync.connect","params":{"projectId":"proj-1","rootBindingId":"root-1","operation":"connect-receive-only","repoKey":"https://user:pass@github.com/o/r"}}`,
+			`{"version":1,"requestId":"` + newRequestID() + `","action":"devices.action","params":{"projectId":"proj-1","rootBindingId":"root-1","operation":"confirm-transfer","previewFingerprint":"` + fp + `","decision":"approve","token":"ghp_secret"}}`,
+		}
+		for _, raw := range rejected {
+			reply, err := bridge.Call([]byte(raw))
+			if !errors.Is(err, errBridgeRejected) || reply != nil {
+				t.Errorf("非法窗口请求应被拦截 %.80q，实际 reply=%q err=%v", raw, reply, err)
+			}
+		}
+	})
+
+	t.Run("六类新动作白名单放行合法最小投影并拦截密码路径与伪权限泄露", func(t *testing.T) {
+		scenario := "valid-state"
+		rt := startMockActionServer(t, func(req map[string]any) map[string]any {
+			id, _ := req["requestId"].(string)
+			proj := map[string]any{"projectId": "proj-1", "rootBindingId": "root-1"}
+			switch scenario {
+			case "valid-state":
+				return map[string]any{
+					"version": 1, "requestId": id, "ok": true,
+					"data": map[string]any{
+						"project":       proj,
+						"isolatedDrill": true,
+						"connected":     true,
+						"repo": map[string]any{
+							"repoKey":             "isolated/repo",
+							"visibility":          "private",
+							"mode":                "receive-only",
+							"initialized":         true,
+							"remoteHeadOid":       strings.Repeat("b", 40),
+							"lastValidSnapshotId": "snap-1",
+						},
+						"keyHandle": map[string]any{
+							"present":  true,
+							"handleId": "handle-1",
+							"unlocked": false,
+							"storage":  "local-handle-only",
+						},
+						"knowledge": map[string]any{"sources": []any{}},
+						"sync": map[string]any{
+							"status":                     "staged-locked",
+							"decrypted":                  false,
+							"applied":                    false,
+							"paused":                     false,
+							"postRestoreRecheckRequired": false,
+							"agentConfiguredBySync":      false,
+							"serenaAdmissionMigrated":    false,
+							"lastValidSnapshotId":        "snap-1",
+							"interruptedSourceKeys":      []any{},
+							"sources":                    []any{},
+						},
+						"devices": map[string]any{
+							"ownerState":              "active",
+							"remoteProofVerified":     false,
+							"clientToggleIgnored":     true,
+							"currentOwnerDeviceId":    "old-mac",
+							"currentOwnerEpoch":       1,
+							"thisDeviceId":            "new-mac",
+							"thisDeviceRole":          "receiver-only",
+							"lostOldDeviceDetected":   false,
+							"transferInProgress":      false,
+							"activeWriterCount":       1,
+							"realPublishVerified":     false,
+							"serenaAdmissionMigrated": false,
+							"localAuthMigrated":       false,
+						},
+					},
+				}
+			case "leak-password-in-connect":
+				return map[string]any{
+					"version": 1, "requestId": id, "ok": true,
+					"data": map[string]any{
+						"project":             proj,
+						"operation":           "unlock-with-handle",
+						"mode":                "receive-only",
+						"connected":           true,
+						"decrypted":           true,
+						"applied":             false,
+						"realPublishVerified": false,
+						"reasonCode":          "ok",
+						"notice":              "ok",
+						"password":            "LEAKED_PW",
+					},
+				}
+			case "spoof-applied-while-locked":
+				return map[string]any{
+					"version": 1, "requestId": id, "ok": true,
+					"data": map[string]any{
+						"project":                    proj,
+						"operation":                  "restore",
+						"outcome":                    "applied",
+						"decrypted":                  false,
+						"applied":                    true,
+						"postRestoreRecheckRequired": false,
+						"agentConfiguredBySync":      false,
+						"serenaAdmissionMigrated":    false,
+						"reasonCode":                 "ok",
+						"notice":                     "ok",
+					},
+				}
+			case "spoof-real-publish-enabled":
+				return map[string]any{
+					"version": 1, "requestId": id, "ok": true,
+					"data": map[string]any{
+						"project":                   proj,
+						"operation":                 "preview-transfer",
+						"ownerState":                "active",
+						"remoteProofVerified":       true,
+						"realPublishVerified":       true,
+						"transferInProgress":        false,
+						"lostOldDeviceHandled":      false,
+						"localDiffCount":            0,
+						"willAutoPublishLocalDiffs": false,
+						"serenaAdmissionMigrated":   false,
+						"localAuthMigrated":         false,
+						"outcome":                   "previewed",
+						"reasonCode":                "ok",
+						"notice":                    "ok",
+					},
+				}
+			default:
+				return map[string]any{
+					"version": 1, "requestId": id, "ok": true,
+					"data": map[string]any{
+						"project":             proj,
+						"operation":           "connect-receive-only",
+						"mode":                "receive-only",
+						"connected":           true,
+						"decrypted":           false,
+						"applied":             false,
+						"realPublishVerified": false,
+						"reasonCode":          "connected-receive-only",
+						"notice":              "已仅接收连接",
+					},
+				}
+			}
+		})
+		bridge := &Bridge{runtime: rt}
+		t.Cleanup(func() { _ = bridge.ServiceShutdown() })
+
+		// 合法 sync.state 放行
+		stateReq := []byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"sync.state","params":{"projectId":"proj-1","rootBindingId":"root-1"}}`)
+		reply, err := bridge.Call(stateReq)
+		if err != nil || !strings.Contains(string(reply), `"local-handle-only"`) {
+			t.Fatalf("合法 sync.state 应放行，实际 reply=%q err=%v", reply, err)
+		}
+
+		// 合法 sync.connect 放行
+		scenario = "valid-connect"
+		connectReq := []byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"sync.connect","params":{"projectId":"proj-1","rootBindingId":"root-1","operation":"connect-receive-only","repoKey":"isolated/repo"}}`)
+		if reply, err := bridge.Call(connectReq); err != nil || !strings.Contains(string(reply), `"receive-only"`) {
+			t.Fatalf("合法 sync.connect 应放行，实际 reply=%q err=%v", reply, err)
+		}
+
+		// 服务端夹带密码字段拦截
+		scenario = "leak-password-in-connect"
+		unlockReq := []byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"sync.connect","params":{"projectId":"proj-1","rootBindingId":"root-1","operation":"unlock-with-handle","keyHandleId":"handle-1"}}`)
+		if reply, err := bridge.Call(unlockReq); !errors.Is(err, errServiceUnavailable) || reply != nil {
+			t.Fatalf("含 password 泄露回包应拦截，实际 reply=%q err=%v", reply, err)
+		}
+
+		// 服务端未解密宣称已应用拦截
+		scenario = "spoof-applied-while-locked"
+		restoreReq := []byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"sync.action","params":{"projectId":"proj-1","rootBindingId":"root-1","operation":"restore"}}`)
+		if reply, err := bridge.Call(restoreReq); !errors.Is(err, errServiceUnavailable) || reply != nil {
+			t.Fatalf("未解密宣称已应用回包应拦截，实际 reply=%q err=%v", reply, err)
+		}
+
+		// 服务端伪造真实发布已验证拦截
+		scenario = "spoof-real-publish-enabled"
+		devReq := []byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"devices.action","params":{"projectId":"proj-1","rootBindingId":"root-1","operation":"preview-transfer","targetDeviceId":"new-mac"}}`)
+		if reply, err := bridge.Call(devReq); !errors.Is(err, errServiceUnavailable) || reply != nil {
+			t.Fatalf("伪造 realPublishVerified=true 回包应拦截，实际 reply=%q err=%v", reply, err)
+		}
+	})
+}

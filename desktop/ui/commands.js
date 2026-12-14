@@ -17,6 +17,12 @@ export const ALLOWED_ACTIONS = Object.freeze([
   'serena.confirm',
   'serena.takeover.preview',
   'serena.takeover.confirm',
+  'sync.state',
+  'knowledge.preview',
+  'knowledge.confirm',
+  'sync.connect',
+  'sync.action',
+  'devices.action',
 ]);
 
 const ALLOWED_ACTION_SET = new Set(ALLOWED_ACTIONS);
@@ -24,6 +30,39 @@ const FLOW_DISABLED_PREFIX = /^(?:flow|stage)\./;
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const HEX64_PATTERN = /^[0-9a-f]{64}$/;
 const SERENA_NAME_PATTERN = /(^|[-_])serena([-_]|$)/i;
+const SOURCE_KEY_PATTERN = /^(?:personal-memory|project-memory|obsidian|magpie-memory|portable-config):[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SAFE_REPO_KEY_PATTERN = /^(?:unconfigured|[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/[A-Za-z0-9][A-Za-z0-9._-]{0,63})$/;
+const CONFLICT_KEY_PATTERN = /^(?:personal-memory|project-memory|obsidian|magpie-memory|portable-config):[A-Za-z0-9][A-Za-z0-9._-]{0,127}:[A-Za-z0-9._/-]{1,256}$/;
+const OID40_PATTERN = /^[0-9a-f]{40}$/;
+const FORBIDDEN_SECRET_KEY_PATTERN = /(password|passphrase|secret|token|credential|apikey|privatekey|cookie|authorization)/i;
+const URL_CREDENTIAL_PATTERN = /:\/\/[^/\s:@]+:[^/\s@]+@/i;
+const ALLOWED_KNOWLEDGE_SOURCES = new Set([
+  'personal-memory', 'project-memory', 'obsidian', 'magpie-memory', 'portable-config',
+]);
+const ALLOWED_KNOWLEDGE_OPS = new Set(['scope-preview', 'bind-preview']);
+const ALLOWED_KNOWLEDGE_BIND_STATUS = new Set([
+  'bound', 'unbound', 'ambiguous', 'identity-changed', 'sync-overlap', 'unsafe-destination',
+]);
+const ALLOWED_SYNC_CONNECT_OPS = new Set(['connect-receive-only', 'unlock-with-handle', 'disconnect']);
+const ALLOWED_SYNC_RUNTIME_OPS = new Set(['restore', 'retry-source', 'resolve-conflict', 'pause', 'resume']);
+const ALLOWED_SYNC_RESOLUTIONS = new Set(['keep-local', 'accept-remote-copy', 'confirm-remote-delete']);
+const ALLOWED_DEVICE_OPS = new Set([
+  'preview-transfer', 'confirm-transfer', 'revoke-lost-device', 'suspend-publishing',
+]);
+const ALLOWED_SYNC_OVERALL_STATES = new Set([
+  'idle', 'disconnected', 'staged-locked', 'staged-awaiting-binding', 'restored', 'conflict', 'interrupted', 'decryption-failed',
+]);
+const ALLOWED_SYNC_SOURCE_STATES = new Set([
+  'applied', 'applied-with-conflicts', 'staged-awaiting-binding', 'blocked-identity-changed', 'interrupted', 'failed',
+]);
+const ALLOWED_SYNC_CONFLICT_REASONS = new Set([
+  'both-modified', 'remote-deleted', 'local-deleted-remote-modified', 'path-collision',
+]);
+const ALLOWED_OWNER_STATES = new Set(['uninitialized', 'active', 'transferring', 'suspended', 'unknown']);
+const ALLOWED_DEVICE_ROLES = new Set(['receiver-only', 'verified-publisher', 'revoked-stale']);
+const ALLOWED_KNOWLEDGE_CONFIRM_OUTCOMES = new Set(['applied', 'cancelled', 'rejected']);
+const ALLOWED_SYNC_ACTION_OUTCOMES = new Set(['applied', 'staged', 'conflict', 'blocked', 'paused', 'resumed', 'rejected']);
+const ALLOWED_DEVICE_ACTION_OUTCOMES = new Set(['previewed', 'applied', 'cancelled', 'blocked', 'rejected']);
 const ALLOWED_MODES = new Set(['real', 'demo']);
 const ALLOWED_SOURCES = new Set(['package', 'local']);
 const ALLOWED_RESOURCE_KINDS = new Set(['mcp', 'skill']);
@@ -124,6 +163,12 @@ export const ERROR_MESSAGES = Object.freeze({
   'real-management-disabled': '缺少获准独立管理核心与运行时发布物，真实管理未启用。',
   cancelled: '已取消确认，未发生任何变更。',
   'invalid-root': '目标项目根不符合规范或包含软链，已安全拒绝。',
+  'secret-input-forbidden': '禁止在前端请求、URL 或状态中传递密码、口令或凭据，请改用本机密钥句柄。',
+  'decryption-required': '尚未通过本机密钥句柄完成解密认证，禁止应用任何同步内容。',
+  'preview-required': '请先完成范围、绑定或交接预览，再进行显式确认。',
+  'transfer-in-progress': '当前处于发布权转移中，请先核实旧设备撤销结果。',
+  'remote-proof-required': '缺少远端独占证明，不可启用发布权限。',
+  'recheck-required': '同步完成后请重新执行环境检查，同步成功不代表 Agent 已配置。',
 });
 
 export const STATUS_META = Object.freeze({
@@ -219,6 +264,56 @@ export function hasOwnKey(obj, key) {
 }
 
 /**
+ * 递归阻断任何密码/口令/凭据键名或含 URL 凭据的输入载荷。
+ * @param {unknown} node
+ * @param {number} depth
+ * @returns {boolean}
+ */
+function containsForbiddenSecretInput(node, depth) {
+  if (depth > 12 || node === null || node === undefined) return false;
+  if (typeof node === 'string') {
+    return URL_CREDENTIAL_PATTERN.test(node);
+  }
+  if (Array.isArray(node)) {
+    return node.some(item => containsForbiddenSecretInput(item, depth + 1));
+  }
+  if (typeof node === 'object') {
+    for (const key of Object.keys(/** @type {Record<string, unknown>} */ (node))) {
+      if (FORBIDDEN_SECRET_KEY_PATTERN.test(key)) return true;
+      if (containsForbiddenSecretInput(/** @type {Record<string, unknown>} */ (node)[key], depth + 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * 递归阻断回包中任何密码/口令/凭据键名或本机用户绝对路径泄露。
+ * @param {unknown} node
+ * @param {number} depth
+ * @returns {boolean}
+ */
+function containsForbiddenSecretOrPath(node, depth) {
+  if (depth > 12 || node === null || node === undefined) return false;
+  if (typeof node === 'string') {
+    return node.includes('/Users/') || URL_CREDENTIAL_PATTERN.test(node);
+  }
+  if (Array.isArray(node)) {
+    return node.some(item => containsForbiddenSecretOrPath(item, depth + 1));
+  }
+  if (typeof node === 'object') {
+    for (const key of Object.keys(/** @type {Record<string, unknown>} */ (node))) {
+      if (FORBIDDEN_SECRET_KEY_PATTERN.test(key)) return true;
+      if (containsForbiddenSecretOrPath(/** @type {Record<string, unknown>} */ (node)[key], depth + 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
  * @param {string} code
  * @returns {string}
  */
@@ -286,6 +381,9 @@ export function validateActionRef(action, ref) {
 
   const projectId = input.projectId;
   const rootBindingId = input.rootBindingId;
+  if (containsForbiddenSecretInput(input, 0)) {
+    return { ok: false, code: 'secret-input-forbidden' };
+  }
   if (!validId(projectId) || !validId(rootBindingId)) return { ok: false, code: 'bridge-rejected' };
 
   switch (action) {
@@ -454,6 +552,121 @@ export function validateActionRef(action, ref) {
           acknowledgedChecks: [...input.acknowledgedChecks],
         },
       };
+    }
+    case 'sync.state': {
+      if (!hasOnlyKeys(input, ['projectId', 'rootBindingId'])) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      return { ok: true, projectId, rootBindingId, params: { projectId, rootBindingId } };
+    }
+    case 'knowledge.preview': {
+      if (!hasOnlyKeys(input, ['projectId', 'rootBindingId', 'sourceKey', 'operation'])
+        || typeof input.sourceKey !== 'string' || !SOURCE_KEY_PATTERN.test(input.sourceKey)
+        || typeof input.operation !== 'string' || !ALLOWED_KNOWLEDGE_OPS.has(input.operation)) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      return {
+        ok: true,
+        projectId,
+        rootBindingId,
+        params: {
+          projectId,
+          rootBindingId,
+          sourceKey: input.sourceKey,
+          operation: input.operation,
+        },
+      };
+    }
+    case 'knowledge.confirm': {
+      if (!hasOnlyKeys(input, ['projectId', 'rootBindingId', 'sourceKey', 'operation', 'previewFingerprint', 'decision'], ['selectedCandidateId'])
+        || typeof input.sourceKey !== 'string' || !SOURCE_KEY_PATTERN.test(input.sourceKey)
+        || typeof input.operation !== 'string' || !ALLOWED_KNOWLEDGE_OPS.has(input.operation)
+        || !validHex64(input.previewFingerprint)
+        || typeof input.decision !== 'string' || !ALLOWED_SERENA_DECISIONS.has(input.decision)) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      if (input.selectedCandidateId !== undefined && !validId(input.selectedCandidateId)) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      const params = Object.assign(
+        {
+          projectId,
+          rootBindingId,
+          sourceKey: input.sourceKey,
+          operation: input.operation,
+          previewFingerprint: input.previewFingerprint,
+          decision: input.decision,
+        },
+        input.selectedCandidateId !== undefined ? { selectedCandidateId: input.selectedCandidateId } : {},
+      );
+      return { ok: true, projectId, rootBindingId, params };
+    }
+    case 'sync.connect': {
+      if (!hasOnlyKeys(input, ['projectId', 'rootBindingId', 'operation'], ['repoKey', 'keyHandleId'])
+        || typeof input.operation !== 'string' || !ALLOWED_SYNC_CONNECT_OPS.has(input.operation)) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      if (input.repoKey !== undefined && (typeof input.repoKey !== 'string' || !SAFE_REPO_KEY_PATTERN.test(input.repoKey))) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      if (input.keyHandleId !== undefined && !validId(input.keyHandleId)) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      const params = Object.assign(
+        { projectId, rootBindingId, operation: input.operation },
+        input.repoKey !== undefined ? { repoKey: input.repoKey } : {},
+        input.keyHandleId !== undefined ? { keyHandleId: input.keyHandleId } : {},
+      );
+      return { ok: true, projectId, rootBindingId, params };
+    }
+    case 'sync.action': {
+      if (!hasOnlyKeys(input, ['projectId', 'rootBindingId', 'operation'], ['sourceKey', 'conflictKey', 'resolution'])
+        || typeof input.operation !== 'string' || !ALLOWED_SYNC_RUNTIME_OPS.has(input.operation)) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      if (input.sourceKey !== undefined && (typeof input.sourceKey !== 'string' || !SOURCE_KEY_PATTERN.test(input.sourceKey))) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      if (input.conflictKey !== undefined && (
+        typeof input.conflictKey !== 'string'
+        || !CONFLICT_KEY_PATTERN.test(input.conflictKey)
+        || input.conflictKey.includes('..')
+        || input.conflictKey.includes('\\')
+      )) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      if (input.resolution !== undefined && (typeof input.resolution !== 'string' || !ALLOWED_SYNC_RESOLUTIONS.has(input.resolution))) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      const params = Object.assign(
+        { projectId, rootBindingId, operation: input.operation },
+        input.sourceKey !== undefined ? { sourceKey: input.sourceKey } : {},
+        input.conflictKey !== undefined ? { conflictKey: input.conflictKey } : {},
+        input.resolution !== undefined ? { resolution: input.resolution } : {},
+      );
+      return { ok: true, projectId, rootBindingId, params };
+    }
+    case 'devices.action': {
+      if (!hasOnlyKeys(input, ['projectId', 'rootBindingId', 'operation'], ['targetDeviceId', 'previewFingerprint', 'decision'])
+        || typeof input.operation !== 'string' || !ALLOWED_DEVICE_OPS.has(input.operation)) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      if (input.targetDeviceId !== undefined && !validId(input.targetDeviceId)) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      if (input.previewFingerprint !== undefined && !validHex64(input.previewFingerprint)) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      if (input.decision !== undefined && (typeof input.decision !== 'string' || !ALLOWED_SERENA_DECISIONS.has(input.decision))) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      const params = Object.assign(
+        { projectId, rootBindingId, operation: input.operation },
+        input.targetDeviceId !== undefined ? { targetDeviceId: input.targetDeviceId } : {},
+        input.previewFingerprint !== undefined ? { previewFingerprint: input.previewFingerprint } : {},
+        input.decision !== undefined ? { decision: input.decision } : {},
+      );
+      return { ok: true, projectId, rootBindingId, params };
     }
     default:
       return { ok: false, code: 'bridge-rejected' };
@@ -718,6 +931,124 @@ function verifyActionReplyData(action, params, data) {
         && (params.decision === 'cancel'
           ? (data.outcome === 'cancelled' && data.reasonCode === 'cancelled' && data.desiredStatePreserved === true && data.singleOwnerInvariantHeld === true && data.dualResumeDetected === false)
           : (data.outcome !== 'drill-validated' || (data.desiredStatePreserved === true && data.singleOwnerInvariantHeld === true && data.dualResumeDetected === false && data.reasonCode === 'isolated-drill-only')));
+    case 'sync.state': {
+      if (containsForbiddenSecretOrPath(data, 0)) return false;
+      if (!hasOnlyKeys(data, ['project', 'isolatedDrill', 'connected', 'repo', 'keyHandle', 'knowledge', 'sync', 'devices'])
+        || data.isolatedDrill !== true
+        || typeof data.connected !== 'boolean') {
+        return false;
+      }
+      const r = data.repo;
+      const kh = data.keyHandle;
+      const kn = data.knowledge;
+      const sy = data.sync;
+      const dv = data.devices;
+      if (!r || typeof r !== 'object' || !hasOnlyKeys(r, ['repoKey', 'visibility', 'mode', 'initialized', 'remoteHeadOid', 'lastValidSnapshotId'])
+        || typeof r.repoKey !== 'string' || !SAFE_REPO_KEY_PATTERN.test(r.repoKey)
+        || (r.remoteHeadOid !== null && (typeof r.remoteHeadOid !== 'string' || !OID40_PATTERN.test(r.remoteHeadOid)))
+        || (r.lastValidSnapshotId !== null && !validId(r.lastValidSnapshotId))) {
+        return false;
+      }
+      if (!kh || typeof kh !== 'object' || !hasOnlyKeys(kh, ['present', 'handleId', 'unlocked', 'storage'])
+        || typeof kh.present !== 'boolean' || typeof kh.unlocked !== 'boolean'
+        || kh.storage !== 'local-handle-only'
+        || (kh.handleId !== null && !validId(kh.handleId))) {
+        return false;
+      }
+      if (!kn || typeof kn !== 'object' || !hasOnlyKeys(kn, ['sources']) || !Array.isArray(kn.sources)) {
+        return false;
+      }
+      if (!kn.sources.every((/** @type {any} */ ks) => (
+        ks && typeof ks === 'object'
+        && hasOnlyKeys(ks, ['sourceKey', 'source', 'logicalId', 'status', 'bindingStatus', 'bindingLabel', 'entryCount'], ['blockedReason', 'previewFingerprint'])
+        && typeof ks.sourceKey === 'string' && SOURCE_KEY_PATTERN.test(ks.sourceKey)
+        && ALLOWED_KNOWLEDGE_SOURCES.has(ks.source)
+        && validId(ks.logicalId)
+        && (ks.status === 'ready' || ks.status === 'blocked' || ks.status === 'unconfigured')
+        && ALLOWED_KNOWLEDGE_BIND_STATUS.has(ks.bindingStatus)
+        && (ks.bindingLabel === null || (typeof ks.bindingLabel === 'string' && !ks.bindingLabel.includes('/Users/')))
+        && Number.isSafeInteger(ks.entryCount) && ks.entryCount >= 0
+      ))) {
+        return false;
+      }
+      if (!sy || typeof sy !== 'object'
+        || !hasOnlyKeys(sy, ['status', 'decrypted', 'applied', 'paused', 'postRestoreRecheckRequired', 'agentConfiguredBySync', 'serenaAdmissionMigrated', 'lastValidSnapshotId', 'interruptedSourceKeys', 'sources'])
+        || !ALLOWED_SYNC_OVERALL_STATES.has(sy.status)
+        || typeof sy.decrypted !== 'boolean' || typeof sy.applied !== 'boolean'
+        || (!sy.decrypted && sy.applied)
+        || sy.agentConfiguredBySync !== false || sy.serenaAdmissionMigrated !== false
+        || !Array.isArray(sy.sources)) {
+        return false;
+      }
+      if (!dv || typeof dv !== 'object'
+        || !hasOnlyKeys(dv, ['ownerState', 'remoteProofVerified', 'clientToggleIgnored', 'currentOwnerDeviceId', 'currentOwnerEpoch', 'thisDeviceId', 'thisDeviceRole', 'lostOldDeviceDetected', 'transferInProgress', 'activeWriterCount', 'realPublishVerified', 'serenaAdmissionMigrated', 'localAuthMigrated'])
+        || !ALLOWED_OWNER_STATES.has(dv.ownerState)
+        || typeof dv.remoteProofVerified !== 'boolean'
+        || dv.clientToggleIgnored !== true
+        || !ALLOWED_DEVICE_ROLES.has(dv.thisDeviceRole)
+        || (!dv.remoteProofVerified && dv.thisDeviceRole === 'verified-publisher')
+        || dv.realPublishVerified !== false
+        || dv.serenaAdmissionMigrated !== false
+        || dv.localAuthMigrated !== false) {
+        return false;
+      }
+      return sy.sources.every((/** @type {any} */ s) => (
+        s && typeof s === 'object'
+        && ALLOWED_KNOWLEDGE_SOURCES.has(s.source)
+        && ALLOWED_SYNC_SOURCE_STATES.has(s.status)
+        && Array.isArray(s.conflicts)
+        && s.conflicts.every((/** @type {any} */ c) => (
+          c && typeof c === 'object' && ALLOWED_SYNC_CONFLICT_REASONS.has(c.reason) && c.localPreserved === true
+        ))
+      ));
+    }
+    case 'knowledge.preview':
+      return !containsForbiddenSecretOrPath(data, 0)
+        && hasOnlyKeys(data, ['project', 'sourceKey', 'source', 'logicalId', 'operation', 'previewFingerprint', 'confirmable', 'entryCount', 'bindingStatus', 'candidateLabels', 'warningNotice'], ['blockedReason'])
+        && data.sourceKey === params.sourceKey
+        && data.operation === params.operation
+        && ALLOWED_KNOWLEDGE_SOURCES.has(data.source)
+        && ALLOWED_KNOWLEDGE_BIND_STATUS.has(data.bindingStatus)
+        && validHex64(data.previewFingerprint)
+        && typeof data.confirmable === 'boolean'
+        && (!data.blockedReason || data.confirmable === false)
+        && Array.isArray(data.candidateLabels);
+    case 'knowledge.confirm':
+      return !containsForbiddenSecretOrPath(data, 0)
+        && hasOnlyKeys(data, ['project', 'sourceKey', 'operation', 'previewFingerprint', 'outcome', 'reasonCode', 'notice'])
+        && data.sourceKey === params.sourceKey
+        && data.operation === params.operation
+        && data.previewFingerprint === params.previewFingerprint
+        && ALLOWED_KNOWLEDGE_CONFIRM_OUTCOMES.has(data.outcome);
+    case 'sync.connect':
+      return !containsForbiddenSecretOrPath(data, 0)
+        && hasOnlyKeys(data, ['project', 'operation', 'mode', 'connected', 'decrypted', 'applied', 'realPublishVerified', 'reasonCode', 'notice'])
+        && data.operation === params.operation
+        && data.mode === 'receive-only'
+        && typeof data.connected === 'boolean'
+        && typeof data.decrypted === 'boolean'
+        && data.applied === false
+        && data.realPublishVerified === false;
+    case 'sync.action':
+      return !containsForbiddenSecretOrPath(data, 0)
+        && hasOnlyKeys(data, ['project', 'operation', 'outcome', 'decrypted', 'applied', 'postRestoreRecheckRequired', 'agentConfiguredBySync', 'serenaAdmissionMigrated', 'reasonCode', 'notice'], ['sourceKey'])
+        && data.operation === params.operation
+        && ALLOWED_SYNC_ACTION_OUTCOMES.has(data.outcome)
+        && typeof data.decrypted === 'boolean'
+        && typeof data.applied === 'boolean'
+        && (data.decrypted || data.applied === false)
+        && data.agentConfiguredBySync === false
+        && data.serenaAdmissionMigrated === false;
+    case 'devices.action':
+      return !containsForbiddenSecretOrPath(data, 0)
+        && hasOnlyKeys(data, ['project', 'operation', 'ownerState', 'remoteProofVerified', 'realPublishVerified', 'transferInProgress', 'lostOldDeviceHandled', 'localDiffCount', 'willAutoPublishLocalDiffs', 'serenaAdmissionMigrated', 'localAuthMigrated', 'outcome', 'reasonCode', 'notice'], ['previewFingerprint'])
+        && data.operation === params.operation
+        && ALLOWED_OWNER_STATES.has(data.ownerState)
+        && ALLOWED_DEVICE_ACTION_OUTCOMES.has(data.outcome)
+        && data.realPublishVerified === false
+        && data.willAutoPublishLocalDiffs === false
+        && data.serenaAdmissionMigrated === false
+        && data.localAuthMigrated === false;
     default:
       return false;
   }

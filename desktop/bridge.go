@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -46,6 +47,12 @@ const (
 	actionSerenaConfirm   = "serena.confirm"
 	actionTakeoverPreview = "serena.takeover.preview"
 	actionTakeoverConfirm = "serena.takeover.confirm"
+	actionSyncState       = "sync.state"
+	actionKnowledgePrev   = "knowledge.preview"
+	actionKnowledgeConf   = "knowledge.confirm"
+	actionSyncConnect     = "sync.connect"
+	actionSyncAction      = "sync.action"
+	actionDevicesAction   = "devices.action"
 	privateDirMode        = 0o700
 	privateFileMode       = 0o600
 	ioTimeout             = 5 * time.Second
@@ -70,6 +77,11 @@ var (
 	idPattern          = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 	fingerprintPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	serenaNamePattern  = regexp.MustCompile(`(?i)(^|[-_])serena([-_]|$)`)
+	sourceKeyPattern   = regexp.MustCompile(`^(?:personal-memory|project-memory|obsidian|magpie-memory|portable-config):[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	safeRepoKeyPattern = regexp.MustCompile(`^(?:unconfigured|[A-Za-z0-9][A-Za-z0-9._-]{0,63}/[A-Za-z0-9][A-Za-z0-9._-]{0,63})$`)
+	conflictKeyPattern = regexp.MustCompile(`^(?:personal-memory|project-memory|obsidian|magpie-memory|portable-config):[A-Za-z0-9][A-Za-z0-9._-]{0,127}:[A-Za-z0-9._/-]{1,256}$`)
+	oid40Pattern       = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	secretKeyPattern   = regexp.MustCompile(`(?i)(password|passphrase|secret|token|credential|apikey|privatekey|cookie|authorization)`)
 
 	allowedActions = []string{
 		actionHealth,
@@ -85,6 +97,12 @@ var (
 		actionSerenaConfirm,
 		actionTakeoverPreview,
 		actionTakeoverConfirm,
+		actionSyncState,
+		actionKnowledgePrev,
+		actionKnowledgeConf,
+		actionSyncConnect,
+		actionSyncAction,
+		actionDevicesAction,
 	}
 
 	allowedModes         = map[string]bool{"real": true, "demo": true}
@@ -106,6 +124,23 @@ var (
 	allowedSerenaHostManages    = map[string]bool{"project-file": true, "external-hook": true}
 	allowedSerenaHostActions    = map[string]bool{"set-http": true, "remove-serena": true, "no-change": true, "external-hook-managed": true, "blocked": true}
 	allowedSerenaHosts          = map[string]bool{"claude": true, "cursor": true, "codex": true, "kiro": true, "pi": true, "agy": true}
+	allowedKnowledgeSources     = map[string]bool{"personal-memory": true, "project-memory": true, "obsidian": true, "magpie-memory": true, "portable-config": true}
+	allowedKnowledgeOps         = map[string]bool{"scope-preview": true, "bind-preview": true}
+	allowedKnowledgeBindStatus  = map[string]bool{"bound": true, "unbound": true, "ambiguous": true, "identity-changed": true, "sync-overlap": true, "unsafe-destination": true}
+	allowedSyncConnectOps       = map[string]bool{"connect-receive-only": true, "unlock-with-handle": true, "disconnect": true}
+	allowedSyncRuntimeOps       = map[string]bool{"restore": true, "retry-source": true, "resolve-conflict": true, "pause": true, "resume": true}
+	allowedSyncResolutions      = map[string]bool{"keep-local": true, "accept-remote-copy": true, "confirm-remote-delete": true}
+	allowedDeviceHandoffOps     = map[string]bool{"preview-transfer": true, "confirm-transfer": true, "revoke-lost-device": true, "suspend-publishing": true}
+	allowedSyncVisibilities     = map[string]bool{"private": true, "public": true, "unconfigured": true}
+	allowedSyncModes            = map[string]bool{"receive-only": true, "isolated-publish-drill": true}
+	allowedSyncOverallStates    = map[string]bool{"idle": true, "disconnected": true, "staged-locked": true, "staged-awaiting-binding": true, "restored": true, "conflict": true, "interrupted": true, "decryption-failed": true}
+	allowedSyncSourceStates     = map[string]bool{"applied": true, "applied-with-conflicts": true, "staged-awaiting-binding": true, "blocked-identity-changed": true, "interrupted": true, "failed": true}
+	allowedSyncConflictReasons  = map[string]bool{"both-modified": true, "remote-deleted": true, "local-deleted-remote-modified": true, "path-collision": true}
+	allowedOwnerStates          = map[string]bool{"uninitialized": true, "active": true, "transferring": true, "suspended": true, "unknown": true}
+	allowedDeviceRoles          = map[string]bool{"receiver-only": true, "verified-publisher": true, "revoked-stale": true}
+	allowedKnowledgeConfirmOut  = map[string]bool{"applied": true, "cancelled": true, "rejected": true}
+	allowedSyncActionOut        = map[string]bool{"applied": true, "staged": true, "conflict": true, "blocked": true, "paused": true, "resumed": true, "rejected": true}
+	allowedDevicesActionOut     = map[string]bool{"previewed": true, "applied": true, "cancelled": true, "blocked": true, "rejected": true}
 	allowedErrorCodes           = map[string]bool{
 		"bridge-rejected":          true,
 		"service-unavailable":      true,
@@ -128,6 +163,12 @@ var (
 		"real-management-disabled": true,
 		"cancelled":                true,
 		"invalid-root":             true,
+		"secret-input-forbidden":   true,
+		"decryption-required":      true,
+		"preview-required":         true,
+		"transfer-in-progress":     true,
+		"remote-proof-required":    true,
+		"recheck-required":         true,
 	}
 )
 
@@ -268,6 +309,9 @@ type parsedWindowRequest struct {
 	serenaFingerprint string
 	serenaDecision    string
 	serenaAckChecks   []string
+	syncSourceKey     string
+	syncOperation     string
+	syncFingerprint   string
 }
 
 type healthReply struct {
@@ -1288,6 +1332,127 @@ func verifyAndProjectResponse(req parsedWindowRequest, raw json.RawMessage) (jso
 				return nil, false
 			}
 		}
+	case actionSyncState:
+		if !hasOnlyAllowedKeys(data, []string{"project", "isolatedDrill", "connected", "repo", "keyHandle", "knowledge", "sync", "devices"}, nil) {
+			return nil, false
+		}
+		if hasForbiddenSecretOrPath(data) || string(bytes.TrimSpace(data["isolatedDrill"])) != "true" {
+			return nil, false
+		}
+		if _, ok := jsonBoolExact(data["connected"]); !ok {
+			return nil, false
+		}
+		var repoObj, keyObj, knowObj, syncObj, devObj map[string]json.RawMessage
+		if json.Unmarshal(data["repo"], &repoObj) != nil ||
+			json.Unmarshal(data["keyHandle"], &keyObj) != nil ||
+			json.Unmarshal(data["knowledge"], &knowObj) != nil ||
+			json.Unmarshal(data["sync"], &syncObj) != nil ||
+			json.Unmarshal(data["devices"], &devObj) != nil {
+			return nil, false
+		}
+		if !verifySyncRepoProjection(repoObj) ||
+			!verifyKeyHandleProjection(keyObj) ||
+			!verifyKnowledgeStateProjection(knowObj) ||
+			!verifySyncRuntimeProjection(syncObj) ||
+			!verifyDevicesProjection(devObj) {
+			return nil, false
+		}
+	case actionKnowledgePrev:
+		if !hasOnlyAllowedKeys(data, []string{"project", "sourceKey", "source", "logicalId", "operation", "previewFingerprint", "confirmable", "entryCount", "bindingStatus", "candidateLabels", "warningNotice"}, []string{"blockedReason"}) {
+			return nil, false
+		}
+		if hasForbiddenSecretOrPath(data) {
+			return nil, false
+		}
+		conf, okC := jsonBoolExact(data["confirmable"])
+		cnt, okN := jsonInt(data["entryCount"])
+		var cands []string
+		if !okC || !okN || cnt < 0 || json.Unmarshal(data["candidateLabels"], &cands) != nil || len(cands) > 16 ||
+			jsonString(data["sourceKey"]) != req.syncSourceKey ||
+			!allowedKnowledgeSources[jsonString(data["source"])] ||
+			!idPattern.MatchString(jsonString(data["logicalId"])) ||
+			jsonString(data["operation"]) != req.syncOperation ||
+			!fingerprintPattern.MatchString(jsonString(data["previewFingerprint"])) ||
+			!allowedKnowledgeBindStatus[jsonString(data["bindingStatus"])] ||
+			!isSafeDisplayString(data["warningNotice"]) {
+			return nil, false
+		}
+		if rawBlocked, has := data["blockedReason"]; has {
+			if jsonString(rawBlocked) == "" || conf {
+				return nil, false
+			}
+		}
+	case actionKnowledgeConf:
+		if !hasOnlyAllowedKeys(data, []string{"project", "sourceKey", "operation", "previewFingerprint", "outcome", "reasonCode", "notice"}, nil) {
+			return nil, false
+		}
+		if hasForbiddenSecretOrPath(data) ||
+			jsonString(data["sourceKey"]) != req.syncSourceKey ||
+			jsonString(data["operation"]) != req.syncOperation ||
+			jsonString(data["previewFingerprint"]) != req.syncFingerprint ||
+			!allowedKnowledgeConfirmOut[jsonString(data["outcome"])] ||
+			jsonString(data["reasonCode"]) == "" ||
+			!isSafeDisplayString(data["notice"]) {
+			return nil, false
+		}
+	case actionSyncConnect:
+		if !hasOnlyAllowedKeys(data, []string{"project", "operation", "mode", "connected", "decrypted", "applied", "realPublishVerified", "reasonCode", "notice"}, nil) {
+			return nil, false
+		}
+		_, okConn := jsonBoolExact(data["connected"])
+		_, okDec := jsonBoolExact(data["decrypted"])
+		if hasForbiddenSecretOrPath(data) || !okConn || !okDec ||
+			jsonString(data["operation"]) != req.syncOperation ||
+			jsonString(data["mode"]) != "receive-only" ||
+			string(bytes.TrimSpace(data["applied"])) != "false" ||
+			string(bytes.TrimSpace(data["realPublishVerified"])) != "false" ||
+			jsonString(data["reasonCode"]) == "" ||
+			!isSafeDisplayString(data["notice"]) {
+			return nil, false
+		}
+	case actionSyncAction:
+		if !hasOnlyAllowedKeys(data, []string{"project", "operation", "outcome", "decrypted", "applied", "postRestoreRecheckRequired", "agentConfiguredBySync", "serenaAdmissionMigrated", "reasonCode", "notice"}, []string{"sourceKey"}) {
+			return nil, false
+		}
+		dec, okDec := jsonBoolExact(data["decrypted"])
+		app, okApp := jsonBoolExact(data["applied"])
+		_, okRecheck := jsonBoolExact(data["postRestoreRecheckRequired"])
+		if hasForbiddenSecretOrPath(data) || !okDec || !okApp || !okRecheck ||
+			(!dec && app) ||
+			jsonString(data["operation"]) != req.syncOperation ||
+			!allowedSyncActionOut[jsonString(data["outcome"])] ||
+			string(bytes.TrimSpace(data["agentConfiguredBySync"])) != "false" ||
+			string(bytes.TrimSpace(data["serenaAdmissionMigrated"])) != "false" ||
+			jsonString(data["reasonCode"]) == "" ||
+			!isSafeDisplayString(data["notice"]) {
+			return nil, false
+		}
+		if rawSK, has := data["sourceKey"]; has && !sourceKeyPattern.MatchString(jsonString(rawSK)) {
+			return nil, false
+		}
+	case actionDevicesAction:
+		if !hasOnlyAllowedKeys(data, []string{"project", "operation", "ownerState", "remoteProofVerified", "realPublishVerified", "transferInProgress", "lostOldDeviceHandled", "localDiffCount", "willAutoPublishLocalDiffs", "serenaAdmissionMigrated", "localAuthMigrated", "outcome", "reasonCode", "notice"}, []string{"previewFingerprint"}) {
+			return nil, false
+		}
+		_, okProof := jsonBoolExact(data["remoteProofVerified"])
+		_, okTrans := jsonBoolExact(data["transferInProgress"])
+		_, okLost := jsonBoolExact(data["lostOldDeviceHandled"])
+		diffCnt, okDiff := jsonInt(data["localDiffCount"])
+		if hasForbiddenSecretOrPath(data) || !okProof || !okTrans || !okLost || !okDiff || diffCnt < 0 ||
+			jsonString(data["operation"]) != req.syncOperation ||
+			!allowedOwnerStates[jsonString(data["ownerState"])] ||
+			string(bytes.TrimSpace(data["realPublishVerified"])) != "false" ||
+			string(bytes.TrimSpace(data["willAutoPublishLocalDiffs"])) != "false" ||
+			string(bytes.TrimSpace(data["serenaAdmissionMigrated"])) != "false" ||
+			string(bytes.TrimSpace(data["localAuthMigrated"])) != "false" ||
+			!allowedDevicesActionOut[jsonString(data["outcome"])] ||
+			jsonString(data["reasonCode"]) == "" ||
+			!isSafeDisplayString(data["notice"]) {
+			return nil, false
+		}
+		if rawFP, has := data["previewFingerprint"]; has && !fingerprintPattern.MatchString(jsonString(rawFP)) {
+			return nil, false
+		}
 	default:
 		return nil, false
 	}
@@ -1338,6 +1503,9 @@ func parseWindowRequest(raw []byte) (parsedWindowRequest, error) {
 		reqSerenaFP       string
 		reqSerenaDecision string
 		reqSerenaChecks   []string
+		reqSyncSourceKey  string
+		reqSyncOperation  string
+		reqSyncFP         string
 	)
 
 	requireProject := func() bool {
@@ -1576,6 +1744,155 @@ func parseWindowRequest(raw []byte) (parsedWindowRequest, error) {
 			Decision           string   `json:"decision"`
 			AcknowledgedChecks []string `json:"acknowledgedChecks"`
 		}{projectID, rootBindingID, reqSerenaPID, reqSerenaOp, reqSerenaFP, reqSerenaDecision, checks}
+	case actionSyncState:
+		if !hasKeys(params, "projectId", "rootBindingId") || !requireProject() {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		canonicalParams = struct {
+			ProjectID     string `json:"projectId"`
+			RootBindingID string `json:"rootBindingId"`
+		}{projectID, rootBindingID}
+	case actionKnowledgePrev:
+		if !hasKeys(params, "projectId", "rootBindingId", "sourceKey", "operation") || !requireProject() {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		reqSyncSourceKey = jsonString(params["sourceKey"])
+		reqSyncOperation = jsonString(params["operation"])
+		if !sourceKeyPattern.MatchString(reqSyncSourceKey) || !allowedKnowledgeOps[reqSyncOperation] {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		canonicalParams = struct {
+			ProjectID     string `json:"projectId"`
+			RootBindingID string `json:"rootBindingId"`
+			SourceKey     string `json:"sourceKey"`
+			Operation     string `json:"operation"`
+		}{projectID, rootBindingID, reqSyncSourceKey, reqSyncOperation}
+	case actionKnowledgeConf:
+		if !hasOnlyAllowedKeys(params, []string{"projectId", "rootBindingId", "sourceKey", "operation", "previewFingerprint", "decision"}, []string{"selectedCandidateId"}) || !requireProject() {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		reqSyncSourceKey = jsonString(params["sourceKey"])
+		reqSyncOperation = jsonString(params["operation"])
+		reqSyncFP = jsonString(params["previewFingerprint"])
+		dec := jsonString(params["decision"])
+		if !sourceKeyPattern.MatchString(reqSyncSourceKey) || !allowedKnowledgeOps[reqSyncOperation] ||
+			!fingerprintPattern.MatchString(reqSyncFP) || !allowedSerenaDecisions[dec] {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		var candID string
+		if rawCand, has := params["selectedCandidateId"]; has {
+			candID = jsonString(rawCand)
+			if !idPattern.MatchString(candID) {
+				return parsedWindowRequest{}, errBridgeRejected
+			}
+		}
+		canonicalParams = struct {
+			ProjectID           string `json:"projectId"`
+			RootBindingID       string `json:"rootBindingId"`
+			SourceKey           string `json:"sourceKey"`
+			Operation           string `json:"operation"`
+			PreviewFingerprint  string `json:"previewFingerprint"`
+			Decision            string `json:"decision"`
+			SelectedCandidateID string `json:"selectedCandidateId,omitempty"`
+		}{projectID, rootBindingID, reqSyncSourceKey, reqSyncOperation, reqSyncFP, dec, candID}
+	case actionSyncConnect:
+		if !hasOnlyAllowedKeys(params, []string{"projectId", "rootBindingId", "operation"}, []string{"repoKey", "keyHandleId"}) || !requireProject() {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		reqSyncOperation = jsonString(params["operation"])
+		if !allowedSyncConnectOps[reqSyncOperation] {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		var repoKey, handleID string
+		if rawRepo, has := params["repoKey"]; has {
+			repoKey = jsonString(rawRepo)
+			if !safeRepoKeyPattern.MatchString(repoKey) {
+				return parsedWindowRequest{}, errBridgeRejected
+			}
+		}
+		if rawHandle, has := params["keyHandleId"]; has {
+			handleID = jsonString(rawHandle)
+			if !idPattern.MatchString(handleID) {
+				return parsedWindowRequest{}, errBridgeRejected
+			}
+		}
+		canonicalParams = struct {
+			ProjectID     string `json:"projectId"`
+			RootBindingID string `json:"rootBindingId"`
+			Operation     string `json:"operation"`
+			RepoKey       string `json:"repoKey,omitempty"`
+			KeyHandleID   string `json:"keyHandleId,omitempty"`
+		}{projectID, rootBindingID, reqSyncOperation, repoKey, handleID}
+	case actionSyncAction:
+		if !hasOnlyAllowedKeys(params, []string{"projectId", "rootBindingId", "operation"}, []string{"sourceKey", "conflictKey", "resolution"}) || !requireProject() {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		reqSyncOperation = jsonString(params["operation"])
+		if !allowedSyncRuntimeOps[reqSyncOperation] {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		var conflictKey, resolution string
+		if rawSK, has := params["sourceKey"]; has {
+			reqSyncSourceKey = jsonString(rawSK)
+			if !sourceKeyPattern.MatchString(reqSyncSourceKey) {
+				return parsedWindowRequest{}, errBridgeRejected
+			}
+		}
+		if rawCK, has := params["conflictKey"]; has {
+			conflictKey = jsonString(rawCK)
+			if !conflictKeyPattern.MatchString(conflictKey) || strings.Contains(conflictKey, "..") || strings.Contains(conflictKey, "\\") {
+				return parsedWindowRequest{}, errBridgeRejected
+			}
+		}
+		if rawRes, has := params["resolution"]; has {
+			resolution = jsonString(rawRes)
+			if !allowedSyncResolutions[resolution] {
+				return parsedWindowRequest{}, errBridgeRejected
+			}
+		}
+		canonicalParams = struct {
+			ProjectID     string `json:"projectId"`
+			RootBindingID string `json:"rootBindingId"`
+			Operation     string `json:"operation"`
+			SourceKey     string `json:"sourceKey,omitempty"`
+			ConflictKey   string `json:"conflictKey,omitempty"`
+			Resolution    string `json:"resolution,omitempty"`
+		}{projectID, rootBindingID, reqSyncOperation, reqSyncSourceKey, conflictKey, resolution}
+	case actionDevicesAction:
+		if !hasOnlyAllowedKeys(params, []string{"projectId", "rootBindingId", "operation"}, []string{"targetDeviceId", "previewFingerprint", "decision"}) || !requireProject() {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		reqSyncOperation = jsonString(params["operation"])
+		if !allowedDeviceHandoffOps[reqSyncOperation] {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		var targetDev, dec string
+		if rawDev, has := params["targetDeviceId"]; has {
+			targetDev = jsonString(rawDev)
+			if !idPattern.MatchString(targetDev) {
+				return parsedWindowRequest{}, errBridgeRejected
+			}
+		}
+		if rawFP, has := params["previewFingerprint"]; has {
+			reqSyncFP = jsonString(rawFP)
+			if !fingerprintPattern.MatchString(reqSyncFP) {
+				return parsedWindowRequest{}, errBridgeRejected
+			}
+		}
+		if rawDec, has := params["decision"]; has {
+			dec = jsonString(rawDec)
+			if !allowedSerenaDecisions[dec] {
+				return parsedWindowRequest{}, errBridgeRejected
+			}
+		}
+		canonicalParams = struct {
+			ProjectID          string `json:"projectId"`
+			RootBindingID      string `json:"rootBindingId"`
+			Operation          string `json:"operation"`
+			TargetDeviceID     string `json:"targetDeviceId,omitempty"`
+			PreviewFingerprint string `json:"previewFingerprint,omitempty"`
+			Decision           string `json:"decision,omitempty"`
+		}{projectID, rootBindingID, reqSyncOperation, targetDev, reqSyncFP, dec}
 	default:
 		return parsedWindowRequest{}, errBridgeRejected
 	}
@@ -1604,5 +1921,234 @@ func parseWindowRequest(raw []byte) (parsedWindowRequest, error) {
 		serenaFingerprint: reqSerenaFP,
 		serenaDecision:    reqSerenaDecision,
 		serenaAckChecks:   reqSerenaChecks,
+		syncSourceKey:     reqSyncSourceKey,
+		syncOperation:     reqSyncOperation,
+		syncFingerprint:   reqSyncFP,
 	}, nil
+}
+
+func jsonBoolExact(raw json.RawMessage) (bool, bool) {
+	s := string(bytes.TrimSpace(raw))
+	if s == "true" {
+		return true, true
+	}
+	if s == "false" {
+		return false, true
+	}
+	return false, false
+}
+
+func isSafeDisplayString(raw json.RawMessage) bool {
+	s := jsonString(raw)
+	if s == "" || len(s) > 160 || strings.Contains(s, "/Users/") || strings.ContainsAny(s, "\r\n\x00") {
+		return false
+	}
+	return true
+}
+
+func hasForbiddenSecretOrPath(node any) bool {
+	switch v := node.(type) {
+	case map[string]json.RawMessage:
+		for k, val := range v {
+			if secretKeyPattern.MatchString(k) {
+				return true
+			}
+			var decoded any
+			if json.Unmarshal(val, &decoded) == nil && hasForbiddenSecretOrPath(decoded) {
+				return true
+			}
+		}
+	case map[string]any:
+		for k, val := range v {
+			if secretKeyPattern.MatchString(k) {
+				return true
+			}
+			if hasForbiddenSecretOrPath(val) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range v {
+			if hasForbiddenSecretOrPath(item) {
+				return true
+			}
+		}
+	case string:
+		if strings.Contains(v, "/Users/") {
+			return true
+		}
+	}
+	return false
+}
+
+func verifySyncRepoProjection(repo map[string]json.RawMessage) bool {
+	if !hasOnlyAllowedKeys(repo, []string{"repoKey", "visibility", "mode", "initialized", "remoteHeadOid", "lastValidSnapshotId"}, nil) {
+		return false
+	}
+	if !safeRepoKeyPattern.MatchString(jsonString(repo["repoKey"])) ||
+		!allowedSyncVisibilities[jsonString(repo["visibility"])] ||
+		!allowedSyncModes[jsonString(repo["mode"])] {
+		return false
+	}
+	if _, ok := jsonBoolExact(repo["initialized"]); !ok {
+		return false
+	}
+	oidRaw := string(bytes.TrimSpace(repo["remoteHeadOid"]))
+	if oidRaw != "null" && !oid40Pattern.MatchString(jsonString(repo["remoteHeadOid"])) {
+		return false
+	}
+	snapRaw := string(bytes.TrimSpace(repo["lastValidSnapshotId"]))
+	if snapRaw != "null" && !idPattern.MatchString(jsonString(repo["lastValidSnapshotId"])) {
+		return false
+	}
+	return true
+}
+
+func verifyKeyHandleProjection(kh map[string]json.RawMessage) bool {
+	if !hasOnlyAllowedKeys(kh, []string{"present", "handleId", "unlocked", "storage"}, nil) {
+		return false
+	}
+	if _, ok := jsonBoolExact(kh["present"]); !ok {
+		return false
+	}
+	if _, ok := jsonBoolExact(kh["unlocked"]); !ok {
+		return false
+	}
+	if jsonString(kh["storage"]) != "local-handle-only" {
+		return false
+	}
+	hidRaw := string(bytes.TrimSpace(kh["handleId"]))
+	if hidRaw != "null" && !idPattern.MatchString(jsonString(kh["handleId"])) {
+		return false
+	}
+	return true
+}
+
+func verifyKnowledgeStateProjection(know map[string]json.RawMessage) bool {
+	if !hasOnlyAllowedKeys(know, []string{"sources"}, nil) {
+		return false
+	}
+	var sources []map[string]json.RawMessage
+	if json.Unmarshal(know["sources"], &sources) != nil || len(sources) > 32 {
+		return false
+	}
+	for _, s := range sources {
+		if !hasOnlyAllowedKeys(s, []string{"sourceKey", "source", "logicalId", "status", "bindingStatus", "bindingLabel", "entryCount"}, []string{"blockedReason", "previewFingerprint"}) {
+			return false
+		}
+		cnt, okN := jsonInt(s["entryCount"])
+		status := jsonString(s["status"])
+		if !okN || cnt < 0 || !sourceKeyPattern.MatchString(jsonString(s["sourceKey"])) ||
+			!allowedKnowledgeSources[jsonString(s["source"])] ||
+			!idPattern.MatchString(jsonString(s["logicalId"])) ||
+			(status != "ready" && status != "blocked" && status != "unconfigured") ||
+			!allowedKnowledgeBindStatus[jsonString(s["bindingStatus"])] {
+			return false
+		}
+		lblRaw := string(bytes.TrimSpace(s["bindingLabel"]))
+		if lblRaw != "null" && !isSafeDisplayString(s["bindingLabel"]) {
+			return false
+		}
+		if rawFP, has := s["previewFingerprint"]; has && !fingerprintPattern.MatchString(jsonString(rawFP)) {
+			return false
+		}
+	}
+	return true
+}
+
+func verifySyncRuntimeProjection(syncObj map[string]json.RawMessage) bool {
+	if !hasOnlyAllowedKeys(syncObj, []string{"status", "decrypted", "applied", "paused", "postRestoreRecheckRequired", "agentConfiguredBySync", "serenaAdmissionMigrated", "lastValidSnapshotId", "interruptedSourceKeys", "sources"}, nil) {
+		return false
+	}
+	dec, okDec := jsonBoolExact(syncObj["decrypted"])
+	app, okApp := jsonBoolExact(syncObj["applied"])
+	_, okPaused := jsonBoolExact(syncObj["paused"])
+	_, okRecheck := jsonBoolExact(syncObj["postRestoreRecheckRequired"])
+	if !okDec || !okApp || !okPaused || !okRecheck || (!dec && app) ||
+		!allowedSyncOverallStates[jsonString(syncObj["status"])] ||
+		string(bytes.TrimSpace(syncObj["agentConfiguredBySync"])) != "false" ||
+		string(bytes.TrimSpace(syncObj["serenaAdmissionMigrated"])) != "false" {
+		return false
+	}
+	snapRaw := string(bytes.TrimSpace(syncObj["lastValidSnapshotId"]))
+	if snapRaw != "null" && !idPattern.MatchString(jsonString(syncObj["lastValidSnapshotId"])) {
+		return false
+	}
+	var interrupted []string
+	if json.Unmarshal(syncObj["interruptedSourceKeys"], &interrupted) != nil || len(interrupted) > 32 {
+		return false
+	}
+	for _, k := range interrupted {
+		if !sourceKeyPattern.MatchString(k) {
+			return false
+		}
+	}
+	var sources []map[string]json.RawMessage
+	if json.Unmarshal(syncObj["sources"], &sources) != nil || len(sources) > 32 {
+		return false
+	}
+	for _, src := range sources {
+		if !hasOnlyAllowedKeys(src, []string{"sourceKey", "source", "logicalId", "status", "appliedCount", "keptLocalCount", "conflictCount", "baselineAdvanced", "retryable", "conflicts"}, []string{"errorCode"}) {
+			return false
+		}
+		aCnt, ok1 := jsonInt(src["appliedCount"])
+		kCnt, ok2 := jsonInt(src["keptLocalCount"])
+		cCnt, ok3 := jsonInt(src["conflictCount"])
+		_, ok4 := jsonBoolExact(src["baselineAdvanced"])
+		_, ok5 := jsonBoolExact(src["retryable"])
+		if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || aCnt < 0 || kCnt < 0 || cCnt < 0 ||
+			!sourceKeyPattern.MatchString(jsonString(src["sourceKey"])) ||
+			!allowedKnowledgeSources[jsonString(src["source"])] ||
+			!idPattern.MatchString(jsonString(src["logicalId"])) ||
+			!allowedSyncSourceStates[jsonString(src["status"])] {
+			return false
+		}
+		var conflicts []map[string]json.RawMessage
+		if json.Unmarshal(src["conflicts"], &conflicts) != nil || len(conflicts) > 64 {
+			return false
+		}
+		for _, c := range conflicts {
+			if !hasOnlyAllowedKeys(c, []string{"entryKey", "relativePath", "reason", "artifactLabel", "localPreserved", "resolved"}, nil) {
+				return false
+			}
+			_, okRes := jsonBoolExact(c["resolved"])
+			rel := jsonString(c["relativePath"])
+			if !okRes || !conflictKeyPattern.MatchString(jsonString(c["entryKey"])) ||
+				rel == "" || strings.HasPrefix(rel, "/") || strings.Contains(rel, "..") || strings.Contains(rel, "\\") ||
+				!allowedSyncConflictReasons[jsonString(c["reason"])] ||
+				!isSafeDisplayString(c["artifactLabel"]) ||
+				string(bytes.TrimSpace(c["localPreserved"])) != "true" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func verifyDevicesProjection(dev map[string]json.RawMessage) bool {
+	if !hasOnlyAllowedKeys(dev, []string{"ownerState", "remoteProofVerified", "clientToggleIgnored", "currentOwnerDeviceId", "currentOwnerEpoch", "thisDeviceId", "thisDeviceRole", "lostOldDeviceDetected", "transferInProgress", "activeWriterCount", "realPublishVerified", "serenaAdmissionMigrated", "localAuthMigrated"}, nil) {
+		return false
+	}
+	proof, ok1 := jsonBoolExact(dev["remoteProofVerified"])
+	_, ok2 := jsonBoolExact(dev["lostOldDeviceDetected"])
+	_, ok3 := jsonBoolExact(dev["transferInProgress"])
+	ep, ok4 := jsonInt(dev["currentOwnerEpoch"])
+	writers, ok5 := jsonInt(dev["activeWriterCount"])
+	role := jsonString(dev["thisDeviceRole"])
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || ep < 0 || writers < 0 ||
+		!allowedOwnerStates[jsonString(dev["ownerState"])] ||
+		string(bytes.TrimSpace(dev["clientToggleIgnored"])) != "true" ||
+		!idPattern.MatchString(jsonString(dev["thisDeviceId"])) ||
+		!allowedDeviceRoles[role] ||
+		(!proof && role == "verified-publisher") ||
+		string(bytes.TrimSpace(dev["realPublishVerified"])) != "false" ||
+		string(bytes.TrimSpace(dev["serenaAdmissionMigrated"])) != "false" ||
+		string(bytes.TrimSpace(dev["localAuthMigrated"])) != "false" {
+		return false
+	}
+	ownerRaw := string(bytes.TrimSpace(dev["currentOwnerDeviceId"]))
+	if ownerRaw != "null" && !idPattern.MatchString(jsonString(dev["currentOwnerDeviceId"])) {
+		return false
+	}
+	return true
 }

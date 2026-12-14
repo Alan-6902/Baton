@@ -7,14 +7,21 @@ import { z } from 'zod';
 import { FRAME_REASON_CODES, FRAME_SOURCES, FRAME_STATES, parseFrame, type StatusFrame } from './contracts.js';
 import {
   acceptRequest,
+  conflictKeySchema,
   createDispatcher,
   DESKTOP_ERROR_CODES,
+  DEVICE_HANDOFF_OPERATIONS,
   IPC_VERSION,
   KEY_BYTES,
+  KNOWLEDGE_PREVIEW_OPERATIONS,
   Peer,
   runIdSchema,
+  safeRepoKeySchema,
   SERENA_DESKTOP_OPERATIONS,
   SERENA_TAKEOVER_OPERATIONS,
+  sourceKeySchema,
+  SYNC_CONNECT_OPERATIONS,
+  SYNC_RUNTIME_OPERATIONS,
   type ActionMap,
   type DesktopErrorCode,
   type Request,
@@ -62,6 +69,65 @@ const hex64 = z.string().regex(/^[0-9a-f]{64}$/);
 const nonNegInt = z.number().int().safe().nonnegative();
 const safeItemKey = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/);
 const safeLabel = z.string().min(1).max(160).refine(text => !/[\r\n\0]/.test(text) && !text.includes('/Users/'));
+const safeRelativePath = z
+  .string()
+  .min(1)
+  .max(256)
+  .refine(text => !/[\r\n\0\\]/.test(text) && !text.startsWith('/') && !text.includes('..') && !text.includes('/Users/'));
+const KNOWLEDGE_SOURCE_ENUM = z.enum([
+  'personal-memory',
+  'project-memory',
+  'obsidian',
+  'magpie-memory',
+  'portable-config',
+]);
+const KNOWLEDGE_BINDING_STATUS_ENUM = z.enum([
+  'bound',
+  'unbound',
+  'ambiguous',
+  'identity-changed',
+  'sync-overlap',
+  'unsafe-destination',
+]);
+const SYNC_CONFLICT_PROJECTION = z.strictObject({
+  entryKey: conflictKeySchema,
+  relativePath: safeRelativePath,
+  reason: z.enum(['both-modified', 'remote-deleted', 'local-deleted-remote-modified', 'path-collision']),
+  artifactLabel: safeLabel,
+  localPreserved: z.literal(true),
+  resolved: z.boolean(),
+});
+const SYNC_SOURCE_PROJECTION = z.strictObject({
+  sourceKey: sourceKeySchema,
+  source: KNOWLEDGE_SOURCE_ENUM,
+  logicalId: runIdSchema,
+  status: z.enum([
+    'applied',
+    'applied-with-conflicts',
+    'staged-awaiting-binding',
+    'blocked-identity-changed',
+    'interrupted',
+    'failed',
+  ]),
+  appliedCount: nonNegInt,
+  keptLocalCount: nonNegInt,
+  conflictCount: nonNegInt,
+  baselineAdvanced: z.boolean(),
+  retryable: z.boolean(),
+  errorCode: safeItemKey.optional(),
+  conflicts: z.array(SYNC_CONFLICT_PROJECTION).max(64),
+});
+const KNOWLEDGE_SOURCE_PROJECTION = z.strictObject({
+  sourceKey: sourceKeySchema,
+  source: KNOWLEDGE_SOURCE_ENUM,
+  logicalId: runIdSchema,
+  status: z.enum(['ready', 'blocked', 'unconfigured']),
+  bindingStatus: KNOWLEDGE_BINDING_STATUS_ENUM,
+  bindingLabel: safeLabel.nullable(),
+  entryCount: nonNegInt,
+  blockedReason: safeItemKey.optional(),
+  previewFingerprint: hex64.optional(),
+});
 const cliIdEnum = z.enum(['claude', 'codex', 'pi', 'agy']);
 const toolIdEnum = z.enum(['graphifyy', 'serena', 'magpie', 'tmux', 'claude', 'codex', 'pi', 'agy']);
 const graphStatusEnum = z.enum([
@@ -297,6 +363,128 @@ const desktopDataSchemas = {
     reasonCode: safeItemKey,
     notice: safeLabel,
   }),
+  'sync.state': z.strictObject({
+    project: projectRefSchema,
+    isolatedDrill: z.literal(true),
+    connected: z.boolean(),
+    repo: z.strictObject({
+      repoKey: safeRepoKeySchema,
+      visibility: z.enum(['private', 'public', 'unconfigured']),
+      mode: z.enum(['receive-only', 'isolated-publish-drill']),
+      initialized: z.boolean(),
+      remoteHeadOid: z.string().regex(/^[0-9a-f]{40}$/).nullable(),
+      lastValidSnapshotId: runIdSchema.nullable(),
+    }),
+    keyHandle: z.strictObject({
+      present: z.boolean(),
+      handleId: runIdSchema.nullable(),
+      unlocked: z.boolean(),
+      storage: z.literal('local-handle-only'),
+    }),
+    knowledge: z.strictObject({
+      sources: z.array(KNOWLEDGE_SOURCE_PROJECTION).max(32),
+    }),
+    sync: z.strictObject({
+      status: z.enum([
+        'idle',
+        'disconnected',
+        'staged-locked',
+        'staged-awaiting-binding',
+        'restored',
+        'conflict',
+        'interrupted',
+        'decryption-failed',
+      ]),
+      decrypted: z.boolean(),
+      applied: z.boolean(),
+      paused: z.boolean(),
+      postRestoreRecheckRequired: z.boolean(),
+      agentConfiguredBySync: z.literal(false),
+      serenaAdmissionMigrated: z.literal(false),
+      lastValidSnapshotId: runIdSchema.nullable(),
+      interruptedSourceKeys: z.array(sourceKeySchema).max(32),
+      sources: z.array(SYNC_SOURCE_PROJECTION).max(32),
+    }),
+    devices: z.strictObject({
+      ownerState: z.enum(['uninitialized', 'active', 'transferring', 'suspended', 'unknown']),
+      remoteProofVerified: z.boolean(),
+      clientToggleIgnored: z.literal(true),
+      currentOwnerDeviceId: runIdSchema.nullable(),
+      currentOwnerEpoch: nonNegInt,
+      thisDeviceId: runIdSchema,
+      thisDeviceRole: z.enum(['receiver-only', 'verified-publisher', 'revoked-stale']),
+      lostOldDeviceDetected: z.boolean(),
+      transferInProgress: z.boolean(),
+      activeWriterCount: nonNegInt,
+      realPublishVerified: z.literal(false),
+      serenaAdmissionMigrated: z.literal(false),
+      localAuthMigrated: z.literal(false),
+    }),
+  }),
+  'knowledge.preview': z.strictObject({
+    project: projectRefSchema,
+    sourceKey: sourceKeySchema,
+    source: KNOWLEDGE_SOURCE_ENUM,
+    logicalId: runIdSchema,
+    operation: z.enum(KNOWLEDGE_PREVIEW_OPERATIONS),
+    previewFingerprint: hex64,
+    confirmable: z.boolean(),
+    entryCount: nonNegInt,
+    blockedReason: safeItemKey.optional(),
+    bindingStatus: KNOWLEDGE_BINDING_STATUS_ENUM,
+    candidateLabels: z.array(safeLabel).max(16),
+    warningNotice: safeLabel,
+  }),
+  'knowledge.confirm': z.strictObject({
+    project: projectRefSchema,
+    sourceKey: sourceKeySchema,
+    operation: z.enum(KNOWLEDGE_PREVIEW_OPERATIONS),
+    previewFingerprint: hex64,
+    outcome: z.enum(['applied', 'cancelled', 'rejected']),
+    reasonCode: safeItemKey,
+    notice: safeLabel,
+  }),
+  'sync.connect': z.strictObject({
+    project: projectRefSchema,
+    operation: z.enum(SYNC_CONNECT_OPERATIONS),
+    mode: z.literal('receive-only'),
+    connected: z.boolean(),
+    decrypted: z.boolean(),
+    applied: z.literal(false),
+    realPublishVerified: z.literal(false),
+    reasonCode: safeItemKey,
+    notice: safeLabel,
+  }),
+  'sync.action': z.strictObject({
+    project: projectRefSchema,
+    operation: z.enum(SYNC_RUNTIME_OPERATIONS),
+    sourceKey: sourceKeySchema.optional(),
+    outcome: z.enum(['applied', 'staged', 'conflict', 'blocked', 'paused', 'resumed', 'rejected']),
+    decrypted: z.boolean(),
+    applied: z.boolean(),
+    postRestoreRecheckRequired: z.boolean(),
+    agentConfiguredBySync: z.literal(false),
+    serenaAdmissionMigrated: z.literal(false),
+    reasonCode: safeItemKey,
+    notice: safeLabel,
+  }),
+  'devices.action': z.strictObject({
+    project: projectRefSchema,
+    operation: z.enum(DEVICE_HANDOFF_OPERATIONS),
+    ownerState: z.enum(['uninitialized', 'active', 'transferring', 'suspended', 'unknown']),
+    remoteProofVerified: z.boolean(),
+    realPublishVerified: z.literal(false),
+    transferInProgress: z.boolean(),
+    lostOldDeviceHandled: z.boolean(),
+    previewFingerprint: hex64.optional(),
+    localDiffCount: nonNegInt,
+    willAutoPublishLocalDiffs: z.literal(false),
+    serenaAdmissionMigrated: z.literal(false),
+    localAuthMigrated: z.literal(false),
+    outcome: z.enum(['previewed', 'applied', 'cancelled', 'blocked', 'rejected']),
+    reasonCode: safeItemKey,
+    notice: safeLabel,
+  }),
 } as const;
 
 export type DesktopActionName = keyof typeof desktopDataSchemas;
@@ -344,6 +532,24 @@ export interface DesktopActionHandlers {
   readonly confirmTakeover?: (
     params: Extract<Request, { action: 'serena.takeover.confirm' }>['params'],
   ) => Promise<DesktopActionOutcome<'serena.takeover.confirm'>>;
+  readonly syncState?: (
+    params: Extract<Request, { action: 'sync.state' }>['params'],
+  ) => Promise<DesktopActionOutcome<'sync.state'>>;
+  readonly previewKnowledge?: (
+    params: Extract<Request, { action: 'knowledge.preview' }>['params'],
+  ) => Promise<DesktopActionOutcome<'knowledge.preview'>>;
+  readonly confirmKnowledge?: (
+    params: Extract<Request, { action: 'knowledge.confirm' }>['params'],
+  ) => Promise<DesktopActionOutcome<'knowledge.confirm'>>;
+  readonly connectSync?: (
+    params: Extract<Request, { action: 'sync.connect' }>['params'],
+  ) => Promise<DesktopActionOutcome<'sync.connect'>>;
+  readonly syncAction?: (
+    params: Extract<Request, { action: 'sync.action' }>['params'],
+  ) => Promise<DesktopActionOutcome<'sync.action'>>;
+  readonly devicesAction?: (
+    params: Extract<Request, { action: 'devices.action' }>['params'],
+  ) => Promise<DesktopActionOutcome<'devices.action'>>;
 }
 
 export interface ServeWorkbenchOptions {
@@ -654,6 +860,55 @@ function buildDesktopActionMap(
         }
       }
     }
+    if (action === 'sync.state') {
+      const ssData = parsed as DesktopActionDataMap['sync.state'];
+      if (!ssData.sync.decrypted && ssData.sync.applied) {
+        return { ok: false, code: 'invalid-response' };
+      }
+      if (!ssData.devices.remoteProofVerified && ssData.devices.thisDeviceRole === 'verified-publisher') {
+        return { ok: false, code: 'invalid-response' };
+      }
+    }
+    if (action === 'knowledge.preview') {
+      const kpParams = params as Extract<Request, { action: 'knowledge.preview' }>['params'];
+      const kpData = parsed as DesktopActionDataMap['knowledge.preview'];
+      if (kpData.sourceKey !== kpParams.sourceKey || kpData.operation !== kpParams.operation) {
+        return { ok: false, code: 'invalid-response' };
+      }
+      if (kpData.blockedReason && kpData.confirmable) {
+        return { ok: false, code: 'invalid-response' };
+      }
+    }
+    if (action === 'knowledge.confirm') {
+      const kcParams = params as Extract<Request, { action: 'knowledge.confirm' }>['params'];
+      const kcData = parsed as DesktopActionDataMap['knowledge.confirm'];
+      if (kcData.sourceKey !== kcParams.sourceKey
+        || kcData.operation !== kcParams.operation
+        || kcData.previewFingerprint !== kcParams.previewFingerprint) {
+        return { ok: false, code: 'invalid-response' };
+      }
+    }
+    if (action === 'sync.connect') {
+      const scParams = params as Extract<Request, { action: 'sync.connect' }>['params'];
+      const scData = parsed as DesktopActionDataMap['sync.connect'];
+      if (scData.operation !== scParams.operation) {
+        return { ok: false, code: 'invalid-response' };
+      }
+    }
+    if (action === 'sync.action') {
+      const saParams = params as Extract<Request, { action: 'sync.action' }>['params'];
+      const saData = parsed as DesktopActionDataMap['sync.action'];
+      if (saData.operation !== saParams.operation || (!saData.decrypted && saData.applied)) {
+        return { ok: false, code: 'invalid-response' };
+      }
+    }
+    if (action === 'devices.action') {
+      const daParams = params as Extract<Request, { action: 'devices.action' }>['params'];
+      const daData = parsed as DesktopActionDataMap['devices.action'];
+      if (daData.operation !== daParams.operation) {
+        return { ok: false, code: 'invalid-response' };
+      }
+    }
     return { ok: true, data: parsed };
   };
 
@@ -705,6 +960,12 @@ function buildDesktopActionMap(
     'serena.confirm': params => runDesktop('serena.confirm', params, desktop?.confirmSerena ? () => desktop.confirmSerena!(params) : undefined),
     'serena.takeover.preview': params => runDesktop('serena.takeover.preview', params, desktop?.previewTakeover ? () => desktop.previewTakeover!(params) : undefined),
     'serena.takeover.confirm': params => runDesktop('serena.takeover.confirm', params, desktop?.confirmTakeover ? () => desktop.confirmTakeover!(params) : undefined),
+    'sync.state': params => runDesktop('sync.state', params, desktop?.syncState ? () => desktop.syncState!(params) : undefined),
+    'knowledge.preview': params => runDesktop('knowledge.preview', params, desktop?.previewKnowledge ? () => desktop.previewKnowledge!(params) : undefined),
+    'knowledge.confirm': params => runDesktop('knowledge.confirm', params, desktop?.confirmKnowledge ? () => desktop.confirmKnowledge!(params) : undefined),
+    'sync.connect': params => runDesktop('sync.connect', params, desktop?.connectSync ? () => desktop.connectSync!(params) : undefined),
+    'sync.action': params => runDesktop('sync.action', params, desktop?.syncAction ? () => desktop.syncAction!(params) : undefined),
+    'devices.action': params => runDesktop('devices.action', params, desktop?.devicesAction ? () => desktop.devicesAction!(params) : undefined),
   };
 }
 

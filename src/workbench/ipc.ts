@@ -23,6 +23,44 @@ export const DESKTOP_ACTIONS = Object.freeze([
   'serena.confirm',
   'serena.takeover.preview',
   'serena.takeover.confirm',
+  'sync.state',
+  'knowledge.preview',
+  'knowledge.confirm',
+  'sync.connect',
+  'sync.action',
+  'devices.action',
+] as const);
+
+export const KNOWLEDGE_PREVIEW_OPERATIONS = Object.freeze([
+  'scope-preview',
+  'bind-preview',
+] as const);
+
+export const SYNC_CONNECT_OPERATIONS = Object.freeze([
+  'connect-receive-only',
+  'unlock-with-handle',
+  'disconnect',
+] as const);
+
+export const SYNC_RUNTIME_OPERATIONS = Object.freeze([
+  'restore',
+  'retry-source',
+  'resolve-conflict',
+  'pause',
+  'resume',
+] as const);
+
+export const SYNC_CONFLICT_RESOLUTIONS = Object.freeze([
+  'keep-local',
+  'accept-remote-copy',
+  'confirm-remote-delete',
+] as const);
+
+export const DEVICE_HANDOFF_OPERATIONS = Object.freeze([
+  'preview-transfer',
+  'confirm-transfer',
+  'revoke-lost-device',
+  'suspend-publishing',
 ] as const);
 
 export const SERENA_DESKTOP_OPERATIONS = Object.freeze([
@@ -65,6 +103,12 @@ export const DESKTOP_ERROR_CODES = Object.freeze([
   'real-management-disabled',
   'cancelled',
   'invalid-root',
+  'secret-input-forbidden',
+  'decryption-required',
+  'preview-required',
+  'transfer-in-progress',
+  'remote-proof-required',
+  'recheck-required',
 ] as const);
 
 export type DesktopErrorCode = (typeof DESKTOP_ERROR_CODES)[number];
@@ -74,6 +118,16 @@ const fingerprintSchema = z.string().regex(/^[0-9a-f]{64}$/);
 const positiveInt = z.number().int().safe().positive();
 const nonNegativeInt = z.number().int().safe().nonnegative();
 const nonSerenaResourceId = runIdSchema.refine(value => !/(^|[-_])serena([-_]|$)/i.test(value));
+export const sourceKeySchema = z
+  .string()
+  .regex(/^(?:personal-memory|project-memory|obsidian|magpie-memory|portable-config):[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/);
+export const safeRepoKeySchema = z
+  .string()
+  .regex(/^(?:unconfigured|[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/[A-Za-z0-9][A-Za-z0-9._-]{0,63})$/);
+export const conflictKeySchema = z
+  .string()
+  .regex(/^(?:personal-memory|project-memory|obsidian|magpie-memory|portable-config):[A-Za-z0-9][A-Za-z0-9._-]{0,127}:[A-Za-z0-9._/-]{1,256}$/)
+  .refine(value => !value.includes('..') && !value.includes('\\'));
 const projectParams = { projectId: runIdSchema, rootBindingId: runIdSchema };
 const envelope = { version, requestId: z.string().uuid() };
 
@@ -189,6 +243,64 @@ const request = z.discriminatedUnion('action', [
       previewFingerprint: fingerprintSchema,
       decision: z.enum(['approve', 'cancel']),
       acknowledgedChecks: z.array(runIdSchema).max(16),
+    }),
+  }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('sync.state'),
+    params: z.strictObject({ ...projectParams }),
+  }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('knowledge.preview'),
+    params: z.strictObject({
+      ...projectParams,
+      sourceKey: sourceKeySchema,
+      operation: z.enum(KNOWLEDGE_PREVIEW_OPERATIONS),
+    }),
+  }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('knowledge.confirm'),
+    params: z.strictObject({
+      ...projectParams,
+      sourceKey: sourceKeySchema,
+      operation: z.enum(KNOWLEDGE_PREVIEW_OPERATIONS),
+      previewFingerprint: fingerprintSchema,
+      decision: z.enum(['approve', 'cancel']),
+      selectedCandidateId: runIdSchema.optional(),
+    }),
+  }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('sync.connect'),
+    params: z.strictObject({
+      ...projectParams,
+      operation: z.enum(SYNC_CONNECT_OPERATIONS),
+      repoKey: safeRepoKeySchema.optional(),
+      keyHandleId: runIdSchema.optional(),
+    }),
+  }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('sync.action'),
+    params: z.strictObject({
+      ...projectParams,
+      operation: z.enum(SYNC_RUNTIME_OPERATIONS),
+      sourceKey: sourceKeySchema.optional(),
+      conflictKey: conflictKeySchema.optional(),
+      resolution: z.enum(SYNC_CONFLICT_RESOLUTIONS).optional(),
+    }),
+  }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('devices.action'),
+    params: z.strictObject({
+      ...projectParams,
+      operation: z.enum(DEVICE_HANDOFF_OPERATIONS),
+      targetDeviceId: runIdSchema.optional(),
+      previewFingerprint: fingerprintSchema.optional(),
+      decision: z.enum(['approve', 'cancel']).optional(),
     }),
   }),
 ]);
