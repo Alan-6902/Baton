@@ -29,3 +29,8 @@ node_modules/
 dist/
 build/
 coverage/
+/.mcp.json
+.codex
+.cursor
+.kiro
+.pi
