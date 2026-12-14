@@ -181,6 +181,73 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+// 按 JSON 语法逐字符扫描，解码成员名后发现同一对象重复即拒绝；不回写、不重新序列化原文。
+export function hasDuplicateJsonMembers(text: string, maxDepth = MAX_JSON_INSPECT_DEPTH): boolean {
+  let i = 0;
+  const skipWs = (): void => {
+    while (i < text.length && ' \t\n\r'.includes(text[i]!)) i++;
+  };
+  const readString = (): string => {
+    const start = i;
+    i++;
+    while (i < text.length && text[i] !== '"') i += text[i] === '\\' ? 2 : 1;
+    if (i >= text.length) throw new SyntaxError('unterminated-string');
+    i++;
+    return JSON.parse(text.slice(start, i)) as string;
+  };
+  const visit = (depth: number): boolean => {
+    if (depth > maxDepth) return true;
+    skipWs();
+    const ch = text[i];
+    if (ch === '{') {
+      i++;
+      const seen = new Set<string>();
+      skipWs();
+      if (text[i] === '}') { i++; return false; }
+      while (true) {
+        skipWs();
+        if (text[i] !== '"') throw new SyntaxError('expected-key');
+        const key = readString();
+        if (seen.has(key)) return true;
+        seen.add(key);
+        skipWs();
+        if (text[i] !== ':') throw new SyntaxError('expected-colon');
+        i++;
+        if (visit(depth + 1)) return true;
+        skipWs();
+        if (text[i] === ',') { i++; continue; }
+        if (text[i] === '}') { i++; return false; }
+        throw new SyntaxError('expected-object-end');
+      }
+    }
+    if (ch === '[') {
+      i++;
+      skipWs();
+      if (text[i] === ']') { i++; return false; }
+      while (true) {
+        if (visit(depth + 1)) return true;
+        skipWs();
+        if (text[i] === ',') { i++; continue; }
+        if (text[i] === ']') { i++; return false; }
+        throw new SyntaxError('expected-array-end');
+      }
+    }
+    if (ch === '"') {
+      readString();
+      return false;
+    }
+    while (i < text.length && !',]} \t\n\r'.includes(text[i]!)) i++;
+    return false;
+  };
+  try {
+    const duplicate = visit(0);
+    skipWs();
+    return duplicate || i !== text.length;
+  } catch {
+    return true;
+  }
+}
+
 function isSafeWhitelistedMemoryJson(value: unknown, depth = 0): boolean {
   if (depth > MAX_JSON_INSPECT_DEPTH) {
     return false;
@@ -342,11 +409,47 @@ function digestBytes(bytes: Uint8Array): string {
   return `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 }
 
+// 调用方在首次等待前锁定的身份；导出只认这份身份，之后调用方对象变化即视为篡改。
+export interface MagpieSelectionLock {
+  readonly selection: MagpieMemorySelection | undefined;
+  readonly logicalId: unknown;
+  readonly adapter: unknown;
+  readonly requestedScopes: unknown;
+}
+
+export function lockMagpieSelection(selection: MagpieMemorySelection | undefined): MagpieSelectionLock {
+  return Object.freeze({
+    selection,
+    logicalId: selection?.logicalId,
+    adapter: selection?.adapter,
+    requestedScopes: Array.isArray(selection?.requestedScopes)
+      ? Object.freeze([...selection.requestedScopes])
+      : selection?.requestedScopes,
+  });
+}
+
+function lockStillMatches(lock: MagpieSelectionLock): boolean {
+  const current = lock.selection;
+  if (current?.logicalId !== lock.logicalId || current?.adapter !== lock.adapter) return false;
+  const now = current?.requestedScopes;
+  const before = lock.requestedScopes;
+  if (!Array.isArray(before) || !Array.isArray(now)) return now === before;
+  return now.length === before.length && before.every((scope, i) => now[i] === scope);
+}
+
 export async function exportMagpieCandidates(
   selection: MagpieMemorySelection | undefined,
   maxItemBytes = DEFAULT_MAGPIE_MAX_ITEM_BYTES,
   getCurrentSelection?: () => unknown,
+  lock?: MagpieSelectionLock,
 ): Promise<MagpieExportOutcome> {
+  if (lock !== undefined && !lockStillMatches(lock)) {
+    const lockedId = isValidLogicalId(lock.logicalId) ? lock.logicalId : 'magpie-unconfigured';
+    return {
+      ok: false,
+      blocked: { source: 'magpie-memory', logicalId: lockedId, reason: 'magpie-adapter-mutated' },
+    };
+  }
   const safeLogicalId =
     selection && isValidLogicalId(selection.logicalId)
       ? selection.logicalId
@@ -497,9 +600,19 @@ export async function exportMagpieCandidates(
     }
   }
 
-  // 若受控替身提供合成合并行为探针，在导出前实证非破坏性合并语义
+  // 能力声明不等于行为证明：必须先用受控探针证实非破坏性合并，缺失即在导出前阻断
+  if (verifyMergeFn === undefined) {
+    return {
+      ok: false,
+      blocked: {
+        source: 'magpie-memory',
+        logicalId,
+        reason: 'magpie-merge-semantics-unverified',
+      },
+    };
+  }
   let mergeContractVerified = false;
-  if (verifyMergeFn !== undefined) {
+  {
     let probeResult: unknown;
     try {
       const probe: MagpieMergeProbe = Object.freeze({
@@ -712,6 +825,16 @@ export async function exportMagpieCandidates(
     }
 
     if (item.mediaType === 'application/json') {
+      if (hasDuplicateJsonMembers(item.content)) {
+        return {
+          ok: false,
+          blocked: {
+            source: 'magpie-memory',
+            logicalId,
+            reason: 'magpie-payload-forbidden-fields',
+          },
+        };
+      }
       let parsedJson: unknown;
       try {
         parsedJson = JSON.parse(item.content);

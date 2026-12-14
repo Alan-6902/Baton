@@ -333,8 +333,33 @@ export function findForbiddenAncestorKind(
 
 export function hasDirectorySyncMarkerSync(dirPath: string): boolean {
   for (const marker of SYNC_MARKER_RELATIVE_PATHS) {
+    // 多段标记先逐段确认中间目录真实存在且不是软链，避免跳到库外再探测终点
+    const segments = marker.split('/');
+    let cursor = dirPath;
+    let reachable = true;
+    for (let i = 0; i < segments.length - 1; i++) {
+      cursor = join(cursor, segments[i]!);
+      let info;
+      try {
+        info = lstatSync(cursor);
+      } catch (error) {
+        if (isErrnoCode(error, 'ENOENT', 'ENOTDIR')) {
+          reachable = false;
+          break;
+        }
+        return true;
+      }
+      if (info.isSymbolicLink()) {
+        throw new ObsidianLinkError('symlink-escape');
+      }
+      if (!info.isDirectory()) {
+        reachable = false;
+        break;
+      }
+    }
+    if (!reachable) continue;
     try {
-      lstatSync(join(dirPath, marker));
+      lstatSync(join(cursor, segments[segments.length - 1]!));
       return true;
     } catch (error) {
       if (isErrnoCode(error, 'ENOENT', 'ENOTDIR')) {

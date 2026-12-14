@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, link, mkdir, mkdtemp, realpath, rename, symlink, truncate, writeFile } from 'node:fs/promises';
+import { lstatSync } from 'node:fs';
+import { chmod, link, mkdir, mkdtemp, open, readdir, realpath, rename, symlink, truncate, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -13,6 +14,15 @@ import {
   type Scope,
 } from '../../src/workbench/knowledge/sources.js';
 
+// 透传真实临时文件操作，确认被拒绝的文件和目录在读取前就被拦下。
+vi.mock('node:fs/promises', async original => {
+  const fs = await original<typeof import('node:fs/promises')>();
+  return { ...fs, open: vi.fn(fs.open), readdir: vi.fn(fs.readdir) };
+});
+vi.mock('node:fs', async original => {
+  const fs = await original<typeof import('node:fs')>();
+  return { ...fs, lstatSync: vi.fn(fs.lstatSync) };
+});
 const roots: string[] = [];
 const lockedDirs: string[] = [];
 
@@ -93,9 +103,202 @@ function makeIsolatedMagpieAdapter(
     items,
     ...payloadOverrides,
   }));
-  const adapter: MagpieMemoryAdapter = { describeCapabilities, exportMemories };
-  return { adapter, describeCapabilities, exportMemories };
+  const verifyMergeSemantics = vi.fn(async () => ({
+    unchanged: 'update-from-remote',
+    localOnly: 'preserve-local',
+    bothModified: 'preserve-both-mark-conflict',
+    remoteDeleted: 'preserve-local-mark-deleted',
+  }));
+  const adapter: MagpieMemoryAdapter = { describeCapabilities, exportMemories, verifyMergeSemantics };
+  return { adapter, describeCapabilities, exportMemories, verifyMergeSemantics };
 }
+
+describe('采集开始时的授权范围', () => {
+  it.each(['改为整库', '追加库'] as const)('%s 不扩大已发起的单文件选择，也不冻结调用方', async change => {
+    const root = await makeTempRoot();
+    const extra = await makeTempRoot();
+    await mkdir(join(root, 'sibling'));
+    const chosen = join(root, 'chosen.md');
+    await writeFile(chosen, '# 已选');
+    await writeFile(join(root, 'sibling', 'other.md'), '# 未选');
+    await writeFile(join(extra, 'extra.md'), '# 新增库');
+    const binding = { vaultId: 'first', vaultName: '笔记', rootPath: root };
+    const vault: { binding: Binding; mode: 'subpaths' | 'vault'; subpaths: string[] } = {
+      binding, mode: 'subpaths', subpaths: ['chosen.md'],
+    };
+    const obsidian = [vault];
+    const pending = collectSelection({ selectedSources: ['obsidian'], obsidian });
+    if (change === '改为整库') {
+      vault.mode = 'vault';
+      vault.subpaths.length = 0;
+    } else {
+      obsidian.push({ binding: { ...binding, vaultId: 'second', rootPath: extra }, mode: 'vault', subpaths: [] });
+    }
+    const result = await pending;
+    expect(vi.mocked(readdir).mock.calls.map(([path]) => path)).not.toContain(root);
+    expect(vi.mocked(readdir).mock.calls.map(([path]) => path)).not.toContain(join(root, 'sibling'));
+    expect(vi.mocked(readdir).mock.calls.map(([path]) => path)).not.toContain(extra);
+    const opened = vi.mocked(open).mock.calls.map(([path]) => path);
+    expect(opened).toContain(chosen);
+    expect(opened).not.toContain(join(root, 'sibling', 'other.md'));
+    expect(opened).not.toContain(join(extra, 'extra.md'));
+    expect(result.entries.map(entry => entry.relativePath)).toEqual(['chosen.md']);
+  });
+
+  it('跨来源等待读取时固定项目、库、子路径、大小限制与声明内容', async () => {
+    const root = await makeTempRoot();
+    const extra = await makeTempRoot();
+    for (const dir of [root, extra]) {
+      await writeFile(join(dir, 'a.md'), '# a');
+      await writeFile(join(dir, 'b.md'), '# b');
+    }
+    const project = { logicalId: 'project', rootPath: root, subpaths: ['a.md'] };
+    const binding = { vaultId: 'vault', vaultName: '库', rootPath: root };
+    const declaration = makePortableDeclaration();
+    const limits = { maxMarkdownBytes: 4096 };
+    const pending = collectSelection({
+      selectedSources: ['personal-memory', 'project-memory', 'obsidian', 'portable-config'],
+      personalMemory: [{ logicalId: 'me', rootPath: root, subpaths: ['a.md'] }],
+      projectMemory: [project], obsidian: [{ mode: 'subpaths', binding, subpaths: ['a.md'] }],
+      portableConfig: [{ logicalId: 'cfg', declaration }], limits,
+    });
+    project.rootPath = binding.rootPath = extra;
+    project.logicalId = binding.vaultId = 'later';
+    project.subpaths[0] = 'b.md';
+    declaration.team.id = 'later';
+    limits.maxMarkdownBytes = 1;
+    const result = await pending;
+    expect(vi.mocked(open).mock.calls.some(([file]) => String(file).startsWith(`${extra}/`))).toBe(false);
+    expect(result.entries.map(e => e.logicalId).sort()).toEqual(['cfg', 'me', 'project', 'vault']);
+    const cfg = result.entries.find(e => e.logicalId === 'cfg')!;
+    expect(JSON.parse(Buffer.from(cfg.bytes).toString()).team.id).toBe('portable-team');
+  });
+
+  it('后置选区非法时不先读取前一来源', async () => {
+    const root = await makeTempRoot();
+    const note = join(root, 'a.md');
+    await writeFile(note, '# a');
+    await expect(collectSelection({
+      selectedSources: ['personal-memory', 'project-memory'],
+      personalMemory: [{ logicalId: 'me', rootPath: root }],
+      projectMemory: [{ logicalId: 'p', rootPath: root, subpaths: ['../bad.md'] }],
+    })).rejects.toMatchObject({ code: 'path-traversal' });
+    expect(vi.mocked(open).mock.calls.map(([path]) => path)).not.toContain(note);
+    expect(vi.mocked(readdir).mock.calls.map(([path]) => path)).not.toContain(root);
+  });
+
+  it('不能在前一项读取期间撤掉已知同步范围或换成未批准的来源', async () => {
+    const root = await makeTempRoot();
+    const other = await makeTempRoot();
+    await writeFile(join(root, 'a.md'), '# a');
+    await writeFile(join(other, 'b.md'), '# b');
+    const existingSyncRoots = [other];
+    const first = { logicalId: 'me', rootPath: root };
+    const pending = collectSelection({
+      selectedSources: ['personal-memory', 'project-memory'], personalMemory: [first],
+      projectMemory: [{ logicalId: 'project', rootPath: other, existingSyncRoots }],
+    });
+    existingSyncRoots.pop();
+    await expect(pending).rejects.toMatchObject({ code: 'duplicate-sync-conflict' });
+    expect(vi.mocked(open).mock.calls.map(([path]) => path)).not.toContain(join(other, 'b.md'));
+    const original = makeIsolatedMagpieAdapter([]);
+    const later = makeIsolatedMagpieAdapter([]);
+    const magpie = { logicalId: 'm', adapter: original.adapter };
+    const read = collectSelection({
+      selectedSources: ['personal-memory', 'magpie-memory'], personalMemory: [first], magpie,
+    });
+    magpie.adapter = later.adapter;
+    expect((await read).blockedSources[0]?.reason).toBe('magpie-adapter-mutated');
+    expect(later.describeCapabilities).not.toHaveBeenCalled();
+    expect(later.exportMemories).not.toHaveBeenCalled();
+    expect(original.exportMemories).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])('设置目录为软链时不探测库外标记（存在=%s）', async present => {
+    const root = await makeTempRoot();
+    const outside = await makeTempRoot();
+    const settings = join(root, '.obsidian');
+    await symlink(outside, settings);
+    if (present) await writeFile(join(outside, 'sync.json'), '{}');
+    await writeFile(join(root, 'a.md'), '# a');
+    const binding = { vaultId: 'v', vaultName: '库', rootPath: root, trigger: 'user-action' } as const;
+    const read = collectSelection({
+      selectedSources: ['obsidian'], obsidian: [{ mode: 'subpaths', binding, subpaths: ['a.md'] }],
+    });
+    await expect(read).rejects.toMatchObject({ code: 'symlink-escape' });
+    expect(() => noteLink(binding, 'a.md')).toThrow(expect.objectContaining({ code: 'symlink-escape' }));
+    const inspected = vi.mocked(lstatSync).mock.calls.map(([path]) => path);
+    expect(inspected).toContain(settings);
+    expect(inspected).not.toContain(join(settings, 'sync.json'));
+    expect(inspected).not.toContain(join(outside, 'sync.json'));
+  });
+});
+
+describe('Magpie 合并证明与 JSON 原文边界', () => {
+  type MergeCase = readonly [string, (adapter: MagpieMemoryAdapter) => void];
+  const missingOrInvalid: readonly MergeCase[] = [
+    ['缺少证明', adapter => { delete adapter.verifyMergeSemantics; }],
+    ['证明异常', adapter => { adapter.verifyMergeSemantics = vi.fn(async () => { throw new Error('probe'); }); }],
+    ['行为不匹配', adapter => {
+      adapter.verifyMergeSemantics = vi.fn(async () => ({
+        unchanged: 'update-from-remote', localOnly: 'preserve-local',
+        bothModified: 'overwrite-local', remoteDeleted: 'preserve-local-mark-deleted',
+      }));
+    }],
+  ];
+
+  it.each(missingOrInvalid)('%s时两个入口都在导出前阻断', async (_name, mutate) => {
+    for (const entry of ['memoryExport', 'collectSelection'] as const) {
+      const fixture = makeIsolatedMagpieAdapter([{ relativePath: 'notes/a.md', content: '# a', mediaType: 'text/markdown' }]);
+      mutate(fixture.adapter);
+      const scope: Scope = { selectedSources: ['magpie-memory'], magpie: { logicalId: 'merge', adapter: fixture.adapter } };
+      const result = entry === 'memoryExport' ? await memoryExport(scope) : await collectSelection(scope);
+      expect(fixture.exportMemories).not.toHaveBeenCalled();
+      expect(result.status).toBe('blocked');
+      expect(result.entries).toEqual([]);
+      expect(result.blockedSources[0]?.reason).toBe('magpie-merge-semantics-unverified');
+    }
+  });
+
+  it('有效合并证明保留合法 JSON 的原始字节', async () => {
+    const content = '{\n  "preferences": { "style": "简洁" },\n  "tags": ["隔离"]\n}\n';
+    for (const entry of ['memoryExport', 'collectSelection'] as const) {
+      const fixture = makeIsolatedMagpieAdapter([{ relativePath: 'facts/a.json', content, mediaType: 'application/json' }]);
+      const scope: Scope = { selectedSources: ['magpie-memory'], magpie: { logicalId: 'json', adapter: fixture.adapter } };
+      const result = entry === 'memoryExport' ? await memoryExport(scope) : await collectSelection(scope);
+      expect(fixture.verifyMergeSemantics).toHaveBeenCalledOnce();
+      expect(result.status).toBe('ready');
+      expect(Buffer.from(result.entries[0]!.bytes).toString('utf8')).toBe(content);
+      expect(result.manifest.sourceSummaries[0]?.mergeContractVerified).toBe(true);
+    }
+  });
+
+  it.each([
+    ['顶层重复成员', '{"preferences":{"accessToken":false},"preferences":{"style":"compact"}}'],
+    ['嵌套重复成员', '{"preferences":{"style":"a","style":"b"}}'],
+    ['转义后同名', '{"preferences":{"style":"a","\\u0073tyle":"b"}}'],
+  ])('%s整体拒收且不带出原始字节', async (_name, content) => {
+    for (const entry of ['memoryExport', 'collectSelection'] as const) {
+      const fixture = makeIsolatedMagpieAdapter([{ relativePath: 'facts/a.json', content, mediaType: 'application/json' }]);
+      const scope: Scope = { selectedSources: ['magpie-memory'], magpie: { logicalId: 'dup', adapter: fixture.adapter } };
+      const result = entry === 'memoryExport' ? await memoryExport(scope) : await collectSelection(scope);
+      expect(result.status).toBe('blocked');
+      expect(result.entries).toEqual([]);
+      expect(result.blockedSources[0]?.reason).toBe('magpie-payload-forbidden-fields');
+    }
+  });
+
+  it('同类：便携配置文件含重复成员时整份拒绝', async () => {
+    const root = await makeTempRoot();
+    const file = join(root, 'portable.json');
+    const declaration = JSON.stringify(makePortableDeclaration());
+    await writeFile(file, declaration.replace('"schemaVersion":1', '"schemaVersion":1,"schemaVersion":1'), { mode: 0o600 });
+    await chmod(file, 0o600);
+    await expect(collectSelection({
+      selectedSources: ['portable-config'], portableConfig: [{ logicalId: 'cfg', filePath: file }],
+    })).rejects.toMatchObject({ code: 'invalid-portable-config' });
+  });
+});
 
 describe('scopedVault', () => {
   it('整库与选中子目录同时选择时同一笔记只计一次，且不混淆不同逻辑来源', async () => {

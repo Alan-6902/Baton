@@ -9,6 +9,8 @@ import { declaration as portableDeclarationSchema } from '../config/discover.js'
 import {
   DEFAULT_MAGPIE_MAX_ITEM_BYTES,
   exportMagpieCandidates,
+  hasDuplicateJsonMembers,
+  lockMagpieSelection,
   reconcileLogicalGroup,
 } from './magpie.js';
 import {
@@ -613,28 +615,56 @@ function parseSubpathsArray(
 }
 
 async function collectMarkdownMemories(
-  selections: readonly MarkdownMemorySelection[] | undefined,
-  source: 'personal-memory' | 'project-memory',
+  selections: readonly PlannedRoot[],
   ctx: CollectContext,
 ): Promise<void> {
+  for (const sel of selections) {
+    const canonicalRoot = await validateRootDirectory(sel.rootPath, sel.source, sel.logicalId);
+    if (existingSyncOverlap(canonicalRoot, sel.existingSync, sel.existingSyncRoots, sel.source, sel.logicalId)) {
+      throw new KnowledgeSelectionError('duplicate-sync-conflict', {
+        source: sel.source,
+        logicalId: sel.logicalId,
+      });
+    }
+    await collectScopedFilesystem(canonicalRoot, sel.subpaths, sel.source, sel.logicalId, ctx);
+  }
+}
+
+interface PlannedRoot {
+  readonly source: 'personal-memory' | 'project-memory' | 'obsidian';
+  readonly logicalId: string;
+  readonly rootPath: string;
+  readonly existingSync: ExistingSyncProvider | null | undefined;
+  readonly existingSyncRoots: readonly string[] | undefined;
+  readonly subpaths: readonly string[] | undefined;
+}
+
+// 在首次读取前固定 Markdown 选区：复制绑定、同步范围与子路径，之后修改调用方对象不影响本次采集。
+function planMarkdownMemories(
+  selections: readonly MarkdownMemorySelection[] | undefined,
+  source: 'personal-memory' | 'project-memory',
+): readonly PlannedRoot[] {
   if (!Array.isArray(selections) || selections.length === 0) {
     throw new KnowledgeSelectionError('invalid-scope', { source });
   }
-  for (const sel of selections) {
-    if (!isPlainRecord(sel) || !isValidLogicalId(sel.logicalId) || typeof sel.rootPath !== 'string') {
-      throw new KnowledgeSelectionError('invalid-scope', { source });
-    }
-    assertOnlyAllowedKeys(sel, ALLOWED_MARKDOWN_SEL_KEYS, source);
-    const logicalId = sel.logicalId;
-    const existingSync = parseExistingSyncProvider(sel.existingSync, source, logicalId);
-    const existingSyncRoots = assertValidExistingSyncRoots(sel.existingSyncRoots, source, logicalId);
-    const subpaths = parseSubpathsArray(sel.subpaths, source, logicalId, false);
-    const canonicalRoot = await validateRootDirectory(sel.rootPath, source, logicalId);
-    if (detectExistingSyncOverlapSync(canonicalRoot, existingSync, existingSyncRoots) !== null) {
-      throw new KnowledgeSelectionError('duplicate-sync-conflict', { source, logicalId });
-    }
-    await collectScopedFilesystem(canonicalRoot, subpaths, source, logicalId, ctx);
-  }
+  return Object.freeze(
+    [...selections].map(sel => {
+      if (!isPlainRecord(sel) || !isValidLogicalId(sel.logicalId) || typeof sel.rootPath !== 'string') {
+        throw new KnowledgeSelectionError('invalid-scope', { source });
+      }
+      assertOnlyAllowedKeys(sel, ALLOWED_MARKDOWN_SEL_KEYS, source);
+      const logicalId = sel.logicalId;
+      const subpaths = parseSubpathsArray(sel.subpaths, source, logicalId, false);
+      return Object.freeze({
+        source,
+        logicalId,
+        rootPath: sel.rootPath,
+        existingSync: parseExistingSyncProvider(sel.existingSync, source, logicalId),
+        existingSyncRoots: assertValidExistingSyncRoots(sel.existingSyncRoots, source, logicalId),
+        subpaths: subpaths && Object.freeze(subpaths.map(sub => validateExplicitSubpath(sub, source, logicalId))),
+      });
+    }),
+  );
 }
 
 async function readBoundedRegularFile(
@@ -891,6 +921,39 @@ async function collectRegularFile(
   });
 }
 
+function markerPresent(
+  dirPath: string,
+  source: KnowledgeSourceKind,
+  logicalId: string,
+  relativePath?: string,
+): boolean {
+  try {
+    return hasDirectorySyncMarkerSync(dirPath);
+  } catch (error) {
+    if (error instanceof ObsidianLinkError && error.code === 'symlink-escape') {
+      throw new KnowledgeSelectionError('symlink-escape', { source, logicalId, relativePath });
+    }
+    throw error;
+  }
+}
+
+function existingSyncOverlap(
+  canonicalRoot: string,
+  existingSync: ExistingSyncProvider | null | undefined,
+  existingSyncRoots: readonly string[] | undefined,
+  source: KnowledgeSourceKind,
+  logicalId: string,
+): boolean {
+  try {
+    return detectExistingSyncOverlapSync(canonicalRoot, existingSync, existingSyncRoots) !== null;
+  } catch (error) {
+    if (error instanceof ObsidianLinkError && error.code === 'symlink-escape') {
+      throw new KnowledgeSelectionError('symlink-escape', { source, logicalId });
+    }
+    throw error;
+  }
+}
+
 async function walkDirectoryTree(
   dirAbs: string,
   dirRel: string,
@@ -944,7 +1007,7 @@ async function walkDirectoryTree(
         });
       }
       if (!info.isDirectory()) continue;
-      if (hasDirectorySyncMarkerSync(childAbs)) {
+      if (markerPresent(childAbs, source, logicalId, childRel)) {
         throw new KnowledgeSelectionError('duplicate-sync-conflict', {
           source,
           logicalId,
@@ -980,7 +1043,7 @@ async function walkDirectoryTree(
         });
         continue;
       }
-      if (hasDirectorySyncMarkerSync(childAbs)) {
+      if (markerPresent(childAbs, source, logicalId, childRel)) {
         throw new KnowledgeSelectionError('duplicate-sync-conflict', {
           source,
           logicalId,
@@ -1036,7 +1099,7 @@ async function collectScopedFilesystem(
         });
       }
       if (leafInfo.isDirectory()) {
-        if (hasDirectorySyncMarkerSync(cursorAbs)) {
+        if (markerPresent(cursorAbs, source, logicalId, cursorRel)) {
           throw new KnowledgeSelectionError('duplicate-sync-conflict', {
             source,
             logicalId,
@@ -1136,82 +1199,14 @@ async function readBoundedPrivateConfigFile(
 }
 
 async function collectPortableConfigItem(
-  item: PortableConfigSelection,
+  item: PlannedPortable,
   ctx: CollectContext,
 ): Promise<void> {
-  if (!isPlainRecord(item) || !isValidLogicalId(item.logicalId)) {
-    throw new KnowledgeSelectionError('invalid-portable-config', { source: 'portable-config' });
-  }
-  assertOnlyAllowedKeys(item, ALLOWED_PORTABLE_CFG_KEYS, 'portable-config');
-  const hasDecl = item.declaration !== undefined;
-  const hasFile = item.filePath !== undefined;
-  if (hasDecl === hasFile) {
-    throw new KnowledgeSelectionError('invalid-portable-config', {
-      source: 'portable-config',
-      logicalId: item.logicalId,
-    });
-  }
-
-  let relPath = 'portable-config.json';
-  if (item.relativePath !== undefined) {
-    try {
-      relPath = assertSafeRelativePath(item.relativePath, {
-        requireMarkdown: false,
-        rejectForbiddenSegments: true,
-      });
-    } catch (error) {
-      if (error instanceof ObsidianLinkError) {
-        const mapped: KnowledgeErrorCode =
-          error.code === 'absolute-path'
-            ? 'absolute-path'
-            : error.code === 'path-traversal'
-              ? 'path-traversal'
-              : 'invalid-portable-config';
-        throw new KnowledgeSelectionError(mapped, {
-          source: 'portable-config',
-          logicalId: item.logicalId,
-        });
-      }
-      throw error;
-    }
-    if (extname(relPath).toLowerCase() !== '.json') {
-      throw new KnowledgeSelectionError('invalid-portable-config', {
-        source: 'portable-config',
-        logicalId: item.logicalId,
-      });
-    }
-  }
-
   let rawDeclaration: unknown;
-  if (hasDecl) {
+  if (item.filePath === undefined) {
     rawDeclaration = item.declaration;
   } else {
-    const filePath = item.filePath!;
-    if (typeof filePath !== 'string' || !isAbsolute(filePath) || CONTROL_CHAR_PATTERN.test(filePath)) {
-      throw new KnowledgeSelectionError('invalid-portable-config', {
-        source: 'portable-config',
-        logicalId: item.logicalId,
-      });
-    }
-    if (filePath.includes('\\') || filePath.split('/').some(seg => seg === '.' || seg === '..')) {
-      throw new KnowledgeSelectionError('path-traversal', {
-        source: 'portable-config',
-        logicalId: item.logicalId,
-      });
-    }
-    const ancestorKind = findForbiddenAncestorKind(filePath);
-    if (ancestorKind !== null) {
-      throw new KnowledgeSelectionError(ancestorKind, {
-        source: 'portable-config',
-        logicalId: item.logicalId,
-      });
-    }
-    if (isHiddenMachineFile(basename(filePath))) {
-      throw new KnowledgeSelectionError('forbidden-directory', {
-        source: 'portable-config',
-        logicalId: item.logicalId,
-      });
-    }
+    const filePath = item.filePath;
     // 校验父目录非软链、无禁区祖先且无用户自建目录别名
     await validateRootDirectory(dirname(filePath), 'portable-config', item.logicalId);
     try {
@@ -1219,7 +1214,11 @@ async function collectPortableConfigItem(
         filePath,
         Math.min(ctx.limits.maxMarkdownBytes, DEFAULT_MAX_PORTABLE_CONFIG_BYTES),
       );
-      rawDeclaration = JSON.parse(fileBytes.toString('utf8'));
+      const text = fileBytes.toString('utf8');
+      if (hasDuplicateJsonMembers(text)) {
+        throw new Error('duplicate-json-member');
+      }
+      rawDeclaration = JSON.parse(text);
     } catch {
       throw new KnowledgeSelectionError('invalid-portable-config', {
         source: 'portable-config',
@@ -1248,13 +1247,84 @@ async function collectPortableConfigItem(
   ctx.candidates.push({
     source: 'portable-config',
     logicalId: item.logicalId,
-    relativePath: relPath,
+    relativePath: item.relPath,
     kind: 'portable-config',
     mediaType: 'application/json',
     bytes,
     sizeBytes: bytes.byteLength,
     digest: sha256Digest(bytes),
   });
+}
+
+interface PlannedPortable {
+  readonly logicalId: string;
+  readonly relPath: string;
+  readonly declaration?: unknown;
+  readonly filePath?: string;
+}
+
+// 在首次读取前固定便携配置：内联声明立即复制为独立 JSON 快照，文件路径先完成全部同步校验。
+function planPortableConfigItem(item: PortableConfigSelection): PlannedPortable {
+  if (!isPlainRecord(item) || !isValidLogicalId(item.logicalId)) {
+    throw new KnowledgeSelectionError('invalid-portable-config', { source: 'portable-config' });
+  }
+  assertOnlyAllowedKeys(item, ALLOWED_PORTABLE_CFG_KEYS, 'portable-config');
+  const logicalId = item.logicalId;
+  const hasDecl = item.declaration !== undefined;
+  const hasFile = item.filePath !== undefined;
+  if (hasDecl === hasFile) {
+    throw new KnowledgeSelectionError('invalid-portable-config', { source: 'portable-config', logicalId });
+  }
+
+  let relPath = 'portable-config.json';
+  if (item.relativePath !== undefined) {
+    try {
+      relPath = assertSafeRelativePath(item.relativePath, {
+        requireMarkdown: false,
+        rejectForbiddenSegments: true,
+      });
+    } catch (error) {
+      if (error instanceof ObsidianLinkError) {
+        const mapped: KnowledgeErrorCode =
+          error.code === 'absolute-path'
+            ? 'absolute-path'
+            : error.code === 'path-traversal'
+              ? 'path-traversal'
+              : 'invalid-portable-config';
+        throw new KnowledgeSelectionError(mapped, { source: 'portable-config', logicalId });
+      }
+      throw error;
+    }
+    if (extname(relPath).toLowerCase() !== '.json') {
+      throw new KnowledgeSelectionError('invalid-portable-config', { source: 'portable-config', logicalId });
+    }
+  }
+
+  if (hasDecl) {
+    let declaration: unknown;
+    try {
+      declaration = JSON.parse(JSON.stringify(item.declaration));
+    } catch {
+      throw new KnowledgeSelectionError('invalid-portable-config', { source: 'portable-config', logicalId });
+    }
+    return Object.freeze({ logicalId, relPath, declaration });
+  }
+
+  const filePath = item.filePath;
+  if (typeof filePath !== 'string' || !isAbsolute(filePath) || CONTROL_CHAR_PATTERN.test(filePath)) {
+    throw new KnowledgeSelectionError('invalid-portable-config', { source: 'portable-config', logicalId });
+  }
+  if (filePath.includes('\\') || filePath.split('/').some(seg => seg === '.' || seg === '..')) {
+    throw new KnowledgeSelectionError('path-traversal', { source: 'portable-config', logicalId });
+  }
+  const ancestorKind = findForbiddenAncestorKind(filePath);
+  if (ancestorKind !== null) {
+    throw new KnowledgeSelectionError(ancestorKind, { source: 'portable-config', logicalId });
+  }
+  if (isHiddenMachineFile(basename(filePath))) {
+    throw new KnowledgeSelectionError('forbidden-directory', { source: 'portable-config', logicalId });
+  }
+  return Object.freeze({ logicalId, relPath, filePath });
 }
 
 function deduplicateExcluded(items: readonly ExcludedItem[]): readonly ExcludedItem[] {
@@ -1451,7 +1521,32 @@ export async function collectSelection(scope: Scope): Promise<PortableSet> {
     throw new KnowledgeSelectionError('unselected-source', { source: 'portable-config' });
   }
 
+  // 首次 await 之前一次性校验并复制全部选区；之后只按此快照读取，调用方对象不被冻结也不再被读取。
   const limits = resolveLimits(scope.limits);
+  const personal = selectedSet.has('personal-memory')
+    ? planMarkdownMemories(scope.personalMemory, 'personal-memory')
+    : [];
+  const project = selectedSet.has('project-memory')
+    ? planMarkdownMemories(scope.projectMemory, 'project-memory')
+    : [];
+  const vaults = selectedSet.has('obsidian') ? planObsidianVaults(scope.obsidian) : [];
+  let magpieSelection: MagpieMemorySelection | undefined;
+  if (selectedSet.has('magpie-memory') && scope.magpie !== undefined) {
+    if (!isPlainRecord(scope.magpie)) {
+      throw new KnowledgeSelectionError('invalid-scope', { source: 'magpie-memory' });
+    }
+    assertOnlyAllowedKeys(scope.magpie, ALLOWED_MAGPIE_SEL_KEYS, 'magpie-memory');
+    magpieSelection = scope.magpie;
+  }
+  const magpieLock = lockMagpieSelection(magpieSelection);
+  let portable: readonly PlannedPortable[] = [];
+  if (selectedSet.has('portable-config')) {
+    if (!Array.isArray(scope.portableConfig) || scope.portableConfig.length === 0) {
+      throw new KnowledgeSelectionError('invalid-scope', { source: 'portable-config' });
+    }
+    portable = Object.freeze([...scope.portableConfig].map(planPortableConfigItem));
+  }
+
   const ctx: CollectContext = {
     limits,
     candidates: [],
@@ -1464,91 +1559,18 @@ export async function collectSelection(scope: Scope): Promise<PortableSet> {
     { readonly mergeSemantics: MagpieMergeSemantics; readonly mergeContractVerified: boolean }
   >();
 
-  // 1. 个人 Markdown 记忆
-  if (selectedSet.has('personal-memory')) {
-    await collectMarkdownMemories(scope.personalMemory, 'personal-memory', ctx);
-  }
+  // 1–3. 个人记忆、项目记忆与 Obsidian 整库或选中子目录
+  await collectMarkdownMemories(personal, ctx);
+  await collectMarkdownMemories(project, ctx);
+  await collectMarkdownMemories(vaults, ctx);
 
-  // 2. 项目 Markdown 记忆
-  if (selectedSet.has('project-memory')) {
-    await collectMarkdownMemories(scope.projectMemory, 'project-memory', ctx);
-  }
-
-  // 3. Obsidian 整库或选中子目录
-  if (selectedSet.has('obsidian')) {
-    if (!Array.isArray(scope.obsidian) || scope.obsidian.length === 0) {
-      throw new KnowledgeSelectionError('invalid-scope', { source: 'obsidian' });
-    }
-    for (const vaultSel of scope.obsidian) {
-      if (!isPlainRecord(vaultSel)) {
-        throw new KnowledgeSelectionError('invalid-scope', { source: 'obsidian' });
-      }
-      assertOnlyAllowedKeys(vaultSel, ALLOWED_OBSIDIAN_SEL_KEYS, 'obsidian');
-      const parsedBinding = bindingSchema.safeParse(vaultSel.binding);
-      if (
-        !parsedBinding.success ||
-        !isValidLogicalId(parsedBinding.data.vaultId) ||
-        !isValidVaultName(parsedBinding.data.vaultName) ||
-        !parsedBinding.data.rootPath
-      ) {
-        throw new KnowledgeSelectionError('invalid-scope', { source: 'obsidian' });
-      }
-      const binding = parsedBinding.data;
-      const bindingRoot = binding.rootPath;
-      if (!bindingRoot) {
-        throw new KnowledgeSelectionError('invalid-scope', { source: 'obsidian' });
-      }
-      const logicalId = binding.vaultId;
-      const existingSyncRoots = assertValidExistingSyncRoots(
-        binding.existingSyncRoots,
-        'obsidian',
-        logicalId,
-      );
-      if (vaultSel.mode !== 'vault' && vaultSel.mode !== 'subpaths') {
-        throw new KnowledgeSelectionError('invalid-scope', { source: 'obsidian', logicalId });
-      }
-      const subpaths = parseSubpathsArray(
-        vaultSel.subpaths,
-        'obsidian',
-        logicalId,
-        vaultSel.mode === 'subpaths',
-      );
-      if (vaultSel.mode === 'vault' && subpaths !== undefined && subpaths.length > 0) {
-        throw new KnowledgeSelectionError('invalid-scope', { source: 'obsidian', logicalId });
-      }
-
-      const canonicalRoot = await validateRootDirectory(bindingRoot, 'obsidian', logicalId);
-      if (
-        detectExistingSyncOverlapSync(canonicalRoot, binding.existingSync, existingSyncRoots) !==
-        null
-      ) {
-        throw new KnowledgeSelectionError('duplicate-sync-conflict', {
-          source: 'obsidian',
-          logicalId,
-        });
-      }
-      await collectScopedFilesystem(
-        canonicalRoot,
-        vaultSel.mode === 'subpaths' ? subpaths : undefined,
-        'obsidian',
-        logicalId,
-        ctx,
-      );
-    }
-  }
-
-  // 4. Magpie 原生记忆（隔离合成能力契约）
+  // 4. Magpie 原生记忆（隔离合成能力契约，方法与选区快照由导出函数锁定并在每次等待后复核）
   if (selectedSet.has('magpie-memory')) {
-    if (scope.magpie !== undefined) {
-      if (!isPlainRecord(scope.magpie)) {
-        throw new KnowledgeSelectionError('invalid-scope', { source: 'magpie-memory' });
-      }
-      assertOnlyAllowedKeys(scope.magpie, ALLOWED_MAGPIE_SEL_KEYS, 'magpie-memory');
-    }
     const outcome = await exportMagpieCandidates(
-      scope.magpie,
+      magpieSelection,
       Math.min(limits.maxMarkdownBytes, DEFAULT_MAGPIE_MAX_ITEM_BYTES),
       () => scope.magpie,
+      magpieLock,
     );
     if (!outcome.ok) {
       blockedSources.push(outcome.blocked);
@@ -1564,13 +1586,8 @@ export async function collectSelection(scope: Scope): Promise<PortableSet> {
   }
 
   // 5. 可迁移便携配置（Task 15 严格声明）
-  if (selectedSet.has('portable-config')) {
-    if (!Array.isArray(scope.portableConfig) || scope.portableConfig.length === 0) {
-      throw new KnowledgeSelectionError('invalid-scope', { source: 'portable-config' });
-    }
-    for (const cfg of scope.portableConfig) {
-      await collectPortableConfigItem(cfg, ctx);
-    }
+  for (const cfg of portable) {
+    await collectPortableConfigItem(cfg, ctx);
   }
 
   return assemblePortableSet(
@@ -1579,5 +1596,52 @@ export async function collectSelection(scope: Scope): Promise<PortableSet> {
     ctx.oversized,
     blockedSources,
     magpieMetaByGroup,
+  );
+}
+
+// 在首次读取前固定 Obsidian 选区：复制库绑定、模式、子路径与同步范围。
+function planObsidianVaults(
+  selections: readonly ObsidianVaultSelection[] | undefined,
+): readonly PlannedRoot[] {
+  if (!Array.isArray(selections) || selections.length === 0) {
+    throw new KnowledgeSelectionError('invalid-scope', { source: 'obsidian' });
+  }
+  return Object.freeze(
+    [...selections].map(vaultSel => {
+      if (!isPlainRecord(vaultSel)) {
+        throw new KnowledgeSelectionError('invalid-scope', { source: 'obsidian' });
+      }
+      assertOnlyAllowedKeys(vaultSel, ALLOWED_OBSIDIAN_SEL_KEYS, 'obsidian');
+      const parsedBinding = bindingSchema.safeParse(vaultSel.binding);
+      if (
+        !parsedBinding.success ||
+        !isValidLogicalId(parsedBinding.data.vaultId) ||
+        !isValidVaultName(parsedBinding.data.vaultName) ||
+        !parsedBinding.data.rootPath
+      ) {
+        throw new KnowledgeSelectionError('invalid-scope', { source: 'obsidian' });
+      }
+      const binding = parsedBinding.data;
+      const logicalId = binding.vaultId;
+      const mode = vaultSel.mode;
+      if (mode !== 'vault' && mode !== 'subpaths') {
+        throw new KnowledgeSelectionError('invalid-scope', { source: 'obsidian', logicalId });
+      }
+      const subpaths = parseSubpathsArray(vaultSel.subpaths, 'obsidian', logicalId, mode === 'subpaths');
+      if (mode === 'vault' && subpaths !== undefined && subpaths.length > 0) {
+        throw new KnowledgeSelectionError('invalid-scope', { source: 'obsidian', logicalId });
+      }
+      return Object.freeze({
+        source: 'obsidian' as const,
+        logicalId,
+        rootPath: binding.rootPath!,
+        existingSync: binding.existingSync,
+        existingSyncRoots: assertValidExistingSyncRoots(binding.existingSyncRoots, 'obsidian', logicalId),
+        subpaths:
+          mode === 'subpaths'
+            ? Object.freeze(subpaths!.map(sub => validateExplicitSubpath(sub, 'obsidian', logicalId)))
+            : undefined,
+      });
+    }),
   );
 }
