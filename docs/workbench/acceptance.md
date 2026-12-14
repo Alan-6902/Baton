@@ -43,6 +43,6 @@
 
 ## 4. 发行门禁与回退边界
 
-- **失败即阻断（fail-closed）**：运行 `pnpm workbench:release-check` 调用 `scripts/workbench/release-check.mjs#verifyRelease`；凡存在漏签子组件、调试标识、缺版本、缺许可或篡改许可、捆绑作者路径、缺公证/装订、Task 4 或 Task 17 未完成、缺实机证据或以模拟数据顶替实测，一律返回 `distributable: false`、`autoPublished: false` 并以非零退出码阻断。
+- **失败即阻断（fail-closed）**：运行 `pnpm workbench:release-check` 调用 `scripts/workbench/release-check.mjs#verifyRelease`；凡存在漏签子组件、调试标识、缺版本、缺许可或篡改许可、捆绑作者路径、缺公证/装订、Task 4 或 Task 17 未完成、缺实机证据或以模拟数据顶替实测，一律返回 `distributable: false`、`autoPublished: false` 并以非零退出码阻断。外部证据文件只能追加阻断，不能替代 `xcrun stapler validate` 实测、前置任务（Task 4/17）独立核验与实机项对本次核对清单 `Baton.app.manifest.json` 的 SHA-256 指纹绑定。
 - **绝不自动发布**：即使未来全部条件获准满足，`verifyRelease` 也仅输出判定结果，不执行任何上传、推送或发布动作。
 - **回退保留原则**：任一验收失败时暂停后续依赖项，应用可回到上一已验证包；绝不回滚用户自有文件，绝不伪造迁移、安装或验收完成。

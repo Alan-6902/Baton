@@ -67,7 +67,7 @@ function makePlistXml(overrides: Record<string, string | boolean | string[]> = {
   return `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict>\n${entries}\n</dict>\n</plist>\n`;
 }
 
-function makePassedRealDeviceEvidence() {
+function makePassedRealDeviceEvidence(artifactDigest?: string) {
   const realDevice: Record<string, {
     status: string;
     mode: string;
@@ -75,6 +75,7 @@ function makePassedRealDeviceEvidence() {
     osVersion: string;
     verifiedAt: string;
     evidenceRef: string;
+    artifactDigest?: string;
   }> = {};
   for (const key of REQUIRED_REAL_DEVICE_CHECKS) {
     realDevice[key] = {
@@ -84,12 +85,13 @@ function makePassedRealDeviceEvidence() {
       osVersion: '15.5',
       verifiedAt: '2026-12-14T10:00:00Z',
       evidenceRef: `acceptance-fixture:${key}`,
+      ...(artifactDigest ? { artifactDigest } : {}),
     };
   }
   return realDevice;
 }
 
-function makePassingEvidence(manifestPath: string) {
+function makePassingEvidence(manifestPath: string, artifactDigest?: string) {
   return {
     manifestPath,
     projectVersion: projectPackage.version,
@@ -106,7 +108,15 @@ function makePassingEvidence(manifestPath: string) {
       submissionId: 'notary-fixture-0001',
       notarizedAt: '2026-12-14T09:30:00Z',
     },
-    realDevice: makePassedRealDeviceEvidence(),
+    realDevice: makePassedRealDeviceEvidence(artifactDigest),
+  };
+}
+
+function makeVerifiedPrerequisites() {
+  return {
+    verified: true,
+    task4Completed: true,
+    task17Completed: true,
   };
 }
 
@@ -254,6 +264,7 @@ function makeSyntheticExec(overrides: {
   appVerifyStatus?: number;
   appDvStderr?: string;
   spctlStatus?: number;
+  staplerStatus?: number;
 } = {}) {
   const calls: Array<{ command: string; args: string[] }> = [];
   const defaultGoModules = baseLock.goModules
@@ -339,6 +350,14 @@ function makeSyntheticExec(overrides: {
         stderr: status === 0 ? 'Baton.app: accepted\nsource=Notarized Developer ID\n' : 'Baton.app: rejected\n',
       };
     }
+    if (command === '/usr/bin/xcrun' && args[0] === 'stapler' && args[1] === 'validate') {
+      const status = overrides.staplerStatus ?? 0;
+      return {
+        status,
+        stdout: status === 0 ? 'The validate action worked!\n' : '',
+        stderr: status === 0 ? '' : 'The validate action failed!\n',
+      };
+    }
     throw new Error(`unexpected-command: ${command} ${args.join(' ')}`);
   };
 
@@ -348,8 +367,13 @@ function makeSyntheticExec(overrides: {
 describe('failClosed', () => {
   it('完整正式发行夹具满足全部条件时才判可分发，且绝不自动发布', async () => {
     const fixture = await createSyntheticReleaseBundle();
+    const manifestDigest = sha256Buffer(await fs.readFile(fixture.manifestPath));
     const { exec, calls } = makeSyntheticExec();
-    const verdict = await verifyRelease(fixture.app, makePassingEvidence(fixture.manifestPath), { exec });
+    const verdict = await verifyRelease(
+      fixture.app,
+      makePassingEvidence(fixture.manifestPath, manifestDigest),
+      { exec, allowStaplerCheck: true, verifyPrerequisites: makeVerifiedPrerequisites },
+    );
 
     expect(verdict.status).toBe(RELEASE_STATUS.DISTRIBUTABLE);
     expect(verdict.localRunnable).toBe(true);
@@ -359,7 +383,8 @@ describe('failClosed', () => {
     expect(verdict.distributable).toBe(true);
     expect(verdict.autoPublished).toBe(false);
     expect(verdict.blockers).toEqual([]);
-    expect(calls.some(call => call.args.includes('--sign') || call.command.includes('xcrun'))).toBe(false);
+    expect(calls.some(call => call.command === '/usr/bin/xcrun' && call.args[0] === 'stapler' && call.args[1] === 'validate')).toBe(true);
+    expect(calls.some(call => call.args.includes('--sign') || call.args.includes('notarytool'))).toBe(false);
   });
 
   it('漏签嵌套子组件（Helpers/node 未签或混入未签辅助二进制）一律判不可分发', async () => {
@@ -494,8 +519,9 @@ describe('failClosed', () => {
 
   it('用模拟数据顶替实测、缺实机项或实机证据夹带敏感路径一律判真机验收未完成且不可分发', async () => {
     const fixture = await createSyntheticReleaseBundle();
+    const manifestDigest = sha256Buffer(await fs.readFile(fixture.manifestPath));
     const { exec: exec1 } = makeSyntheticExec();
-    const simulatedEvidence = makePassingEvidence(fixture.manifestPath);
+    const simulatedEvidence = makePassingEvidence(fixture.manifestPath, manifestDigest);
     simulatedEvidence.realDevice.noOrcaDualReviewAndDirectOrca = {
       status: 'passed',
       mode: 'simulated',
@@ -503,9 +529,14 @@ describe('failClosed', () => {
       osVersion: '15.5',
       verifiedAt: '2026-12-14T10:00:00Z',
       evidenceRef: 'FakeRunner isolated-test-double',
+      artifactDigest: manifestDigest,
     };
 
-    const verdictSim = await verifyRelease(fixture.app, simulatedEvidence, { exec: exec1 });
+    const verdictSim = await verifyRelease(fixture.app, simulatedEvidence, {
+      exec: exec1,
+      allowStaplerCheck: true,
+      verifyPrerequisites: makeVerifiedPrerequisites,
+    });
     expect(verdictSim.distributable).toBe(false);
     expect(verdictSim.localRunnable).toBe(true);
     expect(verdictSim.realDeviceVerified).toBe(false);
@@ -514,17 +545,25 @@ describe('failClosed', () => {
     expect(verdictSim.blockers.map(item => item.code)).toContain('simulated-evidence-rejected:noOrcaDualReviewAndDirectOrca');
 
     const { exec: exec2 } = makeSyntheticExec();
-    const missingDevice = makePassingEvidence(fixture.manifestPath);
+    const missingDevice = makePassingEvidence(fixture.manifestPath, manifestDigest);
     delete missingDevice.realDevice.appleSiliconCleanMac;
-    const verdictMissing = await verifyRelease(fixture.app, missingDevice, { exec: exec2 });
+    const verdictMissing = await verifyRelease(fixture.app, missingDevice, {
+      exec: exec2,
+      allowStaplerCheck: true,
+      verifyPrerequisites: makeVerifiedPrerequisites,
+    });
     expect(verdictMissing.distributable).toBe(false);
     expect(verdictMissing.status).toBe(RELEASE_STATUS.REAL_DEVICE_UNVERIFIED);
     expect(verdictMissing.blockers.map(item => item.code)).toContain('real-device-evidence-missing:appleSiliconCleanMac');
 
     const { exec: exec3 } = makeSyntheticExec();
-    const leakyEvidence = makePassingEvidence(fixture.manifestPath);
+    const leakyEvidence = makePassingEvidence(fixture.manifestPath, manifestDigest);
     leakyEvidence.realDevice.knowledgeRestore.evidenceRef = '/Users/secret/private-vault';
-    const verdictLeaky = await verifyRelease(fixture.app, leakyEvidence, { exec: exec3 });
+    const verdictLeaky = await verifyRelease(fixture.app, leakyEvidence, {
+      exec: exec3,
+      allowStaplerCheck: true,
+      verifyPrerequisites: makeVerifiedPrerequisites,
+    });
     expect(verdictLeaky.distributable).toBe(false);
     expect(verdictLeaky.blockers.map(item => item.code)).toContain('evidence-contains-sensitive-data:knowledgeRestore');
   });
@@ -634,5 +673,115 @@ describe('failClosed', () => {
     expect(notice).toContain('## 来源');
     const lines = notice.split('\n');
     expect(lines[604]).toBe('    \thttp://www.apache.org/licenses/LICENSE-2.0');
+  });
+});
+
+describe('F2 终审修复：发行检查证据只能增加阻断，禁止绕过工具核实与产物绑定', () => {
+  it('RED①：伪造全通过证据配合成功合成 exec、未开启 allowStaplerCheck 时必须不可分发且含 stapler-unvalidated', async () => {
+    const fixture = await createSyntheticReleaseBundle();
+    const manifestDigest = sha256Buffer(await fs.readFile(fixture.manifestPath));
+    const evidence = makePassingEvidence(fixture.manifestPath);
+    for (const key of REQUIRED_REAL_DEVICE_CHECKS) {
+      (evidence.realDevice[key] as Record<string, unknown>).artifactDigest = manifestDigest;
+    }
+    const { exec, calls } = makeSyntheticExec();
+
+    const verdict = await verifyRelease(fixture.app, evidence, { exec });
+    expect(verdict.distributable).toBe(false);
+    expect(verdict.releaseSigningVerified).toBe(false);
+    expect(verdict.checks.notarization.passed).toBe(false);
+    expect(verdict.blockers.map(item => item.code)).toContain('stapler-unvalidated');
+    expect(calls.some(call => call.command.includes('xcrun'))).toBe(false);
+  });
+
+  it('RED②：证据自报 Task 4、17 已完成且未提供独立 verifyPrerequisites 时仍阻断 task4-incomplete 与 task17-incomplete', async () => {
+    const fixture = await createSyntheticReleaseBundle();
+    const manifestDigest = sha256Buffer(await fs.readFile(fixture.manifestPath));
+    const evidence = makePassingEvidence(fixture.manifestPath);
+    for (const key of REQUIRED_REAL_DEVICE_CHECKS) {
+      (evidence.realDevice[key] as Record<string, unknown>).artifactDigest = manifestDigest;
+    }
+    const { exec } = makeSyntheticExec();
+
+    const verdict = await verifyRelease(fixture.app, evidence, { exec });
+    expect(verdict.distributable).toBe(false);
+    expect(verdict.tasksComplete).toBe(false);
+    expect(verdict.checks.prerequisites.passed).toBe(false);
+    expect(verdict.blockers.map(item => item.code)).toEqual(
+      expect.arrayContaining(['task4-incomplete', 'task17-incomplete']),
+    );
+  });
+
+  it('RED③：证据覆盖 projectVersion 与 package.json 不符，或 manifestPath 指向别处真实文件时一律阻断', async () => {
+    // 1) 证据覆盖 projectVersion 为错误版本（即使 Info.plist 与之碰巧相同，也必须与 package.json 冲突而阻断）
+    const fixtureVer = await createSyntheticReleaseBundle({
+      plistOverrides: {
+        CFBundleShortVersionString: '9.9.9',
+        CFBundleVersion: '9.9.9',
+      },
+    });
+    const evBadVer = makePassingEvidence(fixtureVer.manifestPath);
+    evBadVer.projectVersion = '9.9.9';
+    const { exec: exec1 } = makeSyntheticExec();
+    const verdictBadVer = await verifyRelease(fixtureVer.app, evBadVer, { exec: exec1 });
+    expect(verdictBadVer.distributable).toBe(false);
+    expect(verdictBadVer.localRunnable).toBe(false);
+    expect(verdictBadVer.checks.version.passed).toBe(false);
+    expect(verdictBadVer.blockers.map(item => item.code)).toContain('version-mismatch');
+
+    // 即使 Info.plist 与 package.json 一致，证据带不符的 projectVersion 也必须阻断
+    const fixtureVer2 = await createSyntheticReleaseBundle();
+    const evBadVer2 = makePassingEvidence(fixtureVer2.manifestPath);
+    evBadVer2.projectVersion = '8.8.8';
+    const { exec: exec1b } = makeSyntheticExec();
+    const verdictBadVer2 = await verifyRelease(fixtureVer2.app, evBadVer2, { exec: exec1b });
+    expect(verdictBadVer2.distributable).toBe(false);
+    expect(verdictBadVer2.localRunnable).toBe(false);
+    expect(verdictBadVer2.blockers.map(item => item.code)).toContain('version-mismatch');
+
+    // 2) manifestPath 指向别处另一个真实存在的伪造清单文件，必须阻断
+    const fixtureA = await createSyntheticReleaseBundle();
+    const otherDir = await scratch('bt27-other-manifest-');
+    const otherManifestPath = join(otherDir, 'Baton.app.manifest.json');
+    await fs.copyFile(fixtureA.manifestPath, otherManifestPath);
+    const evOtherManifest = makePassingEvidence(otherManifestPath);
+    const { exec: exec2 } = makeSyntheticExec();
+    const verdictOtherManifest = await verifyRelease(fixtureA.app, evOtherManifest, { exec: exec2 });
+    expect(verdictOtherManifest.distributable).toBe(false);
+    expect(verdictOtherManifest.localRunnable).toBe(false);
+    expect(verdictOtherManifest.checks.manifestFingerprints.passed).toBe(false);
+    expect(verdictOtherManifest.blockers.map(item => item.code)).toContain('manifest-mismatch');
+  });
+
+  it('RED④：实机项缺 artifactDigest 或摘要与核对清单不符时按项加 real-device 阻断，且 acceptance.md 写明证据边界', async () => {
+    const fixture = await createSyntheticReleaseBundle();
+    const { exec: exec1 } = makeSyntheticExec();
+    const missingDigestEv = makePassingEvidence(fixture.manifestPath);
+    const verdictMissing = await verifyRelease(fixture.app, missingDigestEv, { exec: exec1 });
+    expect(verdictMissing.distributable).toBe(false);
+    expect(verdictMissing.realDeviceVerified).toBe(false);
+    for (const key of REQUIRED_REAL_DEVICE_CHECKS) {
+      expect(
+        verdictMissing.blockers.some(item => item.category === 'real-device' && item.code.endsWith(`:${key}`)),
+      ).toBe(true);
+    }
+
+    const { exec: exec2 } = makeSyntheticExec();
+    const wrongDigestEv = makePassingEvidence(fixture.manifestPath);
+    const realDigest = sha256Buffer(await fs.readFile(fixture.manifestPath));
+    for (const key of REQUIRED_REAL_DEVICE_CHECKS) {
+      (wrongDigestEv.realDevice[key] as Record<string, unknown>).artifactDigest =
+        key === 'fourClis' ? 'f'.repeat(64) : realDigest;
+    }
+    const verdictWrong = await verifyRelease(fixture.app, wrongDigestEv, { exec: exec2 });
+    expect(verdictWrong.distributable).toBe(false);
+    expect(verdictWrong.realDeviceVerified).toBe(false);
+    expect(
+      verdictWrong.blockers.some(item => item.category === 'real-device' && item.code.endsWith(':fourClis')),
+    ).toBe(true);
+
+    const acceptance = await fs.readFile(join(ROOT, 'docs', 'workbench', 'acceptance.md'), 'utf8');
+    expect(acceptance).toContain('不能替代');
+    expect(acceptance).toContain('SHA-256');
   });
 });

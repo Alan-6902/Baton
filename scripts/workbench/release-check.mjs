@@ -214,13 +214,23 @@ function defaultExec(command, args) {
   return runReadOnlyTool(command, args, false);
 }
 
+function defaultVerifyPrerequisites() {
+  return {
+    verified: false,
+    task4Completed: false,
+    task17Completed: false,
+    detail: '未提供独立前置任务核验器，无法核实 Task 4 与 Task 17 完成状态',
+  };
+}
+
 /**
  * 独立核验本地包与发行条件：区分本地可运行、真机验收未完成、可分发；缺项即阻断，绝不自动发布。
+ * 原则：外部证据只能增加阻断，不能解除工具未核实的项。
  * @param {string} app
  * @param {Record<string, any>} evidence
- * @param {{ exec?: (command: string, args: string[]) => { status: number | null, stdout: string, stderr: string, error?: Error }, authorPaths?: string[], allowStaplerCheck?: boolean, root?: string }} [options]
+ * @param {{ exec?: (command: string, args: string[]) => { status: number | null, stdout: string, stderr: string, error?: Error }, authorPaths?: string[], allowStaplerCheck?: boolean, verifyPrerequisites?: (ctx: { app: string, root: string, lock: any, evidence: Record<string, any> }) => any, root?: string }} [options]
  */
-export async function verifyRelease(app, evidence, { exec = defaultExec, authorPaths = [''].slice(1), allowStaplerCheck = false, root = ROOT } = {}) {
+export async function verifyRelease(app, evidence, { exec = defaultExec, authorPaths = [''].slice(1), allowStaplerCheck = false, verifyPrerequisites = defaultVerifyPrerequisites, root = ROOT } = {}) {
   const execTool = (command, args) => {
     assertReadOnlyCommand(command, args, allowStaplerCheck);
     return exec === defaultExec ? runReadOnlyTool(command, args, allowStaplerCheck) : exec(command, args);
@@ -302,7 +312,12 @@ export async function verifyRelease(app, evidence, { exec = defaultExec, authorP
     addBlocker('runtime-lock-missing', 'local', '缺少或无法解析 Contents/Resources/runtime.lock.json');
   }
   const projectMeta = await readJsonSafe(join(root, 'package.json'));
-  const expectedVersion = evidence?.projectVersion || projectMeta?.version || '';
+  const expectedVersion = typeof projectMeta?.version === 'string' ? projectMeta.version.trim() : '';
+  const evidenceVersion = typeof evidence?.projectVersion === 'string' ? evidence.projectVersion.trim() : '';
+  const evidenceVersionMismatch = Boolean(evidenceVersion && evidenceVersion !== expectedVersion);
+  if (evidenceVersionMismatch) {
+    addBlocker('version-mismatch', 'local', `证据声明版本与 package.json 不一致: evidence=${evidenceVersion} expected=${expectedVersion || 'missing'}`);
+  }
 
   // 3. Info.plist 与版本校验（直接用本机只读 plutil 解析 XML）
   const plistResult = readPlistInfo(plistPath);
@@ -318,6 +333,8 @@ export async function verifyRelease(app, evidence, { exec = defaultExec, authorP
       addBlocker('missing-version', 'local', 'Info.plist 缺少合法版本号');
     } else if (expectedVersion && shortVer !== expectedVersion) {
       addBlocker('version-mismatch', 'local', `版本不匹配: plist=${shortVer} expected=${expectedVersion}`);
+    } else if (evidenceVersionMismatch) {
+      checks.version = { passed: false, detail: `证据版本与 package.json 不一致: ${evidenceVersion}` };
     } else if (lock && (bundleId !== lock.bundleId || plistInfo.CFBundleExecutable !== EXECUTABLE || plistInfo.CFBundlePackageType !== 'APPL' || plistInfo.LSMinimumSystemVersion !== lock.minimumSystemVersion)) {
       addBlocker('plist-mismatch', 'local', 'Info.plist 标识、可执行名或最低系统版本与版本锁不一致');
     } else {
@@ -462,9 +479,23 @@ export async function verifyRelease(app, evidence, { exec = defaultExec, authorP
     join(serviceDir, 'package.json'),
     ...(lock?.service?.files ?? []).map(file => join(serviceDir, file)),
   ];
-  const manifestCandidate = evidence?.manifestPath ?? join(dirname(app), MANIFEST);
-  const manifestExists = await fs.lstat(manifestCandidate).then(stat => stat.isFile() && !stat.isSymbolicLink(), () => false);
-  if (manifestExists) scanTargets.push(manifestCandidate);
+  // 清单路径固定为应用包同级 MANIFEST，绝不接受证据重定向到别处清单。
+  const expectedManifestPath = join(dirname(app), MANIFEST);
+  const manifestExists = await fs.lstat(expectedManifestPath).then(stat => stat.isFile() && !stat.isSymbolicLink(), () => false);
+  let manifestPathBlocked = false;
+  if (evidence?.manifestPath !== undefined && String(evidence.manifestPath).trim() !== '') {
+    const rawEvidenceManifest = String(evidence.manifestPath).trim();
+    const evidenceReal = await fs.realpath(rawEvidenceManifest).catch(() => undefined);
+    const expectedReal = manifestExists ? await fs.realpath(expectedManifestPath).catch(() => undefined) : undefined;
+    if (!evidenceReal) {
+      addBlocker('manifest-missing', 'local', '证据指定的产物清单不存在或无法解析');
+      manifestPathBlocked = true;
+    } else if (!expectedReal || evidenceReal !== expectedReal) {
+      addBlocker('manifest-mismatch', 'local', '证据指定的清单路径与本次应用包固定清单不是同一真实路径');
+      manifestPathBlocked = true;
+    }
+  }
+  const manifestRaw = manifestExists ? await fs.readFile(expectedManifestPath).catch(() => undefined) : undefined;
 
   let leakDetected = false;
   for (const target of scanTargets) {
@@ -482,6 +513,22 @@ export async function verifyRelease(app, evidence, { exec = defaultExec, authorP
     }
     if (SECRET_PATTERN.test(text)) {
       addBlocker('secret-bundled', 'local', `产物包含疑似凭据片段: ${basename(target)}`);
+      leakDetected = true;
+    }
+  }
+  if (manifestRaw) {
+    const text = manifestRaw.toString('latin1');
+    const hasHome = sensitiveRoots.some(homeRoot => homeRoot.length > 1 && manifestRaw.includes(homeRoot));
+    if (hasHome || USER_PATH_PATTERN.test(text)) {
+      addBlocker('author-path-bundled', 'local', `产物包含作者或用户路径: ${MANIFEST}`);
+      leakDetected = true;
+    }
+    if (manifestRaw.includes('magpie://')) {
+      addBlocker('magpie-claim-detected', 'local', `产物包含 magpie:// 声明: ${MANIFEST}`);
+      leakDetected = true;
+    }
+    if (SECRET_PATTERN.test(text)) {
+      addBlocker('secret-bundled', 'local', `产物包含疑似凭据片段: ${MANIFEST}`);
       leakDetected = true;
     }
   }
@@ -513,8 +560,14 @@ export async function verifyRelease(app, evidence, { exec = defaultExec, authorP
     if (fp) fingerprints[rel] = fp;
   }
 
-  if (manifestExists) {
-    const manifestData = await readJsonSafe(manifestCandidate);
+  let verifiedManifestDigest = '';
+  if (manifestRaw) {
+    let manifestData;
+    try {
+      manifestData = JSON.parse(manifestRaw.toString('utf8'));
+    } catch {
+      manifestData = undefined;
+    }
     const entries = manifestData?.artifacts;
     if (!entries || typeof entries !== 'object') {
       addBlocker('manifest-mismatch', 'local', '产物清单损坏或缺少 artifacts 字段');
@@ -528,7 +581,8 @@ export async function verifyRelease(app, evidence, { exec = defaultExec, authorP
           mismatch = true;
         }
       }
-      if (!mismatch) {
+      if (!mismatch && !manifestPathBlocked) {
+        verifiedManifestDigest = createHash('sha256').update(manifestRaw).digest('hex');
         checks.manifestFingerprints = { passed: true, detail: `已核对 ${Object.keys(entries).length} 项产物 SHA-256 指纹` };
       }
     }
@@ -611,7 +665,7 @@ export async function verifyRelease(app, evidence, { exec = defaultExec, authorP
     checks.gatekeeper = { passed: true, detail: 'spctl --assess --type execute 通过' };
   }
 
-  // 11. 公证与装订核验（默认绝不在未授权测试包上跑 xcrun stapler validate）
+  // 11. 公证与装订核验（只有真实运行 xcrun stapler validate 退出码 0 才通过；未实测一律加 stapler-unvalidated）
   const notary = evidence?.notarization;
   if (!notary || typeof notary !== 'object') {
     addBlocker('notarization-missing', 'notarization', '缺少公证记录');
@@ -635,11 +689,28 @@ export async function verifyRelease(app, evidence, { exec = defaultExec, authorP
         checks.notarization = { passed: true, detail: `已公证并装订 (${notary.submissionId})` };
       }
     } else {
-      checks.notarization = { passed: true, detail: `已核对公证与装订证据 (${notary.submissionId})` };
+      addBlocker('stapler-unvalidated', 'notarization', '未执行 xcrun stapler validate 实测，拒绝凭证据自报放行公证装订');
     }
   }
 
-  // 12. 前置计划任务完成度核验（明确阻断未完成的 Task 4 与 Task 17）
+  // 12. 前置计划任务完成度核验（不再接受证据自报解除阻断；默认无法核实即阻断 Task 4、Task 17）
+  let prereqResult;
+  try {
+    prereqResult = typeof verifyPrerequisites === 'function'
+      ? await verifyPrerequisites({ app, root, lock, evidence })
+      : undefined;
+  } catch {
+    prereqResult = undefined;
+  }
+  const task4Verified = prereqResult?.verified === true && prereqResult?.task4Completed === true;
+  const task17Verified = prereqResult?.verified === true && prereqResult?.task17Completed === true;
+  if (!task4Verified) {
+    addBlocker('task4-incomplete', 'prerequisites', '未经独立核验确认 Task 4（获准内置 Super-X 资产）已完成');
+  }
+  if (!task17Verified) {
+    addBlocker('task17-incomplete', 'prerequisites', '未经独立核验确认 Task 17（Super-X 入口与审批接线）已完成');
+  }
+
   const tasks = evidence?.tasks;
   if (!tasks || typeof tasks !== 'object') {
     addBlocker('task4-incomplete', 'prerequisites', '缺少前置任务状态，默认阻断 Task 4');
@@ -654,12 +725,12 @@ export async function verifyRelease(app, evidence, { exec = defaultExec, authorP
     if (Array.isArray(tasks.incompleteTasks) && tasks.incompleteTasks.length > 0) {
       addBlocker('prerequisite-tasks-incomplete', 'prerequisites', `存在未完成前置任务: ${tasks.incompleteTasks.join(', ')}`);
     }
-    if (!hasCategoryBlocker('prerequisites')) {
-      checks.prerequisites = { passed: true, detail: '前置计划任务（含 Task 4、Task 17）均已完成' };
-    }
+  }
+  if (!hasCategoryBlocker('prerequisites')) {
+    checks.prerequisites = { passed: true, detail: '前置计划任务（含 Task 4、Task 17）均已经独立核验完成' };
   }
 
-  // 13. 独立实机验收矩阵核验（7 项全须为真实实机通过，严拒模拟顶替与敏感信息）
+  // 13. 独立实机验收矩阵核验（7 项全须为真实实机通过，且 artifactDigest 绑定本次核对清单 SHA-256）
   const realDevice = evidence?.realDevice;
   const deviceSummary = {};
   for (const key of REQUIRED_REAL_DEVICE_CHECKS) {
@@ -670,7 +741,7 @@ export async function verifyRelease(app, evidence, { exec = defaultExec, authorP
       continue;
     }
     const mode = String(item.mode ?? '').trim().toLowerCase();
-    const rawMeta = `${item.mode ?? ''} ${item.evidenceRef ?? ''} ${item.note ?? ''} ${item.osVersion ?? ''}`;
+    const rawMeta = `${item.mode ?? ''} ${item.evidenceRef ?? ''} ${item.note ?? ''} ${item.osVersion ?? ''} ${item.artifactDigest ?? ''}`;
     if (sensitiveRoots.some(homeRoot => homeRoot.length > 1 && rawMeta.includes(homeRoot)) || USER_PATH_PATTERN.test(rawMeta) || SECRET_PATTERN.test(rawMeta)) {
       addBlocker(`evidence-contains-sensitive-data:${key}`, 'real-device', `实机证据包含敏感路径或凭据: ${key}`);
       deviceSummary[key] = 'sensitive-rejected';
@@ -689,6 +760,17 @@ export async function verifyRelease(app, evidence, { exec = defaultExec, authorP
     if (item.arch !== 'arm64' || !String(item.osVersion ?? '').trim() || !String(item.verifiedAt ?? '').trim() || !String(item.evidenceRef ?? '').trim()) {
       addBlocker(`real-device-evidence-incomplete:${key}`, 'real-device', `实机证据缺少架构、系统版本、时间或脱敏引用: ${key}`);
       deviceSummary[key] = 'incomplete';
+      continue;
+    }
+    const itemDigest = typeof item.artifactDigest === 'string' ? item.artifactDigest.trim() : '';
+    if (!itemDigest) {
+      addBlocker(`real-device-evidence-incomplete:${key}`, 'real-device', `实机证据缺少产物清单摘要 artifactDigest: ${key}`);
+      deviceSummary[key] = 'incomplete';
+      continue;
+    }
+    if (!verifiedManifestDigest || itemDigest !== verifiedManifestDigest) {
+      addBlocker(`real-device-artifact-mismatch:${key}`, 'real-device', `实机证据 artifactDigest 与本次核对清单 SHA-256 不一致: ${key}`);
+      deviceSummary[key] = 'artifact-mismatch';
       continue;
     }
     deviceSummary[key] = 'passed';
