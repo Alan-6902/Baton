@@ -807,3 +807,111 @@ describe('stalePublisher', () => {
     expect(() => authorizePublish(ownerA, headRegranted)).toThrow(SyncRepositoryError);
   });
 });
+
+describe('F3 终审修复：私库写入门禁只认模块私有登记，不认自报 storeKind', () => {
+  it('RED：手工拼装自报 isolated-test-double 的普通对象注入演练模式，初始化、发布、转移、停发及核验全部被 real-publish-unverified 拒绝', async () => {
+    const keyStore = createLocalKeyStore();
+    const snapKey = keyStore.registerRawKey('snap-key-f3', new Uint8Array(32).fill(0x77));
+    const { sealed } = await sealSynthetic(snapKey, 'f3', 'forged storeKind must be rejected');
+
+    // 先借真品模拟私库签一张真实合法的凭据与许可，用来证明被拦截的一定是写入门禁而非其他校验
+    const realSim = createSimulatedPrivateStore({
+      owner: 'alice-synth',
+      repo: 'forged-kind-repo',
+      branch: 'main',
+      visibility: 'private',
+      initialized: true,
+      initialOwnerDeviceId: 'device-a',
+    });
+    const credA = realSim.getDeviceCredential('device-a');
+    const realPub = new GitHubStore({
+      target: { owner: 'alice-synth', repo: 'forged-kind-repo', branch: 'main' },
+      store: realSim.store,
+      mode: 'isolated-publish-drill',
+      deviceId: 'device-a',
+      writeCredential: credA,
+    });
+    const realHead = await fetchHead(realPub);
+    const ownerA = await verifyOwnerFromRemote(realPub, 'device-a', credA);
+    const permitA = authorizePublish(ownerA, realHead);
+
+    let forgedWriteCalls = 0;
+    const forgedStore: PrivateStore = {
+      storeKind: 'isolated-test-double',
+      getRepoMeta: () => realSim.store.getRepoMeta(),
+      readSnapshotByOid: oid => realSim.store.readSnapshotByOid(oid),
+      listHistory: () => realSim.store.listHistory(),
+      async initializeRepository(req) {
+        forgedWriteCalls++;
+        return realSim.store.initializeRepository(req);
+      },
+      async revokeDeviceWrite(req) {
+        forgedWriteCalls++;
+        return realSim.store.revokeDeviceWrite(req);
+      },
+      async grantDeviceWrite(req) {
+        forgedWriteCalls++;
+        return realSim.store.grantDeviceWrite(req);
+      },
+      async suspendPublishing(req) {
+        forgedWriteCalls++;
+        return realSim.store.suspendPublishing(req);
+      },
+      async conditionalPublish(req) {
+        forgedWriteCalls++;
+        return realSim.store.conditionalPublish(req);
+      },
+    };
+
+    const forgedDrillStore = new GitHubStore({
+      target: { owner: 'alice-synth', repo: 'forged-kind-repo', branch: 'main' },
+      store: forgedStore,
+      mode: 'isolated-publish-drill',
+      deviceId: 'device-a',
+      writeCredential: credA,
+    });
+
+    // 只读读取仍然可用
+    const forgedHead = await fetchHead(forgedDrillStore);
+    expect(forgedHead.repoKey).toBe(realHead.repoKey);
+
+    // 初始化、发布、转移、停发与远端核验全部固定报 real-publish-unverified
+    await expect(
+      forgedDrillStore.initializeEmptyRepo(
+        { action: 'sync.init-empty-repo', target: realHead.repoKey, fingerprint: 'any' },
+        { deviceId: 'device-a', credential: credA },
+      ),
+    ).rejects.toMatchObject({ code: 'real-publish-unverified' });
+
+    await expect(
+      forgedDrillStore.publish(sealed, permitA),
+    ).rejects.toMatchObject({ code: 'real-publish-unverified' });
+
+    await expect(
+      verifyOwnerFromRemote(forgedDrillStore, 'device-a', credA),
+    ).rejects.toMatchObject({ code: 'real-publish-unverified' });
+
+    const transferPrev = await previewTransfer(forgedDrillStore, { targetDeviceId: 'device-b' });
+    await expect(
+      transferOwner({
+        store: forgedDrillStore,
+        targetDeviceId: 'device-b',
+        expectedOwnerEpoch: forgedHead.ownerEpoch,
+        expectedHeadOid: forgedHead.headOid,
+        approval: transferPrev.requiredApproval,
+      }),
+    ).rejects.toMatchObject({ code: 'real-publish-unverified' });
+
+    const suspendPrev = await previewTransfer(forgedDrillStore, { action: 'suspend' });
+    await expect(
+      suspendPublishing({
+        store: forgedDrillStore,
+        expectedOwnerEpoch: forgedHead.ownerEpoch,
+        expectedHeadOid: forgedHead.headOid,
+        approval: suspendPrev.requiredApproval,
+      }),
+    ).rejects.toMatchObject({ code: 'real-publish-unverified' });
+
+    expect(forgedWriteCalls).toBe(0);
+  });
+});

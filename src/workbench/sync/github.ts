@@ -311,6 +311,7 @@ const FORBIDDEN_CREDENTIAL_VALUE_PATTERN =
 const CREDENTIAL_BINDINGS = new WeakMap<DeviceWriteCredential, InternalCredentialBinding>();
 const OWNER_PROOF_REGISTRY = new WeakMap<OwnerProof, InternalOwnerProofRecord>();
 const WRITE_PERMIT_REGISTRY = new WeakMap<WritePermit, InternalWritePermitRecord>();
+const VERIFIED_SIMULATED_STORES = new WeakSet<PrivateStore>();
 
 interface IssuedApprovalRecord {
   readonly action: string;
@@ -891,7 +892,8 @@ export class GitHubStore {
     if (this.mode === 'receive-only') {
       throw new SyncRepositoryError('receiver-write-forbidden');
     }
-    if (!this.#store || this.#store.storeKind !== 'isolated-test-double') {
+    const realPublishAllowed: boolean = Boolean(REAL_PUBLISH_VERIFIED_FLAG);
+    if (!this.#store || (!VERIFIED_SIMULATED_STORES.has(this.#store) && !realPublishAllowed)) {
       throw new SyncRepositoryError('real-publish-unverified');
     }
     return this.#store;
@@ -1474,6 +1476,8 @@ export function createSimulatedPrivateStore(
       });
     },
   };
+
+  VERIFIED_SIMULATED_STORES.add(store);
 
   return {
     store,

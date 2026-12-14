@@ -66,12 +66,9 @@ export async function verifyOwnerFromRemote(
   credential: DeviceWriteCredential,
 ): Promise<OwnerProof> {
   const validDeviceId = assertValidDeviceId(deviceId);
-  const injected = store.getInjectedStoreForIsolatedWrite();
+  store.getInjectedStoreForIsolatedWrite();
   const resolved = resolveDeviceCredentialSecret(credential, store.target.canonicalKey, validDeviceId);
   const meta = await store.fetchRawMeta();
-  if (injected.storeKind !== 'isolated-test-double') {
-    throw new SyncRepositoryError('real-publish-unverified');
-  }
   if (!meta.initialized) {
     throw new SyncRepositoryError('uninitialized-repo');
   }
