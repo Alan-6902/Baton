@@ -34,7 +34,11 @@
       "knowledge.confirm",
       "sync.connect",
       "sync.action",
-      "devices.action"
+      "devices.action",
+      "app.icon.state",
+      "app.icon.select",
+      "app.icon.upload",
+      "app.icon.reset"
     ],
     "bridgeMethod": "main.Bridge.Call"
   },

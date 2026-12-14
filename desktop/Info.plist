@@ -8,6 +8,8 @@
 	<string>Baton</string>
 	<key>CFBundleExecutable</key>
 	<string>Baton</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>local.baton.workbench</string>
 	<key>CFBundleInfoDictionaryVersion</key>

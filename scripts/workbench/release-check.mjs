@@ -7,6 +7,7 @@ import { basename, dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   APP,
+  APP_ICON,
   EXECUTABLE,
   MANIFEST,
   SYSTEM_ENTRY_KEYS,
@@ -41,7 +42,7 @@ export const REQUIRED_REAL_DEVICE_CHECKS = Object.freeze([
 ]);
 
 const EXPECTED_CONTENTS_ENTRIES = Object.freeze(['Helpers', 'Info.plist', 'MacOS', 'Resources']);
-const EXPECTED_RESOURCES_ENTRIES = Object.freeze(['NOTICE.md', 'runtime.lock.json', 'service']);
+const EXPECTED_RESOURCES_ENTRIES = Object.freeze([APP_ICON, 'NOTICE.md', 'runtime.lock.json', 'service']);
 const SIMULATED_MODES = new Set(['simulated', 'mock', 'drill', 'isolated', 'stub', 'synthetic', 'fake']);
 const SIMULATED_TEXT_PATTERN = /\b(simulated|mock|fake|drill|stub|synthetic|isolated-test-double|fakerunner|isolated-only)\b/i;
 const USER_PATH_PATTERN = /\/(?:Users|home)\/[A-Za-z0-9._-]+\//;
@@ -546,6 +547,7 @@ export async function verifyRelease(app, evidence, { exec = defaultExec, authorP
     'Contents/Info.plist',
     'Contents/MacOS/Baton',
     'Contents/Helpers/node',
+    `Contents/Resources/${APP_ICON}`,
     'Contents/Resources/NOTICE.md',
     'Contents/Resources/runtime.lock.json',
     'Contents/Resources/service/package.json',

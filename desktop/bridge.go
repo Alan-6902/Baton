@@ -53,6 +53,10 @@ const (
 	actionSyncConnect     = "sync.connect"
 	actionSyncAction      = "sync.action"
 	actionDevicesAction   = "devices.action"
+	actionAppIconState    = "app.icon.state"
+	actionAppIconSelect   = "app.icon.select"
+	actionAppIconUpload   = "app.icon.upload"
+	actionAppIconReset    = "app.icon.reset"
 	privateDirMode        = 0o700
 	privateFileMode       = 0o600
 	ioTimeout             = 5 * time.Second
@@ -103,6 +107,10 @@ var (
 		actionSyncConnect,
 		actionSyncAction,
 		actionDevicesAction,
+		actionAppIconState,
+		actionAppIconSelect,
+		actionAppIconUpload,
+		actionAppIconReset,
 	}
 
 	allowedModes         = map[string]bool{"real": true, "demo": true}
@@ -169,6 +177,11 @@ var (
 		"transfer-in-progress":     true,
 		"remote-proof-required":    true,
 		"recheck-required":         true,
+		errCodeIconInvalidFormat:     true,
+		errCodeIconTooLarge:          true,
+		errCodeIconInvalidDimensions: true,
+		errCodeIconDecodeFailed:      true,
+		errCodeIconApplyFailed:       true,
 	}
 )
 
@@ -268,6 +281,7 @@ type Bridge struct {
 	mu            sync.Mutex
 	session       *session
 	serenaConfirm *ConfirmGate
+	iconManager   *appIconManager
 }
 
 func (b *Bridge) confirmGate() *ConfirmGate {
@@ -312,6 +326,7 @@ type parsedWindowRequest struct {
 	syncSourceKey     string
 	syncOperation     string
 	syncFingerprint   string
+	iconID            string
 }
 
 type healthReply struct {
@@ -339,6 +354,9 @@ func (b *Bridge) Call(request []byte) ([]byte, error) {
 	parsed, err := parseWindowRequest(request)
 	if err != nil {
 		return nil, errBridgeRejected
+	}
+	if isAppIconAction(parsed.action) && b.iconManager != nil {
+		return b.handleLocalAppIcon(parsed)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -876,16 +894,18 @@ func verifyAndProjectResponse(req parsedWindowRequest, raw json.RawMessage) (jso
 	if json.Unmarshal(raw, &data) != nil || data == nil {
 		return nil, false
 	}
-	projRaw, hasProj := data["project"]
-	if !hasProj {
-		return nil, false
-	}
-	var projFields map[string]json.RawMessage
-	if json.Unmarshal(projRaw, &projFields) != nil || !hasKeys(projFields, "projectId", "rootBindingId") {
-		return nil, false
-	}
-	if jsonString(projFields["projectId"]) != req.projectID || jsonString(projFields["rootBindingId"]) != req.rootBindingID {
-		return nil, false
+	if !isAppIconAction(req.action) {
+		projRaw, hasProj := data["project"]
+		if !hasProj {
+			return nil, false
+		}
+		var projFields map[string]json.RawMessage
+		if json.Unmarshal(projRaw, &projFields) != nil || !hasKeys(projFields, "projectId", "rootBindingId") {
+			return nil, false
+		}
+		if jsonString(projFields["projectId"]) != req.projectID || jsonString(projFields["rootBindingId"]) != req.rootBindingID {
+			return nil, false
+		}
 	}
 
 	switch req.action {
@@ -1453,6 +1473,14 @@ func verifyAndProjectResponse(req parsedWindowRequest, raw json.RawMessage) (jso
 		if rawFP, has := data["previewFingerprint"]; has && !fingerprintPattern.MatchString(jsonString(rawFP)) {
 			return nil, false
 		}
+	case actionAppIconState:
+		if !verifyAppIconStateMap(data) {
+			return nil, false
+		}
+	case actionAppIconSelect, actionAppIconUpload, actionAppIconReset:
+		if !verifyAppIconActionMap(data) {
+			return nil, false
+		}
 	default:
 		return nil, false
 	}
@@ -1506,6 +1534,7 @@ func parseWindowRequest(raw []byte) (parsedWindowRequest, error) {
 		reqSyncSourceKey  string
 		reqSyncOperation  string
 		reqSyncFP         string
+		reqIconID         string
 	)
 
 	requireProject := func() bool {
@@ -1893,6 +1922,22 @@ func parseWindowRequest(raw []byte) (parsedWindowRequest, error) {
 			PreviewFingerprint string `json:"previewFingerprint,omitempty"`
 			Decision           string `json:"decision,omitempty"`
 		}{projectID, rootBindingID, reqSyncOperation, targetDev, reqSyncFP, dec}
+	case actionAppIconState, actionAppIconUpload, actionAppIconReset:
+		if len(params) != 0 {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		canonicalParams = struct{}{}
+	case actionAppIconSelect:
+		if !hasKeys(params, "iconId") {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		reqIconID = jsonString(params["iconId"])
+		if !isValidAppIconSelectID(reqIconID) {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		canonicalParams = struct {
+			IconID string `json:"iconId"`
+		}{reqIconID}
 	default:
 		return parsedWindowRequest{}, errBridgeRejected
 	}
@@ -1924,6 +1969,7 @@ func parseWindowRequest(raw []byte) (parsedWindowRequest, error) {
 		syncSourceKey:     reqSyncSourceKey,
 		syncOperation:     reqSyncOperation,
 		syncFingerprint:   reqSyncFP,
+		iconID:            reqIconID,
 	}, nil
 }
 

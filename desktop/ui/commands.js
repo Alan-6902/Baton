@@ -23,7 +23,27 @@ export const ALLOWED_ACTIONS = Object.freeze([
   'sync.connect',
   'sync.action',
   'devices.action',
+  'app.icon.state',
+  'app.icon.select',
+  'app.icon.upload',
+  'app.icon.reset',
 ]);
+
+const APP_ICON_ACTION_SET = new Set([
+  'app.icon.state',
+  'app.icon.select',
+  'app.icon.upload',
+  'app.icon.reset',
+]);
+const BUILTIN_APP_ICON_ID_SET = new Set([
+  'pixel-01', 'pixel-02', 'pixel-03', 'pixel-04', 'pixel-05',
+  'pixel-06', 'pixel-07', 'pixel-08', 'pixel-09', 'pixel-11', 'pixel-12',
+  'tech-01', 'tech-02', 'tech-03', 'tech-04', 'tech-05',
+  'tech-09', 'tech-10', 'tech-11', 'tech-12',
+]);
+const APP_ICON_REVISION_PATTERN = /^[0-9a-f]{16}$/;
+const ALLOWED_APP_ICON_OUTCOMES = new Set(['applied', 'reset', 'cancelled']);
+const ALLOWED_APP_ICON_PLATFORMS = new Set(['darwin', 'linux', 'windows']);
 
 const ALLOWED_ACTION_SET = new Set(ALLOWED_ACTIONS);
 const FLOW_DISABLED_PREFIX = /^(?:flow|stage)\./;
@@ -169,6 +189,11 @@ export const ERROR_MESSAGES = Object.freeze({
   'transfer-in-progress': '当前处于发布权转移中，请先核实旧设备撤销结果。',
   'remote-proof-required': '缺少远端独占证明，不可启用发布权限。',
   'recheck-required': '同步完成后请重新执行环境检查，同步成功不代表 Agent 已配置。',
+  'icon-invalid-format': '仅支持 PNG、JPEG、WebP、GIF、TIFF、ICNS、BMP 格式图片，已保留当前图标。',
+  'icon-too-large': '图片文件超过 10 MB 上限，请选择更小的图片（已保留当前图标）。',
+  'icon-invalid-dimensions': '图片分辨率需在 32×32 至 8192×8192 像素之间，已保留当前图标。',
+  'icon-decode-failed': '图片无法解码或文件不可用，已保留当前图标。',
+  'icon-apply-failed': '无法保存或应用所选图标，已保留当前图标。',
 });
 
 export const STATUS_META = Object.freeze({
@@ -379,11 +404,25 @@ export function validateActionRef(action, ref) {
     return Object.keys(input).length === 0 ? { ok: true, params: {} } : { ok: false, code: 'bridge-rejected' };
   }
 
-  const projectId = input.projectId;
-  const rootBindingId = input.rootBindingId;
   if (containsForbiddenSecretInput(input, 0)) {
     return { ok: false, code: 'secret-input-forbidden' };
   }
+
+  if (APP_ICON_ACTION_SET.has(action)) {
+    if (action === 'app.icon.select') {
+      if (!hasOnlyKeys(input, ['iconId']) || typeof input.iconId !== 'string') {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      if (input.iconId !== 'custom' && !BUILTIN_APP_ICON_ID_SET.has(input.iconId)) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      return { ok: true, params: { iconId: input.iconId } };
+    }
+    return Object.keys(input).length === 0 ? { ok: true, params: {} } : { ok: false, code: 'bridge-rejected' };
+  }
+
+  const projectId = input.projectId;
+  const rootBindingId = input.rootBindingId;
   if (!validId(projectId) || !validId(rootBindingId)) return { ok: false, code: 'bridge-rejected' };
 
   switch (action) {
@@ -673,6 +712,58 @@ export function validateActionRef(action, ref) {
   }
 }
 
+function isValidAppIconPreviewPath(value) {
+  if (typeof value !== 'string') return false;
+  if (value.startsWith('/icons/') && value.endsWith('.png')) {
+    return BUILTIN_APP_ICON_ID_SET.has(value.slice('/icons/'.length, -'.png'.length));
+  }
+  if (value.startsWith('/app-icon/custom.png?v=')) {
+    return APP_ICON_REVISION_PATTERN.test(value.slice('/app-icon/custom.png?v='.length));
+  }
+  return false;
+}
+
+/**
+ * @param {any} st
+ * @returns {boolean}
+ */
+function verifyAppIconStateData(st) {
+  if (!st || typeof st !== 'object' || Array.isArray(st) || containsForbiddenSecretOrPath(st, 0)) return false;
+  if (!hasOnlyKeys(
+    st,
+    ['mode', 'iconId', 'defaultIconId', 'isDefault', 'hasCustom', 'revision', 'previewPath', 'platform', 'supportsRuntimeDockIcon', 'bundleIconReadOnly', 'platformNotice'],
+    ['customRevision', 'customPreviewPath'],
+  )) {
+    return false;
+  }
+  if (st.defaultIconId !== 'pixel-01' || typeof st.isDefault !== 'boolean' || typeof st.hasCustom !== 'boolean'
+    || typeof st.supportsRuntimeDockIcon !== 'boolean' || st.bundleIconReadOnly !== true
+    || typeof st.revision !== 'string' || !APP_ICON_REVISION_PATTERN.test(st.revision)
+    || !isValidAppIconPreviewPath(st.previewPath)
+    || !ALLOWED_APP_ICON_PLATFORMS.has(st.platform)
+    || typeof st.platformNotice !== 'string' || st.platformNotice.length === 0 || st.platformNotice.length > 160) {
+    return false;
+  }
+  if (st.mode === 'builtin') {
+    if (!BUILTIN_APP_ICON_ID_SET.has(st.iconId) || st.isDefault !== (st.iconId === 'pixel-01') || st.previewPath !== `/icons/${st.iconId}.png`) {
+      return false;
+    }
+  } else if (st.mode === 'custom') {
+    if (st.iconId !== 'custom' || st.isDefault !== false || !st.hasCustom || !st.previewPath.startsWith('/app-icon/custom.png?v=')) {
+      return false;
+    }
+  } else {
+    return false;
+  }
+  if (st.hasCustom) {
+    if (typeof st.customRevision !== 'string' || !APP_ICON_REVISION_PATTERN.test(st.customRevision)) return false;
+    if (typeof st.customPreviewPath !== 'string' || !st.customPreviewPath.startsWith('/app-icon/custom.png?v=') || !isValidAppIconPreviewPath(st.customPreviewPath)) return false;
+  } else if (st.customRevision !== undefined || st.customPreviewPath !== undefined) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * 按动作校验返回投影结构、必需字段与引用一致性，拒绝缺 data、缺 project、引用错配或伪流程成功。
  * @param {string} action
@@ -682,6 +773,16 @@ export function validateActionRef(action, ref) {
  */
 function verifyActionReplyData(action, params, data) {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return false;
+  if (APP_ICON_ACTION_SET.has(action)) {
+    if (action === 'app.icon.state') {
+      return verifyAppIconStateData(data);
+    }
+    return !containsForbiddenSecretOrPath(data, 0)
+      && hasOnlyKeys(data, ['outcome', 'notice', 'state'])
+      && ALLOWED_APP_ICON_OUTCOMES.has(data.outcome)
+      && typeof data.notice === 'string' && data.notice.length > 0 && data.notice.length <= 160
+      && verifyAppIconStateData(data.state);
+  }
   const proj = data.project;
   if (!proj || typeof proj !== 'object' || Array.isArray(proj)
     || !hasOnlyKeys(proj, ['projectId', 'rootBindingId'])

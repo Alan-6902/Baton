@@ -34,6 +34,7 @@ function makePlistXml(overrides: Record<string, string | boolean | string[]> = {
     CFBundleDevelopmentRegion: 'zh_CN',
     CFBundleDisplayName: 'Baton',
     CFBundleExecutable: 'Baton',
+    CFBundleIconFile: 'AppIcon',
     CFBundleIdentifier: 'org.baton.workbench',
     CFBundleInfoDictionaryVersion: '6.0',
     CFBundleName: 'Baton',
@@ -191,6 +192,7 @@ async function createSyntheticReleaseBundle(opts: SyntheticFixtureOptions = {}) 
   if (!opts.omitNotice) {
     await fs.writeFile(join(resources, 'NOTICE.md'), noticeText, 'utf8');
   }
+  await fs.writeFile(join(resources, 'AppIcon.icns'), Buffer.from('icns\x00\x00\x00\x08', 'latin1'));
   await fs.writeFile(join(resources, 'runtime.lock.json'), `${JSON.stringify(lock, null, 2)}\n`, 'utf8');
 
   const servicePkg = `${JSON.stringify({ name: 'baton-workbench-service', private: true, type: 'module' }, null, 2)}\n`;
@@ -212,6 +214,7 @@ async function createSyntheticReleaseBundle(opts: SyntheticFixtureOptions = {}) 
     'Contents/Info.plist',
     'Contents/MacOS/Baton',
     'Contents/Helpers/node',
+    'Contents/Resources/AppIcon.icns',
     ...(!opts.omitNotice ? ['Contents/Resources/NOTICE.md'] : []),
     'Contents/Resources/runtime.lock.json',
     'Contents/Resources/service/package.json',

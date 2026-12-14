@@ -1,4 +1,11 @@
 // 窗口主入口：首次加载严格只经 Bridge.Call 发送一次固定健康请求；兼容极简壳挂载与完整桌面工作台交互。
+import {
+  BUILTIN_APP_ICONS,
+  createDefaultAppIconState,
+  DEFAULT_APP_ICON_ID,
+  describeAppIcon,
+  renderAppearance,
+} from './appearance.js';
 import { renderBoard } from './board.js';
 import {
   callWailsBridge,
@@ -36,6 +43,7 @@ const VIEWS = Object.freeze([
   { id: 'knowledge', label: '知识来源' },
   { id: 'sync', label: '私人同步' },
   { id: 'devices', label: '设备切换' },
+  { id: 'appearance', label: '应用图标' },
 ]);
 
 /**
@@ -199,6 +207,9 @@ function captureFocusSelector(root, active) {
     ['data-focus-attempt', 'button'],
     ['data-serena-op', 'button'],
     ['data-confirm-serena', 'input'],
+    ['data-icon-id', 'button'],
+    ['data-icon-filter', 'button'],
+    ['data-open-appearance', 'button'],
   ];
   for (const [key, tag] of pairs) {
     const val = attr(key);
@@ -326,6 +337,9 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     takeoverPreview: /** @type {any} */ (null),
     takeoverOutcome: /** @type {any} */ (null),
     takeoverConfirmedTokens: new Set(),
+    appIcon: createDefaultAppIconState(false),
+    demoAppIcon: createDefaultAppIconState(true),
+    appIconFilter: 'all',
     privateSyncState: /** @type {any} */ (createDefaultPrivateSyncState(createOfflineRealSnapshot(initialProjects).project)),
     knowledgePreview: /** @type {any} */ (null),
     devicePreview: /** @type {any} */ (null),
@@ -545,6 +559,36 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     renderApp();
   }
 
+  function syncDocumentFavicon(/** @type {string} */ href) {
+    const doc = root.ownerDocument;
+    if (!doc || typeof doc.querySelector !== 'function') return;
+    const link = doc.querySelector('link[rel="icon"]');
+    if (link && typeof link.setAttribute === 'function') {
+      link.setAttribute('href', href);
+    }
+  }
+
+  async function refreshAppIconState() {
+    if (state.mode === 'demo') {
+      renderApp();
+      return;
+    }
+    const token = state.viewToken;
+    const result = await dispatchAction(
+      'app.icon.state',
+      {},
+      { bridge, inflight: state.inflight, lockKey: scopedLockKey('app.icon.state') },
+    );
+    if (state.viewToken !== token || state.mode !== 'real') return;
+    if (result.ok && result.data) {
+      state.appIcon = { ...result.data, loaded: true };
+      syncDocumentFavicon(result.data.previewPath);
+    } else if (!result.ok && result.code !== 'duplicate-request' && result.code !== 'action-unavailable') {
+      setBanner('warn', result.message);
+    }
+    renderApp();
+  }
+
   const handlers = {
     setSetupStep(/** @type {number} */ nextStep) {
       state.setupStep = nextStep;
@@ -562,7 +606,102 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         await ensureSyncedForCurrentProject();
       } else if (nextView === 'knowledge' || nextView === 'sync' || nextView === 'devices') {
         await refreshSyncState();
+      } else if (nextView === 'appearance') {
+        await refreshAppIconState();
       }
+    },
+    setAppIconFilter(/** @type {string} */ filter) {
+      if (filter !== 'all' && filter !== 'pixel' && filter !== 'tech') return;
+      state.appIconFilter = filter;
+      renderApp();
+    },
+    async selectAppIcon(/** @type {string} */ iconId) {
+      if (state.mode === 'demo') {
+        const found = BUILTIN_APP_ICONS.find(item => item.id === iconId);
+        if (!found) return;
+        state.demoAppIcon = {
+          ...state.demoAppIcon,
+          mode: 'builtin',
+          iconId: found.id,
+          isDefault: found.id === DEFAULT_APP_ICON_ID,
+          previewPath: found.assetPath,
+        };
+        setBanner('info', `隔离演练：已预览切换内置图标「${found.label}」（未修改真实应用图标）。`);
+        renderApp();
+        return;
+      }
+      const token = state.viewToken;
+      const promise = dispatchAction(
+        'app.icon.select',
+        { iconId },
+        { bridge, inflight: state.inflight, lockKey: scopedLockKey('app.icon.select') },
+      );
+      renderApp();
+      const result = await promise;
+      if (state.viewToken !== token || state.mode !== 'real') return;
+      if (result.ok && result.data) {
+        state.appIcon = { ...result.data.state, loaded: true };
+        syncDocumentFavicon(result.data.state.previewPath);
+        setBanner('ok', result.data.notice);
+      } else if (!result.ok) {
+        setBanner('warn', result.message);
+      }
+      renderApp();
+    },
+    async uploadCustomIcon() {
+      if (state.mode === 'demo') {
+        setBanner('warn', '隔离演练模式不读取本机文件，请退出隔离演练后再上传自定义图片。');
+        renderApp();
+        return;
+      }
+      const token = state.viewToken;
+      const promise = dispatchAction(
+        'app.icon.upload',
+        {},
+        { bridge, inflight: state.inflight, lockKey: scopedLockKey('app.icon.upload') },
+      );
+      renderApp();
+      const result = await promise;
+      if (state.viewToken !== token || state.mode !== 'real') return;
+      if (result.ok && result.data) {
+        state.appIcon = { ...result.data.state, loaded: true };
+        syncDocumentFavicon(result.data.state.previewPath);
+        setBanner(result.data.outcome === 'cancelled' ? 'info' : 'ok', result.data.notice);
+      } else if (!result.ok) {
+        setBanner('warn', result.message);
+      }
+      renderApp();
+    },
+    async resetAppIcon() {
+      if (state.mode === 'demo') {
+        state.demoAppIcon = {
+          ...state.demoAppIcon,
+          mode: 'builtin',
+          iconId: DEFAULT_APP_ICON_ID,
+          isDefault: true,
+          previewPath: '/icons/pixel-01.png',
+        };
+        setBanner('info', '隔离演练：已恢复默认内置图标预览（像素指挥官 01）。');
+        renderApp();
+        return;
+      }
+      const token = state.viewToken;
+      const promise = dispatchAction(
+        'app.icon.reset',
+        {},
+        { bridge, inflight: state.inflight, lockKey: scopedLockKey('app.icon.reset') },
+      );
+      renderApp();
+      const result = await promise;
+      if (state.viewToken !== token || state.mode !== 'real') return;
+      if (result.ok && result.data) {
+        state.appIcon = { ...result.data.state, loaded: true };
+        syncDocumentFavicon(result.data.state.previewPath);
+        setBanner('ok', result.data.notice);
+      } else if (!result.ok) {
+        setBanner('warn', result.message);
+      }
+      renderApp();
     },
     async selectProject(/** @type {{ projectId: string, rootBindingId: string, label: string }} */ proj) {
       if (state.mode === 'demo') return;
@@ -1456,10 +1595,32 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         ])
       : null;
 
+    const activeIcon = state.mode === 'demo' ? state.demoAppIcon : state.appIcon;
+    const activeIconDesc = describeAppIcon(activeIcon);
+    const brandIconSrc = activeIcon.previewPath || '/icons/pixel-01.png';
+
     const topbar = el(doc, 'header', { className: 'topbar' }, [
       el(doc, 'div', { className: 'brand-block' }, [
-        el(doc, 'h1', { className: 'brand-title', text: 'Baton 工作台' }),
-        el(doc, 'span', { className: 'brand-sub mono', text: `${snap.project.projectId}` }),
+        el(doc, 'button', {
+          type: 'button',
+          className: state.view === 'appearance' ? 'brand-icon-btn brand-icon-btn-active' : 'brand-icon-btn',
+          'data-open-appearance': 'true',
+          'aria-label': `更换应用图标（当前：${activeIconDesc.title}）`,
+          title: `当前图标：${activeIconDesc.title}，点击前往更换`,
+          onClick: () => void handlers.setView('appearance', false),
+        }, [
+          el(doc, 'img', {
+            className: 'brand-icon-img',
+            src: brandIconSrc,
+            alt: '',
+            width: '36',
+            height: '36',
+          }),
+        ]),
+        el(doc, 'div', { className: 'brand-text-group' }, [
+          el(doc, 'h1', { className: 'brand-title', text: 'Baton 工作台' }),
+          el(doc, 'span', { className: 'brand-sub mono', text: `${snap.project.projectId}` }),
+        ]),
       ]),
       el(doc, 'div', { className: 'topbar-controls' }, [
         statusBadge(doc, state.connection),
@@ -1560,6 +1721,9 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
             onDeviceAction: (/** @type {string} */ op, /** @type {any} */ extra) => void handlers.runDeviceAction(op, extra),
           },
         }, mainRegion);
+        break;
+      case 'appearance':
+        renderAppearance(mainRegion, state, handlers);
         break;
       default:
         renderSetup(mainRegion, state, handlers);

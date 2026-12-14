@@ -29,6 +29,38 @@ export const DESKTOP_ACTIONS = Object.freeze([
   'sync.connect',
   'sync.action',
   'devices.action',
+  'app.icon.state',
+  'app.icon.select',
+  'app.icon.upload',
+  'app.icon.reset',
+] as const);
+
+export const BUILTIN_APP_ICON_IDS = Object.freeze([
+  'pixel-01',
+  'pixel-02',
+  'pixel-03',
+  'pixel-04',
+  'pixel-05',
+  'pixel-06',
+  'pixel-07',
+  'pixel-08',
+  'pixel-09',
+  'pixel-11',
+  'pixel-12',
+  'tech-01',
+  'tech-02',
+  'tech-03',
+  'tech-04',
+  'tech-05',
+  'tech-09',
+  'tech-10',
+  'tech-11',
+  'tech-12',
+] as const);
+
+export const APP_ICON_SELECT_IDS = Object.freeze([
+  ...BUILTIN_APP_ICON_IDS,
+  'custom',
 ] as const);
 
 export const KNOWLEDGE_PREVIEW_OPERATIONS = Object.freeze([
@@ -109,6 +141,11 @@ export const DESKTOP_ERROR_CODES = Object.freeze([
   'transfer-in-progress',
   'remote-proof-required',
   'recheck-required',
+  'icon-invalid-format',
+  'icon-too-large',
+  'icon-invalid-dimensions',
+  'icon-decode-failed',
+  'icon-apply-failed',
 ] as const);
 
 export type DesktopErrorCode = (typeof DESKTOP_ERROR_CODES)[number];
@@ -302,6 +339,28 @@ const request = z.discriminatedUnion('action', [
       previewFingerprint: fingerprintSchema.optional(),
       decision: z.enum(['approve', 'cancel']).optional(),
     }),
+  }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('app.icon.state'),
+    params: z.strictObject({}),
+  }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('app.icon.select'),
+    params: z.strictObject({
+      iconId: z.enum(APP_ICON_SELECT_IDS),
+    }),
+  }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('app.icon.upload'),
+    params: z.strictObject({}),
+  }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('app.icon.reset'),
+    params: z.strictObject({}),
   }),
 ]);
 

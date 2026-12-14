@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 export const APP = 'Baton.app';
 export const EXECUTABLE = 'Baton';
+export const APP_ICON = 'AppIcon.icns';
 export const MANIFEST = 'Baton.app.manifest.json';
 export const NOTICE_SECTION = /<!-- notice:([a-z-]+) sha256=([0-9a-f]{64}) -->\n~~~~text\n([\s\S]*?)~~~~\n/g;
 export const SYSTEM_ENTRY_KEYS = /URLTypes|^SM|LSUIElement|LSBackgroundOnly/;
@@ -147,6 +148,7 @@ async function writeFingerprintsManifest(outDir, app, lock, project) {
     'Contents/Info.plist',
     `Contents/MacOS/${EXECUTABLE}`,
     `Contents/${lock.node.bundlePath}`,
+    `Contents/Resources/${APP_ICON}`,
     'Contents/Resources/NOTICE.md',
     'Contents/Resources/runtime.lock.json',
     'Contents/Resources/service/package.json',
@@ -246,6 +248,9 @@ export async function packageLocal({ root = ROOT, outDir = join(root, 'build', '
   await fs.chmod(node, 0o755);
   await verifyNode(lock.node, node);
   await stageService(root, lock, service);
+  const iconRaw = await fs.readFile(join(root, 'desktop', APP_ICON));
+  if (iconRaw.length < 8 || iconRaw.subarray(0, 4).toString('ascii') !== 'icns') fail('app-icon-invalid');
+  await fs.writeFile(join(contents, 'Resources', APP_ICON), iconRaw);
   await fs.writeFile(join(contents, 'Resources', 'NOTICE.md'), notice);
   await fs.copyFile(join(root, 'desktop', 'runtime.lock.json'), join(contents, 'Resources', 'runtime.lock.json'));
 

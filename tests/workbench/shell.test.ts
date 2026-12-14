@@ -90,7 +90,7 @@ describe('separateApp', () => {
     const info = plist(join(contents, 'Info.plist'));
     const project = JSON.parse(await fs.readFile(join(root, 'package.json'), 'utf8'));
     expect(info).toMatchObject({
-      CFBundleIdentifier: lock.bundleId, CFBundleExecutable: 'Baton', CFBundlePackageType: 'APPL',
+      CFBundleIdentifier: lock.bundleId, CFBundleExecutable: 'Baton', CFBundleIconFile: 'AppIcon', CFBundlePackageType: 'APPL',
       CFBundleShortVersionString: project.version, LSMinimumSystemVersion: lock.minimumSystemVersion,
     });
     expect(lock.bundleId).not.toMatch(/magpie/i);
@@ -112,7 +112,9 @@ describe('separateApp', () => {
     expect(signature.status, signature.stderr).toBe(0);
 
     const service = join(contents, 'Resources', 'service');
-    expect((await fs.readdir(join(contents, 'Resources'))).sort()).toEqual(['NOTICE.md', 'runtime.lock.json', 'service']);
+    expect((await fs.readdir(join(contents, 'Resources'))).sort()).toEqual(['AppIcon.icns', 'NOTICE.md', 'runtime.lock.json', 'service']);
+    expect(await fs.readFile(join(contents, 'Resources', 'AppIcon.icns')))
+      .toEqual(await fs.readFile(join(root, 'desktop', 'AppIcon.icns')));
     expect((await fs.readdir(service)).sort()).toEqual(['contracts.js', 'ipc.js', 'node_modules', 'package.json', 'service.js', 'storage.js']);
     expect(await fs.readdir(join(service, 'node_modules'))).toEqual(['zod']);
     expect((await fs.lstat(join(service, 'node_modules', 'zod'))).isDirectory()).toBe(true);

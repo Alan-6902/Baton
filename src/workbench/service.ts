@@ -7,6 +7,8 @@ import { z } from 'zod';
 import { FRAME_REASON_CODES, FRAME_SOURCES, FRAME_STATES, parseFrame, type StatusFrame } from './contracts.js';
 import {
   acceptRequest,
+  APP_ICON_SELECT_IDS,
+  BUILTIN_APP_ICON_IDS,
   conflictKeySchema,
   createDispatcher,
   DESKTOP_ERROR_CODES,
@@ -225,6 +227,36 @@ const isolatedRunSchema = z.strictObject({
     state: z.enum(FRAME_STATES),
     attemptId: runIdSchema,
   })),
+});
+
+const APP_ICON_REVISION = z.string().regex(/^[0-9a-f]{16}$/);
+const APP_ICON_PREVIEW_PATH = z
+  .string()
+  .refine(
+    value =>
+      (value.startsWith('/icons/') && value.endsWith('.png')
+        && (BUILTIN_APP_ICON_IDS as readonly string[]).includes(value.slice('/icons/'.length, -'.png'.length)))
+      || /^\/app-icon\/custom\.png\?v=[0-9a-f]{16}$/.test(value),
+  );
+const APP_ICON_STATE_SCHEMA = z.strictObject({
+  mode: z.enum(['builtin', 'custom']),
+  iconId: z.enum(APP_ICON_SELECT_IDS),
+  defaultIconId: z.literal('pixel-01'),
+  isDefault: z.boolean(),
+  hasCustom: z.boolean(),
+  revision: APP_ICON_REVISION,
+  customRevision: APP_ICON_REVISION.optional(),
+  previewPath: APP_ICON_PREVIEW_PATH,
+  customPreviewPath: z.string().regex(/^\/app-icon\/custom\.png\?v=[0-9a-f]{16}$/).optional(),
+  platform: z.enum(['darwin', 'linux', 'windows']),
+  supportsRuntimeDockIcon: z.boolean(),
+  bundleIconReadOnly: z.literal(true),
+  platformNotice: safeLabel,
+});
+const APP_ICON_ACTION_SCHEMA = z.strictObject({
+  outcome: z.enum(['applied', 'reset', 'cancelled']),
+  notice: safeLabel,
+  state: APP_ICON_STATE_SCHEMA,
 });
 
 const desktopDataSchemas = {
@@ -485,6 +517,10 @@ const desktopDataSchemas = {
     reasonCode: safeItemKey,
     notice: safeLabel,
   }),
+  'app.icon.state': APP_ICON_STATE_SCHEMA,
+  'app.icon.select': APP_ICON_ACTION_SCHEMA,
+  'app.icon.upload': APP_ICON_ACTION_SCHEMA,
+  'app.icon.reset': APP_ICON_ACTION_SCHEMA,
 } as const;
 
 export type DesktopActionName = keyof typeof desktopDataSchemas;
@@ -550,6 +586,18 @@ export interface DesktopActionHandlers {
   readonly devicesAction?: (
     params: Extract<Request, { action: 'devices.action' }>['params'],
   ) => Promise<DesktopActionOutcome<'devices.action'>>;
+  readonly appIconState?: (
+    params: Extract<Request, { action: 'app.icon.state' }>['params'],
+  ) => Promise<DesktopActionOutcome<'app.icon.state'>>;
+  readonly appIconSelect?: (
+    params: Extract<Request, { action: 'app.icon.select' }>['params'],
+  ) => Promise<DesktopActionOutcome<'app.icon.select'>>;
+  readonly appIconUpload?: (
+    params: Extract<Request, { action: 'app.icon.upload' }>['params'],
+  ) => Promise<DesktopActionOutcome<'app.icon.upload'>>;
+  readonly appIconReset?: (
+    params: Extract<Request, { action: 'app.icon.reset' }>['params'],
+  ) => Promise<DesktopActionOutcome<'app.icon.reset'>>;
 }
 
 export interface ServeWorkbenchOptions {
@@ -756,10 +804,12 @@ function buildDesktopActionMap(
       return { ok: false, code: 'invalid-response' };
     }
     const parsed = dataParsed.data as DesktopActionDataMap[K];
-    if (parsed.project.projectId !== params.projectId || parsed.project.rootBindingId !== params.rootBindingId) {
-      return { ok: false, code: 'project-mismatch' };
+    if ('project' in parsed && 'projectId' in params && 'rootBindingId' in params) {
+      if (parsed.project.projectId !== params.projectId || parsed.project.rootBindingId !== params.rootBindingId) {
+        return { ok: false, code: 'project-mismatch' };
+      }
     }
-    if ('ref' in parsed) {
+    if ('ref' in parsed && 'projectId' in params) {
       if (parsed.ref.projectId !== params.projectId) {
         return { ok: false, code: 'project-mismatch' };
       }
@@ -773,7 +823,7 @@ function buildDesktopActionMap(
         return { ok: false, code: 'invalid-response' };
       }
     }
-    if ('run' in parsed && parsed.run) {
+    if ('run' in parsed && parsed.run && 'projectId' in params && 'rootBindingId' in params) {
       if (parsed.run.projectId !== params.projectId || parsed.run.rootBindingId !== params.rootBindingId) {
         return { ok: false, code: 'project-mismatch' };
       }
@@ -784,7 +834,7 @@ function buildDesktopActionMap(
         }
       }
     }
-    if ('board' in parsed && parsed.board.some(row => row.ref.projectId !== params.projectId)) {
+    if ('board' in parsed && 'projectId' in params && parsed.board.some(row => row.ref.projectId !== params.projectId)) {
       return { ok: false, code: 'project-mismatch' };
     }
     if (action === 'workbench.state') {
@@ -966,6 +1016,10 @@ function buildDesktopActionMap(
     'sync.connect': params => runDesktop('sync.connect', params, desktop?.connectSync ? () => desktop.connectSync!(params) : undefined),
     'sync.action': params => runDesktop('sync.action', params, desktop?.syncAction ? () => desktop.syncAction!(params) : undefined),
     'devices.action': params => runDesktop('devices.action', params, desktop?.devicesAction ? () => desktop.devicesAction!(params) : undefined),
+    'app.icon.state': params => runDesktop('app.icon.state', params, desktop?.appIconState ? () => desktop.appIconState!(params) : undefined),
+    'app.icon.select': params => runDesktop('app.icon.select', params, desktop?.appIconSelect ? () => desktop.appIconSelect!(params) : undefined),
+    'app.icon.upload': params => runDesktop('app.icon.upload', params, desktop?.appIconUpload ? () => desktop.appIconUpload!(params) : undefined),
+    'app.icon.reset': params => runDesktop('app.icon.reset', params, desktop?.appIconReset ? () => desktop.appIconReset!(params) : undefined),
   };
 }
 
