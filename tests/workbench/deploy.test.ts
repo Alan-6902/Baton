@@ -1,16 +1,40 @@
-import { spawn, spawnSync, type SpawnSyncReturns } from 'node:child_process';
+// deploy/deploy.sh 离线回归测试。
+//
+// 运行方式：
+//   - 默认（含 `pnpm test`）：仅运行语法、参数、红线与安全护栏/回退等轻量用例，不触发真实 App 编译：
+//       pnpm exec vitest run tests/workbench/deploy.test.ts
+//   - 完整 E2E（额外运行真实离线打包安装、未提交源码新鲜度、二次更新与构建中断清理）：
+//       BATON_DEPLOY_E2E=1 pnpm exec vitest run tests/workbench/deploy.test.ts
+//
+// 隔离约定：
+//   - 全部临时产物收在 TMPDIR 下同一个临时根目录，并在测试结束时统一清理，不写入也不残留到用户真实 ~/.Trash。
+//   - 调用 deploy/deploy.sh 时注入带 .Trash 的沙箱 HOME（只读透传 GOMODCACHE），使脚本废纸篓动作全部落入沙箱。
+import { execFileSync, spawn, spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { constants, promises as fs } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { parsePackageArgs } from '../../scripts/workbench/package.mjs';
 import { createDefaultLocalEvidence, verifyRelease } from '../../scripts/workbench/release-check.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const DEPLOY_SCRIPT = join(ROOT, 'deploy', 'deploy.sh');
-const WORKSPACE_TMP_BASE = join(ROOT, '.tmp');
+const REAL_HOME = homedir();
+const BASE_TMP = (process.env.TMPDIR?.trim() || '/tmp').replace(/\/+$/, '') || '/tmp';
+const RUN_E2E = process.env.BATON_DEPLOY_E2E === '1';
 const BUNDLE_ID = 'local.baton.workbench';
+const REAL_GOMODCACHE = (() => {
+  try {
+    return execFileSync('go', ['env', 'GOMODCACHE'], {
+      encoding: 'utf8',
+      env: { ...process.env, GOTOOLCHAIN: 'local' },
+    }).trim();
+  } catch {
+    return '';
+  }
+})();
+
 const VALID_PLIST = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -29,35 +53,30 @@ const VALID_PLIST = `<?xml version="1.0" encoding="UTF-8"?>
 </plist>
 `;
 
-const trashList: string[] = [];
+let suiteRoot = '';
+let suiteRootReal = '';
+let sandboxHome = '';
+let sandboxTrash = '';
+let sandboxTrashReal = '';
+let casesRoot = '';
+let defaultSandboxTmp = '';
 const chmodRestoreList: string[] = [];
-let trashSeq = 0;
 
-async function movePathToTrash(targetPath: string) {
-  const exists = await fs.lstat(targetPath).then(() => true, () => false);
-  if (!exists) return;
-  trashSeq += 1;
-  const dest = join(homedir(), '.Trash', `baton-deploy-test-${Date.now()}-${process.pid}-${trashSeq}-${basename(targetPath)}`);
-  try {
-    await fs.rename(targetPath, dest);
-  } catch (error: any) {
-    if (error?.code === 'EXDEV') {
-      spawnSync('/usr/bin/trash', [targetPath], { encoding: 'utf8' });
-    }
+async function makeCaseDir(prefix: string) {
+  return fs.mkdtemp(join(casesRoot, prefix));
+}
+
+function buildSandboxEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: sandboxHome,
+    TMPDIR: defaultSandboxTmp,
+    ...extra,
+  };
+  if (REAL_GOMODCACHE) {
+    env.GOMODCACHE = REAL_GOMODCACHE;
   }
-}
-
-async function makeWorkspaceTempDir(prefix: string) {
-  await fs.mkdir(WORKSPACE_TMP_BASE, { recursive: true });
-  const dir = await fs.mkdtemp(join(WORKSPACE_TMP_BASE, prefix));
-  trashList.push(dir);
-  return dir;
-}
-
-async function makeSystemTempDir(prefix: string) {
-  const dir = await fs.mkdtemp(join('/tmp', prefix));
-  trashList.push(dir);
-  return dir;
+  return env;
 }
 
 async function createFakeValidBatonBundle(targetDir: string, markerText = 'old-marker') {
@@ -74,7 +93,7 @@ async function createFakeValidBatonBundle(targetDir: string, markerText = 'old-m
 }
 
 async function createLightweightRepoCopy(prefix: string) {
-  const copyRoot = await makeSystemTempDir(prefix);
+  const copyRoot = await makeCaseDir(prefix);
   await fs.copyFile(join(ROOT, 'package.json'), join(copyRoot, 'package.json'));
   await fs.cp(join(ROOT, 'desktop'), join(copyRoot, 'desktop'), { recursive: true });
   await fs.cp(join(ROOT, 'scripts'), join(copyRoot, 'scripts'), { recursive: true });
@@ -91,8 +110,8 @@ function runDeploy(
   options: { cwd?: string; env?: NodeJS.ProcessEnv; timeout?: number } = {},
 ): SpawnSyncReturns<string> {
   return spawnSync(scriptPath, args, {
-    cwd: options.cwd ?? '/tmp',
-    env: options.env ?? process.env,
+    cwd: options.cwd ?? casesRoot,
+    env: options.env ?? buildSandboxEnv(),
     encoding: 'utf8',
     timeout: options.timeout ?? 240_000,
   });
@@ -107,16 +126,36 @@ function extractTrashDestinations(output: string): string[] {
   return paths;
 }
 
+async function expectAllInSandboxTrash(paths: string[]) {
+  expect(paths.length).toBeGreaterThanOrEqual(1);
+  for (const trashed of paths) {
+    const stat = await fs.lstat(trashed).catch(() => undefined);
+    expect(stat, `期望沙箱废纸篓条目存在: ${trashed}`).toBeTruthy();
+    const realParent = await fs.realpath(resolve(trashed, '..'));
+    expect(realParent).toBe(sandboxTrashReal);
+  }
+}
+
+beforeAll(async () => {
+  await fs.mkdir(BASE_TMP, { recursive: true });
+  suiteRoot = await fs.mkdtemp(join(BASE_TMP, 'baton-deploy-suite-'));
+  suiteRootReal = await fs.realpath(suiteRoot);
+  sandboxHome = join(suiteRoot, 'home');
+  sandboxTrash = join(sandboxHome, '.Trash');
+  casesRoot = join(suiteRoot, 'cases');
+  defaultSandboxTmp = join(suiteRoot, 'tmp');
+  await fs.mkdir(sandboxTrash, { recursive: true, mode: 0o700 });
+  await fs.mkdir(casesRoot, { recursive: true });
+  await fs.mkdir(defaultSandboxTmp, { recursive: true });
+  sandboxTrashReal = await fs.realpath(sandboxTrash);
+});
+
 afterAll(async () => {
   for (const dir of chmodRestoreList.splice(0)) {
     await fs.chmod(dir, 0o755).catch(() => undefined);
   }
-  for (const target of trashList.splice(0).reverse()) {
-    await movePathToTrash(target);
-  }
-  const leftover = await fs.readdir(WORKSPACE_TMP_BASE).catch(() => null);
-  if (leftover && leftover.length === 0) {
-    await movePathToTrash(WORKSPACE_TMP_BASE);
+  if (suiteRoot && suiteRootReal && basename(suiteRootReal).startsWith('baton-deploy-suite-')) {
+    await fs.rm(suiteRoot, { recursive: true, force: true });
   }
 });
 
@@ -173,146 +212,10 @@ describe('deploy/deploy.sh 语法、权限与红线校验', () => {
   });
 });
 
-describe('deploy/deploy.sh 真实离线隔离打包、二次更新与清理', () => {
-  it('从外部目录与软链启动均能离线打包安装到工作区内受控目录，保持已有 build/workbench 不变，并完成二次更新与废纸篓清理', async () => {
-    const targetDir = await makeWorkspaceTempDir('deploy-target-');
-    const isolatedTmp = await makeSystemTempDir('baton-deploy-tmp-');
-
-    const existingAppPath = join(ROOT, 'build', 'workbench', 'Baton.app');
-    const existingManifestPath = join(ROOT, 'build', 'workbench', 'Baton.app.manifest.json');
-    const beforeAppStat = await fs.lstat(existingAppPath).catch(() => undefined);
-    const beforeManifestStat = await fs.lstat(existingManifestPath).catch(() => undefined);
-
-    // 注入干扰环境变量（模拟宿主机含凭据、Magpie 标记和冲突 NODE_OPTIONS/GOFLAGS/PERL5OPT），验证被隔离剥离
-    const pollutedEnv: NodeJS.ProcessEnv = {
-      ...process.env,
-      TMPDIR: isolatedTmp,
-      NODE_OPTIONS: '--disallow-code-generation-from-strings --invalid-baton-test-option',
-      GOFLAGS: '-invalid-baton-goflag',
-      PERL5OPT: '-MNonExistentBatonTestModule',
-      FAKE_API_TOKEN: 'sk-baton-test-secret-should-never-leak-999999',
-      MAGPIE_URI: 'magpie://should-never-enter-bundle',
-    };
-
-    // 1. 首次从任意外部目录 /tmp 启动安装
-    const first = runDeploy(DEPLOY_SCRIPT, ['--target-dir', targetDir], {
-      cwd: '/tmp',
-      env: pollutedEnv,
-    });
-    expect(first.status, `${first.stdout}\n${first.stderr}`).toBe(0);
-    expect(first.stdout).toContain('前置检查通过：Node 26.5.0（/usr/local/bin/node）');
-    expect(first.stdout).toContain('新包验证通过');
-    expect(first.stdout).toContain('安装完成');
-    expect(first.stdout).toContain('未自动启动应用');
-    expect(first.stdout).toContain('废纸篓清理去向');
-
-    const installedApp = join(targetDir, 'Baton.app');
-    const firstStat = await fs.lstat(installedApp);
-    expect(firstStat.isDirectory() && !firstStat.isSymbolicLink()).toBe(true);
-
-    // 确认无残留暂存文件或清单在目标目录中，仅保留 Baton.app
-    expect(await fs.readdir(targetDir)).toEqual(['Baton.app']);
-    // 确认隔离 TMPDIR 中本次构建中间产物已全部清理
-    expect(await fs.readdir(isolatedTmp)).toEqual([]);
-
-    // 确认报告的废纸篓路径真实存在
-    const firstTrashPaths = extractTrashDestinations(first.stdout);
-    expect(firstTrashPaths.length).toBeGreaterThanOrEqual(1);
-    for (const trashed of firstTrashPaths) {
-      expect(await fs.lstat(trashed).then(() => true, () => false)).toBe(true);
-    }
-
-    // 使用 release-check.mjs 独立离线复核已安装的 Baton.app（无需清单时核验结构、版本、许可、Go 元数据、嵌套 Node 与零泄漏）
-    const binaryRaw = await fs.readFile(join(installedApp, 'Contents', 'MacOS', 'Baton'));
-    expect(binaryRaw.includes('sk-baton-test-secret-should-never-leak-999999')).toBe(false);
-    expect(binaryRaw.includes(homedir())).toBe(false);
-    expect(binaryRaw.includes('magpie://')).toBe(false);
-
-    // 确认已有 build/workbench/Baton.app 与清单未被改动
-    if (beforeAppStat) {
-      const afterAppStat = await fs.lstat(existingAppPath);
-      expect(afterAppStat.ino).toBe(beforeAppStat.ino);
-      expect(afterAppStat.mtimeMs).toBe(beforeAppStat.mtimeMs);
-    }
-    if (beforeManifestStat) {
-      const afterManifestStat = await fs.lstat(existingManifestPath);
-      expect(afterManifestStat.ino).toBe(beforeManifestStat.ino);
-      expect(afterManifestStat.mtimeMs).toBe(beforeManifestStat.mtimeMs);
-    }
-
-    // 2. 通过符号链接从外部目录二次运行，验证更新同身份旧包与旧版入废纸篓
-    const linkDir = await makeSystemTempDir('baton-deploy-link-');
-    const symlinkScript = join(linkDir, 'run-baton-deploy.sh');
-    await fs.symlink(DEPLOY_SCRIPT, symlinkScript);
-
-    const second = runDeploy(symlinkScript, [`--target-dir=${targetDir}`], {
-      cwd: linkDir,
-      env: pollutedEnv,
-    });
-    expect(second.status, `${second.stdout}\n${second.stderr}`).toBe(0);
-    expect(second.stdout).toContain('更新完成');
-    expect(second.stdout).toContain('旧版 Baton.app');
-    expect(second.stdout).toContain('废纸篓清理去向');
-
-    const secondStat = await fs.lstat(installedApp);
-    expect(secondStat.isDirectory() && !secondStat.isSymbolicLink()).toBe(true);
-    expect(secondStat.ino).not.toBe(firstStat.ino);
-    expect(await fs.readdir(targetDir)).toEqual(['Baton.app']);
-    expect(await fs.readdir(isolatedTmp)).toEqual([]);
-
-    const secondTrashPaths = extractTrashDestinations(second.stdout);
-    expect(secondTrashPaths.length).toBeGreaterThanOrEqual(2);
-    const trashedOldApp = secondTrashPaths.find(p => basename(p).startsWith('Baton.app.old.'));
-    expect(trashedOldApp).toBeTruthy();
-    const trashedOldPlist = join(trashedOldApp!, 'Contents', 'Info.plist');
-    expect(await fs.lstat(trashedOldPlist).then(s => s.isFile(), () => false)).toBe(true);
-
-    // 用独立构建清单检查已安装包的本地可运行属性（除因不拷贝 manifest 到 Applications 产生的 manifest-missing 外无其他 local blocker）
-    const verifyInstalled = await verifyRelease(installedApp, createDefaultLocalEvidence());
-    const unexpectedLocalBlockers = verifyInstalled.blockers.filter(
-      item => item.category === 'local' && item.code !== 'manifest-missing',
-    );
-    expect(unexpectedLocalBlockers).toEqual([]);
-  }, 300_000);
-
-  it('每次使用当前本地最新未提交源码构建，不拿已有 build/workbench 旧包充新', async () => {
-    const copyRoot = await createLightweightRepoCopy('baton-fresh-repo-');
-    const copyTarget = await makeSystemTempDir('baton-fresh-target-');
-    const isolatedTmp = await makeSystemTempDir('baton-fresh-tmp-');
-
-    // 在副本的 build/workbench/Baton.app 放一个陈旧占位包，验证不会被复用也不会被删除
-    const staleBuildDir = join(copyRoot, 'build', 'workbench');
-    await fs.mkdir(staleBuildDir, { recursive: true });
-    await createFakeValidBatonBundle(staleBuildDir, 'stale-build-bundle');
-    const staleMarkerPath = join(staleBuildDir, 'Baton.app', 'Contents', 'marker.txt');
-
-    // 修改未提交源码（无害注释，不改变服务文件锁和依赖锁）
-    const marker = `BATON_UNCOMMITTED_FRESHNESS_${Date.now()}`;
-    const serviceTs = join(copyRoot, 'src', 'workbench', 'service.ts');
-    const originalService = await fs.readFile(serviceTs, 'utf8');
-    await fs.writeFile(serviceTs, `// ${marker}\n${originalService}`, 'utf8');
-
-    const res = runDeploy(join(copyRoot, 'deploy', 'deploy.sh'), ['--target-dir', copyTarget], {
-      cwd: '/tmp',
-      env: { ...process.env, TMPDIR: isolatedTmp },
-    });
-    expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(0);
-
-    const compiledService = await fs.readFile(
-      join(copyTarget, 'Baton.app', 'Contents', 'Resources', 'service', 'service.js'),
-      'utf8',
-    );
-    expect(compiledService).toContain(marker);
-    // 已有 build/workbench/Baton.app 保持原样未被删改
-    expect(await fs.readFile(staleMarkerPath, 'utf8')).toBe('stale-build-bundle');
-    expect(await fs.readdir(isolatedTmp)).toEqual([]);
-  }, 240_000);
-});
-
-describe('deploy/deploy.sh 安全护栏、并发锁、故障与中断保护', () => {
-  it('拒绝软链目标目录、软链父目录、不安全系统/仓库路径、软链旧包、普通文件占位与错身份旧包', async () => {
-    const realDir = await makeSystemTempDir('baton-guard-real-');
-    const linkHost = await makeSystemTempDir('baton-guard-link-');
+describe('deploy/deploy.sh 安全护栏、并发锁、故障与回退保护（轻量默认）', () => {
+  it('拒绝软链目标目录、软链父目录、不安全系统/仓库/废纸篓路径、软链旧包、普通文件占位与错身份旧包', async () => {
+    const realDir = await makeCaseDir('guard-real-');
+    const linkHost = await makeCaseDir('guard-link-');
     const symlinkTarget = join(linkHost, 'apps-link');
     await fs.symlink(realDir, symlinkTarget);
 
@@ -335,7 +238,7 @@ describe('deploy/deploy.sh 安全护栏、并发锁、故障与中断保护', ()
       '/',
       '/System',
       '/usr',
-      join(homedir(), '.Trash'),
+      sandboxTrash,
       ROOT,
       join(ROOT, 'build'),
       join(ROOT, 'src'),
@@ -348,16 +251,16 @@ describe('deploy/deploy.sh 安全护栏、并发锁、故障与中断保护', ()
     }
 
     // 4. 目标 Baton.app 是软链（含断链）
-    const symAppDir = await makeSystemTempDir('baton-guard-symapp-');
+    const symAppDir = await makeCaseDir('guard-symapp-');
     const danglingApp = join(symAppDir, 'Baton.app');
-    await fs.symlink('/tmp/nonexistent-baton-target', danglingApp);
+    await fs.symlink(join(casesRoot, 'nonexistent-baton-target'), danglingApp);
     const resDangling = runDeploy(DEPLOY_SCRIPT, ['--target-dir', symAppDir]);
     expect(resDangling.status).not.toBe(0);
     expect(resDangling.stderr).toContain('符号链接');
     expect((await fs.lstat(danglingApp)).isSymbolicLink()).toBe(true);
 
     // 5. 目标 Baton.app 是普通文件
-    const fileAppDir = await makeSystemTempDir('baton-guard-fileapp-');
+    const fileAppDir = await makeCaseDir('guard-fileapp-');
     await fs.writeFile(join(fileAppDir, 'Baton.app'), 'keep-me', 'utf8');
     const resFile = runDeploy(DEPLOY_SCRIPT, ['--target-dir', fileAppDir]);
     expect(resFile.status).not.toBe(0);
@@ -365,7 +268,7 @@ describe('deploy/deploy.sh 安全护栏、并发锁、故障与中断保护', ()
     expect(await fs.readFile(join(fileAppDir, 'Baton.app'), 'utf8')).toBe('keep-me');
 
     // 6. 目标 Baton.app 是错身份应用包
-    const wrongIdDir = await makeSystemTempDir('baton-guard-wrongid-');
+    const wrongIdDir = await makeCaseDir('guard-wrongid-');
     const wrongApp = join(wrongIdDir, 'Baton.app');
     await fs.mkdir(join(wrongApp, 'Contents'), { recursive: true });
     await fs.writeFile(
@@ -380,7 +283,7 @@ describe('deploy/deploy.sh 安全护栏、并发锁、故障与中断保护', ()
   });
 
   it('目标目录无写权限时仅中文提示用户，不自动提权', async () => {
-    const roDir = await makeSystemTempDir('baton-guard-ro-');
+    const roDir = await makeCaseDir('guard-ro-');
     chmodRestoreList.push(roDir);
     await fs.chmod(roDir, 0o555);
 
@@ -391,7 +294,7 @@ describe('deploy/deploy.sh 安全护栏、并发锁、故障与中断保护', ()
   });
 
   it('应用主程序或包内后台服务运行中仅提示手动退出，绝不强退也不替换旧包', async () => {
-    const runningTarget = await makeSystemTempDir('baton-guard-running-');
+    const runningTarget = await makeCaseDir('guard-running-');
     const appDir = await createFakeValidBatonBundle(runningTarget, 'running-old-version');
     const fakeExec = join(appDir, 'Contents', 'MacOS', 'Baton');
     // 不用 exec，保持命令行包含 Baton.app/Contents/MacOS/Baton（真实二进制同样如此）
@@ -448,7 +351,7 @@ describe('deploy/deploy.sh 安全护栏、并发锁、故障与中断保护', ()
   });
 
   it('并发访问同一目标目录时由独占锁拦截，防止并发互踩', async () => {
-    const lockTarget = await makeSystemTempDir('baton-guard-lock-');
+    const lockTarget = await makeCaseDir('guard-lock-');
     const locker = spawn('/usr/bin/perl', [
       '-MFcntl=:flock',
       '-e',
@@ -485,36 +388,224 @@ describe('deploy/deploy.sh 安全护栏、并发锁、故障与中断保护', ()
     }
   });
 
-  it('构建失败时保留原有旧版，且把本次中间产物移入废纸篓并报告去向', async () => {
-    const copyRoot = await createLightweightRepoCopy('baton-fail-repo-');
-    const targetDir = await makeSystemTempDir('baton-fail-target-');
-    const isolatedTmp = await makeSystemTempDir('baton-fail-tmp-');
+  it('构建失败时保留原有旧版，且把本次中间产物移入沙箱废纸篓并报告去向', async () => {
+    const copyRoot = await createLightweightRepoCopy('fail-repo-');
+    const targetDir = await makeCaseDir('fail-target-');
+    const isolatedTmp = await makeCaseDir('fail-tmp-');
     await createFakeValidBatonBundle(targetDir, 'keep-old-on-build-fail');
 
-    // 破坏副本 NOTICE.md 触发打包器 fail-closed
+    // 破坏副本 NOTICE.md 触发打包器在编译前快速 fail-closed
     await fs.writeFile(join(copyRoot, 'desktop', 'NOTICE.md'), 'broken-notice\n', 'utf8');
 
     const res = runDeploy(join(copyRoot, 'deploy', 'deploy.sh'), ['--target-dir', targetDir], {
-      cwd: '/tmp',
-      env: { ...process.env, TMPDIR: isolatedTmp },
+      cwd: casesRoot,
+      env: buildSandboxEnv({ TMPDIR: isolatedTmp }),
     });
     expect(res.status).not.toBe(0);
     expect(res.stderr).toContain('打包失败');
     expect(res.stdout).toContain('废纸篓清理去向');
 
+    await expectAllInSandboxTrash(extractTrashDestinations(res.stdout));
     // 旧版完整保留，隔离 TMPDIR 无残留
     expect(await fs.readFile(join(targetDir, 'Baton.app', 'Contents', 'marker.txt'), 'utf8')).toBe('keep-old-on-build-fail');
     expect(await fs.readdir(isolatedTmp)).toEqual([]);
   });
 
-  it('构建途中收到 SIGTERM 中断时立即停止、保留旧版并把本次中间产物移入废纸篓', async () => {
-    const targetDir = await makeSystemTempDir('baton-sigterm-target-');
-    const isolatedTmp = await makeSystemTempDir('baton-sigterm-tmp-');
+  it('原子替换第二步失败与落盘复核失败均自动回退保留旧版', async () => {
+    const rollbackDir = await makeCaseDir('rollback-');
+    const targetApp = await createFakeValidBatonBundle(rollbackDir, 'precious-old-version');
+    const backupApp = join(rollbackDir, '.Baton.app.backup-test');
+
+    // 场景 1：新包暂存路径缺失导致第二步 mv 失败 → 旧版被自动回退
+    const failMove = spawnSync(
+      '/bin/bash',
+      [
+        '-c',
+        'source "$1"; atomic_install_bundle "$2" "$3" "$4" 1 "$5"',
+        '--',
+        DEPLOY_SCRIPT,
+        join(rollbackDir, '.missing-staged.app'),
+        targetApp,
+        backupApp,
+        BUNDLE_ID,
+      ],
+      { encoding: 'utf8', env: buildSandboxEnv() },
+    );
+    expect(failMove.status).not.toBe(0);
+    expect(failMove.stderr).toContain('自动回退旧版');
+    expect(failMove.stderr).toContain('已成功回退并保留原有 Baton.app');
+    expect(await fs.readFile(join(targetApp, 'Contents', 'marker.txt'), 'utf8')).toBe('precious-old-version');
+    expect(await fs.lstat(backupApp).then(() => true, () => false)).toBe(false);
+
+    // 场景 2：新包缺少可执行主程序导致落盘复核失败 → 异常新包移出，旧版自动回退
+    const brokenStaged = join(rollbackDir, '.broken-staged.app');
+    await fs.mkdir(join(brokenStaged, 'Contents'), { recursive: true });
+    await fs.writeFile(join(brokenStaged, 'Contents', 'Info.plist'), VALID_PLIST, 'utf8');
+
+    const failVerify = spawnSync(
+      '/bin/bash',
+      [
+        '-c',
+        'source "$1"; atomic_install_bundle "$2" "$3" "$4" 1 "$5"',
+        '--',
+        DEPLOY_SCRIPT,
+        brokenStaged,
+        targetApp,
+        backupApp,
+        BUNDLE_ID,
+      ],
+      { encoding: 'utf8', env: buildSandboxEnv() },
+    );
+    expect(failVerify.status).not.toBe(0);
+    expect(failVerify.stderr).toContain('落盘复核未通过');
+    expect(failVerify.stderr).toContain('已成功回退并保留原有 Baton.app');
+    expect(await fs.readFile(join(targetApp, 'Contents', 'marker.txt'), 'utf8')).toBe('precious-old-version');
+    expect(await fs.lstat(backupApp).then(() => true, () => false)).toBe(false);
+    // 异常新包已移回暂存路径等待清理，未污染目标路径
+    expect(await fs.lstat(brokenStaged).then(s => s.isDirectory(), () => false)).toBe(true);
+  });
+});
+
+describe.runIf(RUN_E2E)('deploy/deploy.sh 重型离线 E2E（需设置 BATON_DEPLOY_E2E=1）', () => {
+  it('从外部目录与软链启动均能离线打包安装到受控临时目录，保持已有 build/workbench 不变，并完成二次更新与沙箱废纸篓清理', async () => {
+    const targetDir = await makeCaseDir('e2e-target-');
+    const isolatedTmp = await makeCaseDir('e2e-tmp-');
+
+    const existingAppPath = join(ROOT, 'build', 'workbench', 'Baton.app');
+    const existingManifestPath = join(ROOT, 'build', 'workbench', 'Baton.app.manifest.json');
+    const beforeAppStat = await fs.lstat(existingAppPath).catch(() => undefined);
+    const beforeManifestStat = await fs.lstat(existingManifestPath).catch(() => undefined);
+
+    // 注入干扰环境变量（模拟宿主机含凭据、Magpie 标记和冲突 NODE_OPTIONS/GOFLAGS/PERL5OPT），验证被隔离剥离
+    const pollutedEnv = buildSandboxEnv({
+      TMPDIR: isolatedTmp,
+      NODE_OPTIONS: '--disallow-code-generation-from-strings --invalid-baton-test-option',
+      GOFLAGS: '-invalid-baton-goflag',
+      PERL5OPT: '-MNonExistentBatonTestModule',
+      FAKE_API_TOKEN: 'sk-baton-test-secret-should-never-leak-999999',
+      MAGPIE_URI: 'magpie://should-never-enter-bundle',
+    });
+
+    // 1. 首次从外部目录启动安装
+    const first = runDeploy(DEPLOY_SCRIPT, ['--target-dir', targetDir], {
+      cwd: casesRoot,
+      env: pollutedEnv,
+    });
+    expect(first.status, `${first.stdout}\n${first.stderr}`).toBe(0);
+    expect(first.stdout).toContain('前置检查通过：Node 26.5.0（/usr/local/bin/node）');
+    expect(first.stdout).toContain('新包验证通过');
+    expect(first.stdout).toContain('安装完成');
+    expect(first.stdout).toContain('未自动启动应用');
+    expect(first.stdout).toContain('废纸篓清理去向');
+
+    const installedApp = join(targetDir, 'Baton.app');
+    const firstStat = await fs.lstat(installedApp);
+    expect(firstStat.isDirectory() && !firstStat.isSymbolicLink()).toBe(true);
+
+    // 确认无残留暂存文件或清单在目标目录中，仅保留 Baton.app
+    expect(await fs.readdir(targetDir)).toEqual(['Baton.app']);
+    // 确认隔离 TMPDIR 中本次构建中间产物已全部清理
+    expect(await fs.readdir(isolatedTmp)).toEqual([]);
+
+    // 确认废纸篓产物全部落入沙箱 ~/.Trash，未写入用户真实废纸篓
+    await expectAllInSandboxTrash(extractTrashDestinations(first.stdout));
+
+    const binaryRaw = await fs.readFile(join(installedApp, 'Contents', 'MacOS', 'Baton'));
+    expect(binaryRaw.includes('sk-baton-test-secret-should-never-leak-999999')).toBe(false);
+    expect(binaryRaw.includes(REAL_HOME)).toBe(false);
+    expect(binaryRaw.includes(sandboxHome)).toBe(false);
+    expect(binaryRaw.includes('magpie://')).toBe(false);
+
+    // 确认已有 build/workbench/Baton.app 与清单未被改动
+    if (beforeAppStat) {
+      const afterAppStat = await fs.lstat(existingAppPath);
+      expect(afterAppStat.ino).toBe(beforeAppStat.ino);
+      expect(afterAppStat.mtimeMs).toBe(beforeAppStat.mtimeMs);
+    }
+    if (beforeManifestStat) {
+      const afterManifestStat = await fs.lstat(existingManifestPath);
+      expect(afterManifestStat.ino).toBe(beforeManifestStat.ino);
+      expect(afterManifestStat.mtimeMs).toBe(beforeManifestStat.mtimeMs);
+    }
+
+    // 2. 通过符号链接从外部目录二次运行，验证更新同身份旧包与旧版入沙箱废纸篓
+    const linkDir = await makeCaseDir('e2e-link-');
+    const symlinkScript = join(linkDir, 'run-baton-deploy.sh');
+    await fs.symlink(DEPLOY_SCRIPT, symlinkScript);
+
+    const second = runDeploy(symlinkScript, [`--target-dir=${targetDir}`], {
+      cwd: linkDir,
+      env: pollutedEnv,
+    });
+    expect(second.status, `${second.stdout}\n${second.stderr}`).toBe(0);
+    expect(second.stdout).toContain('更新完成');
+    expect(second.stdout).toContain('旧版 Baton.app');
+    expect(second.stdout).toContain('废纸篓清理去向');
+
+    const secondStat = await fs.lstat(installedApp);
+    expect(secondStat.isDirectory() && !secondStat.isSymbolicLink()).toBe(true);
+    expect(secondStat.ino).not.toBe(firstStat.ino);
+    expect(await fs.readdir(targetDir)).toEqual(['Baton.app']);
+    expect(await fs.readdir(isolatedTmp)).toEqual([]);
+
+    const secondTrashPaths = extractTrashDestinations(second.stdout);
+    expect(secondTrashPaths.length).toBeGreaterThanOrEqual(2);
+    await expectAllInSandboxTrash(secondTrashPaths);
+    const trashedOldApp = secondTrashPaths.find(p => basename(p).startsWith('Baton.app.old.'));
+    expect(trashedOldApp).toBeTruthy();
+    const trashedOldPlist = join(trashedOldApp!, 'Contents', 'Info.plist');
+    expect(await fs.lstat(trashedOldPlist).then(s => s.isFile(), () => false)).toBe(true);
+
+    // 独立离线复核已安装包的本地可运行属性（除不拷贝 manifest 到目标目录产生的 manifest-missing 外无其他 local blocker）
+    const verifyInstalled = await verifyRelease(installedApp, createDefaultLocalEvidence());
+    const unexpectedLocalBlockers = verifyInstalled.blockers.filter(
+      item => item.category === 'local' && item.code !== 'manifest-missing',
+    );
+    expect(unexpectedLocalBlockers).toEqual([]);
+  }, 300_000);
+
+  it('每次使用当前本地最新未提交源码构建，不拿已有 build/workbench 旧包充新', async () => {
+    const copyRoot = await createLightweightRepoCopy('e2e-fresh-repo-');
+    const copyTarget = await makeCaseDir('e2e-fresh-target-');
+    const isolatedTmp = await makeCaseDir('e2e-fresh-tmp-');
+
+    // 在副本的 build/workbench/Baton.app 放一个陈旧占位包，验证不会被复用也不会被删除
+    const staleBuildDir = join(copyRoot, 'build', 'workbench');
+    await fs.mkdir(staleBuildDir, { recursive: true });
+    await createFakeValidBatonBundle(staleBuildDir, 'stale-build-bundle');
+    const staleMarkerPath = join(staleBuildDir, 'Baton.app', 'Contents', 'marker.txt');
+
+    // 修改未提交源码（无害注释，不改变服务文件锁和依赖锁）
+    const marker = `BATON_UNCOMMITTED_FRESHNESS_${Date.now()}`;
+    const serviceTs = join(copyRoot, 'src', 'workbench', 'service.ts');
+    const originalService = await fs.readFile(serviceTs, 'utf8');
+    await fs.writeFile(serviceTs, `// ${marker}\n${originalService}`, 'utf8');
+
+    const res = runDeploy(join(copyRoot, 'deploy', 'deploy.sh'), ['--target-dir', copyTarget], {
+      cwd: casesRoot,
+      env: buildSandboxEnv({ TMPDIR: isolatedTmp }),
+    });
+    expect(res.status, `${res.stdout}\n${res.stderr}`).toBe(0);
+    await expectAllInSandboxTrash(extractTrashDestinations(res.stdout));
+
+    const compiledService = await fs.readFile(
+      join(copyTarget, 'Baton.app', 'Contents', 'Resources', 'service', 'service.js'),
+      'utf8',
+    );
+    expect(compiledService).toContain(marker);
+    // 已有 build/workbench/Baton.app 保持原样未被删改
+    expect(await fs.readFile(staleMarkerPath, 'utf8')).toBe('stale-build-bundle');
+    expect(await fs.readdir(isolatedTmp)).toEqual([]);
+  }, 240_000);
+
+  it('构建途中收到 SIGTERM 中断时立即停止、保留旧版并把本次中间产物移入沙箱废纸篓', async () => {
+    const targetDir = await makeCaseDir('e2e-sigterm-target-');
+    const isolatedTmp = await makeCaseDir('e2e-sigterm-tmp-');
     await createFakeValidBatonBundle(targetDir, 'keep-old-on-sigterm');
 
     const child = spawn(DEPLOY_SCRIPT, ['--target-dir', targetDir], {
-      cwd: '/tmp',
-      env: { ...process.env, TMPDIR: isolatedTmp },
+      cwd: casesRoot,
+      env: buildSandboxEnv({ TMPDIR: isolatedTmp }),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
@@ -554,62 +645,9 @@ describe('deploy/deploy.sh 安全护栏、并发锁、故障与中断保护', ()
     expect(exitResult.code === 143 || exitResult.signal === 'SIGTERM').toBe(true);
     expect(stderr).toContain('收到中断信号 TERM');
     expect(stdout).toContain('废纸篓清理去向');
+    await expectAllInSandboxTrash(extractTrashDestinations(stdout));
     expect(await fs.readFile(join(targetDir, 'Baton.app', 'Contents', 'marker.txt'), 'utf8')).toBe('keep-old-on-sigterm');
     expect(await fs.readdir(targetDir)).toEqual(['Baton.app']);
     expect(await fs.readdir(isolatedTmp)).toEqual([]);
   }, 60_000);
-
-  it('原子替换第二步失败与落盘复核失败均自动回退保留旧版', async () => {
-    const rollbackDir = await makeSystemTempDir('baton-rollback-');
-    const targetApp = await createFakeValidBatonBundle(rollbackDir, 'precious-old-version');
-    const backupApp = join(rollbackDir, '.Baton.app.backup-test');
-
-    // 场景 1：新包暂存路径缺失导致第二步 mv 失败 → 旧版被自动回退
-    const failMove = spawnSync(
-      '/bin/bash',
-      [
-        '-c',
-        'source "$1"; atomic_install_bundle "$2" "$3" "$4" 1 "$5"',
-        '--',
-        DEPLOY_SCRIPT,
-        join(rollbackDir, '.missing-staged.app'),
-        targetApp,
-        backupApp,
-        BUNDLE_ID,
-      ],
-      { encoding: 'utf8' },
-    );
-    expect(failMove.status).not.toBe(0);
-    expect(failMove.stderr).toContain('自动回退旧版');
-    expect(failMove.stderr).toContain('已成功回退并保留原有 Baton.app');
-    expect(await fs.readFile(join(targetApp, 'Contents', 'marker.txt'), 'utf8')).toBe('precious-old-version');
-    expect(await fs.lstat(backupApp).then(() => true, () => false)).toBe(false);
-
-    // 场景 2：新包缺少可执行主程序导致落盘复核失败 → 异常新包移出，旧版自动回退
-    const brokenStaged = join(rollbackDir, '.broken-staged.app');
-    await fs.mkdir(join(brokenStaged, 'Contents'), { recursive: true });
-    await fs.writeFile(join(brokenStaged, 'Contents', 'Info.plist'), VALID_PLIST, 'utf8');
-
-    const failVerify = spawnSync(
-      '/bin/bash',
-      [
-        '-c',
-        'source "$1"; atomic_install_bundle "$2" "$3" "$4" 1 "$5"',
-        '--',
-        DEPLOY_SCRIPT,
-        brokenStaged,
-        targetApp,
-        backupApp,
-        BUNDLE_ID,
-      ],
-      { encoding: 'utf8' },
-    );
-    expect(failVerify.status).not.toBe(0);
-    expect(failVerify.stderr).toContain('落盘复核未通过');
-    expect(failVerify.stderr).toContain('已成功回退并保留原有 Baton.app');
-    expect(await fs.readFile(join(targetApp, 'Contents', 'marker.txt'), 'utf8')).toBe('precious-old-version');
-    expect(await fs.lstat(backupApp).then(() => true, () => false)).toBe(false);
-    // 异常新包已移回暂存路径等待清理，未污染目标路径
-    expect(await fs.lstat(brokenStaged).then(s => s.isDirectory(), () => false)).toBe(true);
-  });
 });
