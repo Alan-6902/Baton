@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants, promises as fs } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -263,11 +263,35 @@ export async function packageLocal({ root = ROOT, outDir = join(root, 'build', '
   };
 }
 
+export function parsePackageArgs(argv = []) {
+  let outDir;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--out-dir') {
+      const value = argv[i + 1];
+      if (!value || value.startsWith('--')) fail('invalid-cli-arg: --out-dir requires a value');
+      if (outDir !== undefined) fail('invalid-cli-arg: duplicate --out-dir');
+      outDir = resolve(value);
+      i++;
+    } else if (arg.startsWith('--out-dir=')) {
+      const value = arg.slice('--out-dir='.length);
+      if (!value) fail('invalid-cli-arg: --out-dir requires a value');
+      if (outDir !== undefined) fail('invalid-cli-arg: duplicate --out-dir');
+      outDir = resolve(value);
+    } else {
+      fail(`invalid-cli-arg: ${arg}`);
+    }
+  }
+  return outDir ? { outDir } : {};
+}
+
 if (import.meta.main) {
-  packageLocal().then(result => {
-    console.log(JSON.stringify({ ...result, note: '本地测试包：未签名、未公证，不可分发' }, null, 2));
-  }, error => {
-    console.error(`workbench-package-failed: ${error.message}`);
-    process.exitCode = 1;
-  });
+  Promise.resolve()
+    .then(() => packageLocal(parsePackageArgs(process.argv.slice(2))))
+    .then(result => {
+      console.log(JSON.stringify({ ...result, note: '本地测试包：未签名、未公证，不可分发' }, null, 2));
+    }, error => {
+      console.error(`workbench-package-failed: ${error.message}`);
+      process.exitCode = 1;
+    });
 }
