@@ -299,10 +299,25 @@ class MiniDocument {
   }
 }
 
-async function flushUi(): Promise<void> {
-  for (let i = 0; i < 6; i++) {
-    await new Promise(resolve => setTimeout(resolve, 10));
+const UI_WAIT_TIMEOUT_MS = 5_000;
+const UI_WAIT_POLL_MS = 10;
+
+async function waitForUi(
+  predicate: () => boolean,
+  description: string,
+  rootEl?: MiniNode,
+  timeoutMs = UI_WAIT_TIMEOUT_MS,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise(resolve => setTimeout(resolve, UI_WAIT_POLL_MS));
   }
+  if (predicate()) return;
+  const detail = rootEl
+    ? `；当前视图=${rootEl.dataset.view ?? ''}，同步态=${rootEl.dataset.syncState ?? ''}，片段="${rootEl.textContent.slice(0, 160)}"`
+    : '';
+  throw new Error(`等待界面状态超时（${timeoutMs}ms）：${description}${detail}`);
 }
 
 /** 通过真实 Unix socket 握手把桌面 base64 bridge 载荷转发给 serveWorkbench。 */
@@ -496,13 +511,17 @@ describe('newMac', () => {
     const doc = new MiniDocument();
     const root = doc.createElement('div');
     await mount(root, bridge, { initialProjects: [{ ...project, label: '新机项目' }] });
-    await flushUi();
+    await waitForUi(() => root.dataset.state === 'connected', '新机桌面挂载并连接服务', root);
 
     // 不连私库即可查看工作流说明页
     const flowTab = root.querySelector('button[data-view="flow"]');
     expect(flowTab).not.toBeNull();
     flowTab!.click();
-    await flushUi();
+    await waitForUi(
+      () => root.dataset.view === 'flow' && root.textContent.includes('未接入'),
+      '切到工作流说明页并渲染未接入提示',
+      root,
+    );
     expect(root.dataset.view).toBe('flow');
     expect(root.textContent).toContain('未接入');
 
@@ -514,7 +533,11 @@ describe('newMac', () => {
     const syncTab = root.querySelector('button[data-view="sync"]');
     expect(syncTab).not.toBeNull();
     syncTab!.click();
-    await flushUi();
+    await waitForUi(
+      () => root.dataset.view === 'sync' && root.textContent.includes('无需配置私人同步'),
+      '切到同步页并完成无私库同步状态渲染',
+      root,
+    );
     expect(root.dataset.view).toBe('sync');
     expect(root.textContent).toContain('无需配置私人同步');
   });
@@ -1045,15 +1068,25 @@ describe('newMac', () => {
     const doc = new MiniDocument();
     const root = doc.createElement('div');
     await mount(root, bridge, { initialProjects: [{ ...project, label: '新机恢复项目' }] });
-    await flushUi();
+    await waitForUi(() => root.dataset.state === 'connected', '新机恢复项目挂载并连接服务', root);
 
     root.querySelector('button[data-view="knowledge"]')!.click();
-    await flushUi();
+    await waitForUi(
+      () => root.dataset.view === 'knowledge' && root.textContent.includes('obsidian:vault-main'),
+      '切到知识来源页并加载受控同步状态',
+      root,
+    );
     expect(root.textContent).toContain('obsidian:vault-main');
     expect(root.textContent).toContain('magpie-unsplittable');
 
     root.querySelector('button[data-view="sync"]')!.click();
-    await flushUi();
+    await waitForUi(
+      () => root.dataset.view === 'sync'
+        && root.textContent.includes('obsidian:vault-main')
+        && root.textContent.includes('personal-memory:mem-interrupted'),
+      '切到同步页并加载来源状态与恢复提示',
+      root,
+    );
     expect(root.textContent).toContain('obsidian:vault-main');
     expect(root.textContent).toContain('personal-memory:mem-interrupted');
     expect(root.textContent).toContain('同步成功不代表 Agent 已配置');
@@ -1063,14 +1096,22 @@ describe('newMac', () => {
     const resolveBtn = root.querySelector('button[data-sync-op="resolve-conflict"]');
     expect(resolveBtn).not.toBeNull();
     resolveBtn!.click();
-    await flushUi();
+    await waitForUi(
+      () => root.textContent.includes('已处理'),
+      '点击冲突处理后完成同步动作与状态刷新',
+      root,
+    );
     expect(root.textContent).toContain('已处理');
 
     // 点击重做环境检查，触发真实 project.check
     const recheckBtn = root.querySelector('button[data-action="sync-recheck-env"]');
     expect(recheckBtn).not.toBeNull();
     recheckBtn!.click();
-    await flushUi();
+    await waitForUi(
+      () => projectRechecked,
+      '点击重做环境检查并完成 project.check 调用',
+      root,
+    );
     expect(projectRechecked).toBe(true);
   });
 
@@ -1409,7 +1450,7 @@ describe('newMac', () => {
       const doc = new MiniDocument();
       const root = doc.createElement('div');
       await mount(root, bridge, { initialProjects: [{ ...project, label: '安全项目' }] });
-      await flushUi();
+      await waitForUi(() => root.dataset.state === 'connected', '安全边界测试挂载并连接服务', root);
 
       // 持久化、cookie、URL、DOM 与错误详情全部零密码泄露
       expect(localStorageWrites).toBe(0);

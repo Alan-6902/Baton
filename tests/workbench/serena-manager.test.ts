@@ -288,8 +288,25 @@ class LightDocument {
   createElementNS(ns: string, tag: string): LightNode { return new LightNode(this, tag, ns); }
 }
 
-async function flushUi(): Promise<void> {
-  for (let i = 0; i < 6; i++) await new Promise(resolve => setTimeout(resolve, 10));
+const UI_WAIT_TIMEOUT_MS = 5_000;
+const UI_WAIT_POLL_MS = 10;
+
+async function waitForUi(
+  predicate: () => boolean,
+  description: string,
+  rootEl?: LightNode,
+  timeoutMs = UI_WAIT_TIMEOUT_MS,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise(resolve => setTimeout(resolve, UI_WAIT_POLL_MS));
+  }
+  if (predicate()) return;
+  const detail = rootEl
+    ? `；当前视图=${rootEl.dataset.view ?? ''}，同步态=${rootEl.dataset.syncState ?? ''}，片段="${rootEl.textContent.slice(0, 160)}"`
+    : '';
+  throw new Error(`等待界面状态超时（${timeoutMs}ms）：${description}${detail}`);
 }
 
 async function createSocketBridge(home: string, socketPath: string): Promise<{
@@ -297,39 +314,62 @@ async function createSocketBridge(home: string, socketPath: string): Promise<{
   close(): Promise<void>;
 }> {
   const key = await fs.readFile(join(home, 'workbench.key'));
-  const socket: Socket = connect(socketPath);
-  const rl = createInterface({ input: socket });
-  const queue: string[] = [];
-  let waiter: ((line: string) => void) | null = null;
-  rl.on('line', line => {
-    if (waiter) {
-      const resolve = waiter;
-      waiter = null;
-      resolve(line);
-    } else {
-      queue.push(line);
-    }
-  });
-  const nextLine = () => queue.length > 0
-    ? Promise.resolve(queue.shift()!)
-    : new Promise<string>(resolve => { waiter = resolve; });
-
-  const challengeMsg = JSON.parse(await nextLine()) as { challenge: string };
-  const proof = createHmac('sha256', key).update(`baton:${IPC_VERSION}:${challengeMsg.challenge}`).digest('hex');
-  socket.write(`${JSON.stringify({ version: IPC_VERSION, action: 'hello', proof })}\n`);
-  const ack = JSON.parse(await nextLine()) as { ok: boolean };
-  if (!ack.ok) throw new Error('handshake-failed');
+  const activeSockets = new Set<Socket>();
+  let closed = false;
 
   return {
     async call(payload: string): Promise<string> {
+      if (closed) throw new Error('bridge-closed');
       const decoded = Buffer.from(payload, 'base64').toString('utf8');
-      socket.write(`${decoded}\n`);
-      const reply = await nextLine();
-      return Buffer.from(reply, 'utf8').toString('base64');
+      return new Promise<string>((resolvePromise, rejectPromise) => {
+        const socket: Socket = connect(socketPath);
+        const rl = createInterface({ input: socket });
+        activeSockets.add(socket);
+        let stage: 'challenge' | 'hello-ok' | 'reply' = 'challenge';
+        let settled = false;
+
+        const finish = (err?: Error, reply?: string) => {
+          if (settled) return;
+          settled = true;
+          activeSockets.delete(socket);
+          rl.close();
+          socket.destroy();
+          if (err) rejectPromise(err);
+          else resolvePromise(Buffer.from(reply!, 'utf8').toString('base64'));
+        };
+
+        socket.on('error', err => finish(err));
+        rl.on('close', () => finish(new Error('socket-closed-before-reply')));
+        rl.on('line', line => {
+          try {
+            if (stage === 'challenge') {
+              const challengeMsg = JSON.parse(line) as { challenge: string };
+              const proof = createHmac('sha256', key)
+                .update(`baton:${IPC_VERSION}:${challengeMsg.challenge}`)
+                .digest('hex');
+              stage = 'hello-ok';
+              socket.write(`${JSON.stringify({ version: IPC_VERSION, action: 'hello', proof })}\n`);
+            } else if (stage === 'hello-ok') {
+              const ack = JSON.parse(line) as { ok: boolean };
+              if (!ack.ok) {
+                finish(new Error('handshake-failed'));
+                return;
+              }
+              stage = 'reply';
+              socket.write(`${decoded}\n`);
+            } else {
+              finish(undefined, line);
+            }
+          } catch (error) {
+            finish(error instanceof Error ? error : new Error(String(error)));
+          }
+        });
+      });
     },
     async close(): Promise<void> {
-      rl.close();
-      socket.destroy();
+      closed = true;
+      for (const socket of activeSockets) socket.destroy();
+      activeSockets.clear();
     },
   };
 }
@@ -1054,6 +1094,7 @@ describe('confirmedRoot', () => {
       { projectId: 'proj-ui-b', rootBindingId: rootBindingB, root: rootB, manager: sharedMgrB },
     ]);
     let holdPreviewA = false;
+    let slowPreviewClientSettled = false;
     const slowPreviewControl: { release: (() => void) | null } = { release: null };
 
     const svc: ServiceHandle = await serveWorkbench(homeDir, {}, {
@@ -1103,7 +1144,23 @@ describe('confirmedRoot', () => {
     try {
       const doc = new LightDocument();
       const rootEl = doc.createElement('div');
-      await mount(rootEl, client.call, {
+      let trackNextSlowPreviewA = false;
+      const trackedCall = async (payload: string): Promise<string> => {
+        const req = JSON.parse(Buffer.from(payload, 'base64').toString('utf8')) as {
+          action?: string;
+          params?: { projectId?: string };
+        };
+        const isHeldAlphaPreview = trackNextSlowPreviewA
+          && req.action === 'serena.preview'
+          && req.params?.projectId === 'proj-ui-a';
+        if (isHeldAlphaPreview) trackNextSlowPreviewA = false;
+        try {
+          return await client.call(payload);
+        } finally {
+          if (isHeldAlphaPreview) slowPreviewClientSettled = true;
+        }
+      };
+      await mount(rootEl, trackedCall, {
         initialProjects: [
           { projectId: 'proj-ui-a', rootBindingId: rootBindingA, label: '项目 Alpha (Java)' },
           { projectId: 'proj-ui-b', rootBindingId: rootBindingB, label: '项目 Beta (TS)' },
@@ -1115,7 +1172,11 @@ describe('confirmedRoot', () => {
       expect(serenaTab).not.toBeNull();
       serenaTab!.focus();
       serenaTab!.click();
-      await flushUi();
+      await waitForUi(
+        () => rootEl.dataset.view === 'serena' && rootEl.dataset.syncState === 'synced',
+        '切到 Serena 标签页并完成初始状态同步',
+        rootEl,
+      );
       expect(rootEl.dataset.view).toBe('serena');
       expect(rootEl.textContent).toContain('仅隔离演练');
       expect(rootEl.textContent).toContain('guidance-only');
@@ -1124,7 +1185,11 @@ describe('confirmedRoot', () => {
       const prevBtn = rootEl.querySelector('button[data-serena-op="register"]');
       expect(prevBtn).not.toBeNull();
       prevBtn!.click();
-      await flushUi();
+      await waitForUi(
+        () => rootEl.querySelector('[data-serena-preview-op="register"][data-serena-confirmable="true"]') !== null,
+        '渲染 register 预览（含回环与 Java 成本提示）',
+        rootEl,
+      );
       expect(rootEl.textContent).toContain('127.0.0.1');
       expect(rootEl.textContent).toContain('JDTLS');
       expect(rootEl.textContent).toContain('外部 Hook');
@@ -1144,34 +1209,59 @@ describe('confirmedRoot', () => {
       const approveEnabled = rootEl.querySelector('button[data-action="serena.confirm-approve"]');
       expect(approveEnabled!.disabled).toBe(false);
       approveEnabled!.click();
-      await flushUi();
+      await waitForUi(
+        () => rootEl.querySelector('[data-serena-outcome="drill-validated"]') !== null,
+        '完成 register 逐项确认并渲染演练结果',
+        rootEl,
+      );
       expect(rootEl.querySelector('[data-serena-outcome="drill-validated"]')).not.toBeNull();
       expect(rootEl.textContent).toContain('未真实执行');
 
       // 受权 UI 白名单边界预览与取消分支
       rootEl.querySelector('button[data-serena-op="exempt-add"]')!.click();
-      await flushUi();
+      await waitForUi(
+        () => rootEl.querySelector('[data-serena-preview-op="exempt-add"]') !== null
+          && rootEl.querySelector('button[data-action="serena.confirm-cancel"]') !== null,
+        '渲染 exempt-add 白名单边界预览',
+        rootEl,
+      );
       const cancelBtn = rootEl.querySelector('button[data-action="serena.confirm-cancel"]');
       expect(cancelBtn).not.toBeNull();
       cancelBtn!.click();
-      await flushUi();
+      await waitForUi(
+        () => rootEl.querySelector('[data-serena-outcome="cancelled"]') !== null,
+        '完成 exempt-add 取消确认',
+        rootEl,
+      );
       expect(rootEl.querySelector('[data-serena-outcome="cancelled"]')).not.toBeNull();
 
       // 慢响应期间切换项目到 Beta：Alpha 的慢回包到达后绝不污染 Beta 界面
       holdPreviewA = true;
+      trackNextSlowPreviewA = true;
+      slowPreviewClientSettled = false;
       rootEl.querySelector('button[data-serena-op="register"]')!.click();
-      await flushUi();
+      await waitForUi(
+        () => slowPreviewControl.release !== null,
+        'Alpha 慢预览进入服务端挂起状态',
+        rootEl,
+      );
       // 切到首页切换工作区到 Beta，再回 Serena 视图
       rootEl.querySelector('[role="tab"][data-view="setup"]')!.click();
-      await flushUi();
+      await waitForUi(() => rootEl.dataset.view === 'setup', '切到首页准备切换项目', rootEl);
       const switchB = rootEl.querySelector(`button[data-select-project="proj-ui-b"][data-root-binding="${rootBindingB}"]`);
       expect(switchB).not.toBeNull();
       switchB!.click();
-      await flushUi();
+      await waitForUi(
+        () => rootEl.dataset.projectId === 'proj-ui-b' && rootEl.dataset.syncState === 'synced',
+        '切换工作区至 Beta 并完成状态同步',
+        rootEl,
+      );
       rootEl.querySelector('[role="tab"][data-view="serena"]')!.click();
-      await flushUi();
+      await waitForUi(() => rootEl.dataset.view === 'serena', '切回 Beta 的 Serena 视图', rootEl);
       slowPreviewControl.release?.();
-      await flushUi();
+      await waitForUi(() => slowPreviewClientSettled, 'Alpha 慢回包送达前端', rootEl);
+      // 等待一轮事件循环确保前端丢弃分支执行完毕
+      await new Promise(resolve => setImmediate(resolve));
       expect(rootEl.dataset.projectId).toBe('proj-ui-b');
       expect(rootEl.textContent).not.toContain('JDTLS');
 
@@ -1187,13 +1277,25 @@ describe('confirmedRoot', () => {
       }, { initialProjects: [{ projectId: 'proj-ui-a', rootBindingId: rootBindingA, label: '项目 Alpha (Java)' }] });
       demoRoot.querySelector('button[data-action="toggle-demo"]')!.click();
       demoRoot.querySelector('[role="tab"][data-view="serena"]')!.click();
-      await flushUi();
+      await waitForUi(
+        () => demoRoot.dataset.view === 'serena' && demoRoot.textContent.includes('本地合成演练模式'),
+        '切入 demo 模式 Serena 视图',
+        demoRoot,
+      );
       expect(demoRoot.textContent).toContain('本地合成演练模式');
       demoRoot.querySelector('button[data-serena-op="register"]')!.click();
-      await flushUi();
+      await waitForUi(
+        () => demoRoot.querySelector('[data-serena-preview-op="register"]') !== null,
+        'demo 模式渲染 register 预览',
+        demoRoot,
+      );
       for (const cb of demoRoot.querySelectorAll('input[data-confirm-serena]')) cb.click();
       demoRoot.querySelector('button[data-action="serena.confirm-approve"]')!.click();
-      await flushUi();
+      await waitForUi(
+        () => demoRoot.querySelector('[data-serena-outcome="drill-validated"]') !== null,
+        'demo 模式完成 register 确认',
+        demoRoot,
+      );
       expect(demoRoot.querySelector('[data-serena-outcome="drill-validated"]')).not.toBeNull();
       expect(realCallsDuringDemo).toBe(0);
     } finally {
@@ -1214,30 +1316,50 @@ describe('confirmedRoot', () => {
     });
     demoRoot.querySelector('button[data-action="toggle-demo"]')!.click();
     demoRoot.querySelector('[role="tab"][data-view="serena"]')!.click();
-    await flushUi();
+    await waitForUi(() => demoRoot.dataset.view === 'serena', 'demo 模式进入 Serena 视图', demoRoot);
     // 合成未登记样例点 unregister / start / stop / exempt-remove：必须明确阻断，不允许出现批准按钮或自报通过
     for (const blockedOp of ['unregister', 'start', 'stop', 'exempt-remove'] as const) {
       demoRoot.querySelector(`button[data-serena-op="${blockedOp}"]`)!.click();
-      await flushUi();
+      await waitForUi(
+        () => demoRoot.querySelector(`[data-serena-preview-op="${blockedOp}"]`) !== null,
+        `demo 模式渲染 ${blockedOp} 阻断预览`,
+        demoRoot,
+      );
       expect(demoRoot.querySelector('[data-serena-confirmable="false"]')).not.toBeNull();
       expect(demoRoot.querySelector('button[data-action="serena.confirm-approve"]')).toBeNull();
     }
     // 合成样例点 exempt-add：必须同时带白名单专属核对项 whitelist-ui-boundary 与 Java 内存成本项 java-memory-cost
     demoRoot.querySelector('button[data-serena-op="exempt-add"]')!.click();
-    await flushUi();
+    await waitForUi(
+      () => demoRoot.querySelector('[data-serena-preview-op="exempt-add"]') !== null,
+      'demo 模式渲染 exempt-add 预览',
+      demoRoot,
+    );
     expect(demoRoot.querySelector('[data-serena-confirmable="true"]')).not.toBeNull();
     expect(demoRoot.querySelector('input[data-confirm-serena="whitelist-ui-boundary"]')).not.toBeNull();
     expect(demoRoot.querySelector('input[data-confirm-serena="java-memory-cost"]')).not.toBeNull();
     // 正例取消依然可用
     demoRoot.querySelector('button[data-action="serena.confirm-cancel"]')!.click();
-    await flushUi();
+    await waitForUi(
+      () => demoRoot.querySelector('[data-serena-outcome="cancelled"]') !== null,
+      'demo 模式完成取消确认',
+      demoRoot,
+    );
     expect(demoRoot.querySelector('[data-serena-outcome="cancelled"]')).not.toBeNull();
     // 合成正例 register 逐项勾选后演练通过，且全程零真实服务调用
     demoRoot.querySelector('button[data-serena-op="register"]')!.click();
-    await flushUi();
+    await waitForUi(
+      () => demoRoot.querySelector('[data-serena-preview-op="register"]') !== null,
+      'demo 模式渲染 register 预览',
+      demoRoot,
+    );
     for (const cb of demoRoot.querySelectorAll('input[data-confirm-serena]')) cb.click();
     demoRoot.querySelector('button[data-action="serena.confirm-approve"]')!.click();
-    await flushUi();
+    await waitForUi(
+      () => demoRoot.querySelector('[data-serena-outcome="drill-validated"]') !== null,
+      'demo 模式完成 register 演练确认',
+      demoRoot,
+    );
     expect(demoRoot.querySelector('[data-serena-outcome="drill-validated"]')).not.toBeNull();
     expect(demoRealCalls).toBe(0);
 
@@ -1316,7 +1438,11 @@ describe('confirmedRoot', () => {
         initialProjects: [{ projectId: 'proj-parity', rootBindingId: projBinding, label: '同事实对照项目' }],
       });
       uiRoot.querySelector('[role="tab"][data-view="serena"]')!.click();
-      await flushUi();
+      await waitForUi(
+        () => uiRoot.dataset.view === 'serena' && uiRoot.dataset.syncState === 'synced',
+        '同事实对照页切到 Serena 标签并完成初始同步',
+        uiRoot,
+      );
 
       const callServicePreview = async (operation: string) => {
         const req = Buffer.from(JSON.stringify({
@@ -1376,7 +1502,11 @@ describe('confirmedRoot', () => {
         const cli = await callCliPreview(op);
         const svc = await callServicePreview(op);
         uiRoot.querySelector(`button[data-serena-op="${op}"]`)!.click();
-        await flushUi();
+        await waitForUi(
+          () => uiRoot.querySelector(`[data-serena-preview-op="${op}"]`) !== null,
+          `未登记态渲染 ${op} 预览`,
+          uiRoot,
+        );
         assertParity(cli, svc, expectedConfirmable, expectedReason);
       }
       const cliExempt = await callCliPreview('exempt-add');
@@ -1400,7 +1530,11 @@ describe('confirmedRoot', () => {
         const cli = await callCliPreview(op);
         const svc = await callServicePreview(op);
         uiRoot.querySelector(`button[data-serena-op="${op}"]`)!.click();
-        await flushUi();
+        await waitForUi(
+          () => uiRoot.querySelector(`[data-serena-preview-op="${op}"]`) !== null,
+          `已登记运行中态渲染 ${op} 预览`,
+          uiRoot,
+        );
         assertParity(cli, svc, expectedConfirmable, expectedReason);
       }
 
@@ -1414,7 +1548,11 @@ describe('confirmedRoot', () => {
         const cli = await callCliPreview(op);
         const svc = await callServicePreview(op);
         uiRoot.querySelector(`button[data-serena-op="${op}"]`)!.click();
-        await flushUi();
+        await waitForUi(
+          () => uiRoot.querySelector(`[data-serena-preview-op="${op}"]`) !== null,
+          `已登记已停用态渲染 ${op} 预览`,
+          uiRoot,
+        );
         expect(cli.json?.confirmable).toBe(true);
         expect(svc.data?.confirmable).toBe(true);
         expect(uiRoot.querySelector('[data-serena-confirmable="true"]')).not.toBeNull();
@@ -1819,5 +1957,368 @@ describe('confirmedRoot', () => {
     });
     expect(echoCode).not.toBe(0);
     expect(cliErr.join('\n')).not.toContain(canaryToken);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// F6 终审追加修复：可控延迟复现产品竞态、桥接并发覆写与固定 60ms 盲等缺陷
+// ---------------------------------------------------------------------------
+describe('F6 终审修复：Serena 管理界面并发竞态与异步等待稳定性', () => {
+  async function waitUntil(
+    predicate: () => boolean,
+    label: string,
+    timeoutMs = 1_500,
+  ): Promise<void> {
+    await waitForUi(predicate, label, undefined, timeoutMs);
+  }
+
+  async function buildIsolatedProject(prefix: string) {
+    const sandbox = await scratchDir(prefix);
+    const stateDir = join(sandbox, 'state');
+    const homeDir = join(sandbox, 'home');
+    await fs.mkdir(stateDir, { recursive: true, mode: 0o700 });
+    await fs.mkdir(homeDir, { recursive: true, mode: 0o700 });
+    const regFile = join(stateDir, 'registry.json');
+    await writePrivateJson(regFile, { schemaVersion: 1, services: [] });
+    const projRoot = await createFakeProject(sandbox, 'proj-f6', 'git-dir');
+    const rootBindingId = `root-${createHash('sha256').update(projRoot).digest('hex')}`;
+    const mgr = new SerenaManager({
+      serena: {
+        selectedRoot: projRoot,
+        projectId: 'proj-f6',
+        stateDir,
+        registryFile: regFile,
+        sandboxRoot: sandbox,
+      },
+      async inspectProjectMeta(r: string) {
+        return {
+          root: r,
+          files: 88,
+          languages: ['typescript', 'java'],
+          hostSnapshots: makeHostSnapshots(r, 39281),
+        };
+      },
+      proposedPort: 39281,
+    });
+    const delivered = createSerenaDesktopHandlers([
+      { projectId: 'proj-f6', rootBindingId, root: projRoot, manager: mgr },
+    ]);
+    const makeStateReply = (params: { projectId: string; rootBindingId: string }) => ({
+      ok: true as const,
+      data: {
+        mode: 'real' as const,
+        project: { projectId: params.projectId, rootBindingId: params.rootBindingId },
+        projects: [{ projectId: 'proj-f6', rootBindingId, label: '项目 F6 (Java)' }],
+        configured: false,
+        workflow: { state: 'not-integrated' as const, actionable: false as const, reasonCode: 'workflow-not-connected' as const },
+        readiness: {
+          state: 'checked' as const,
+          files: 88,
+          graph: 'queryable' as const,
+          workflow: 'unverified' as const,
+          tools: [
+            { id: 'graphifyy' as const, state: 'available' as const, required: true },
+            { id: 'serena' as const, state: 'missing' as const, required: false },
+          ],
+          blockers: [],
+        },
+        templates: [],
+        inventory: { state: 'disconnected' as const, guidance: 'install-or-open-magpie' as const },
+        serena: { managedBy: 'independent' as const, state: 'unverified' as const },
+        board: [],
+      },
+    });
+    return { homeDir, projRoot, rootBindingId, delivered, makeStateReply };
+  }
+
+  it('RED①（产品竞态）：切页后台 workbench.state 在途期间点击预览，慢状态回包先到不得冲掉同项目新预览或令按钮卡死在「正在生成预览…」', async () => {
+    const { rootBindingId, delivered, makeStateReply } = await buildIsolatedProject('baton-f6-race-');
+    let releaseState: (() => void) | null = null;
+    let releasePreview: (() => void) | null = null;
+
+    const bridge = async (payload: string): Promise<string> => {
+      const req = JSON.parse(Buffer.from(payload, 'base64').toString('utf8')) as {
+        requestId: string;
+        action: string;
+        params: Record<string, string>;
+      };
+      if (req.action === 'health') {
+        return Buffer.from(JSON.stringify({ version: IPC_VERSION, requestId: req.requestId, ok: true })).toString('base64');
+      }
+      if (req.action === 'workbench.state') {
+        await new Promise<void>(resolve => { releaseState = resolve; });
+        const reply = makeStateReply({ projectId: req.params.projectId!, rootBindingId: req.params.rootBindingId! });
+        return Buffer.from(JSON.stringify({ version: IPC_VERSION, requestId: req.requestId, ...reply })).toString('base64');
+      }
+      if (req.action === 'serena.preview') {
+        await new Promise<void>(resolve => { releasePreview = resolve; });
+        const reply = await delivered.previewSerena!({
+          projectId: req.params.projectId!,
+          rootBindingId: req.params.rootBindingId!,
+          operation: req.params.operation as 'register',
+        });
+        return Buffer.from(JSON.stringify({ version: IPC_VERSION, requestId: req.requestId, ...reply })).toString('base64');
+      }
+      throw new Error(`unexpected-action:${req.action}`);
+    };
+
+    const doc = new LightDocument();
+    const rootEl = doc.createElement('div');
+    await mount(rootEl, bridge, {
+      initialProjects: [{ projectId: 'proj-f6', rootBindingId, label: '项目 F6 (Java)' }],
+    });
+
+    // 切到 Serena 标签页触发后台 workbench.state，在状态尚未回来前立刻点击登记预览
+    rootEl.querySelector('[role="tab"][data-view="serena"]')!.click();
+    await waitUntil(() => releaseState !== null, 'workbench.state 进入在途');
+
+    const regBtn = rootEl.querySelector('button[data-serena-op="register"]');
+    expect(regBtn).not.toBeNull();
+    regBtn!.click();
+    await waitUntil(() => releasePreview !== null, 'serena.preview 进入在途');
+    expect(rootEl.querySelector('button[data-serena-op="register"]')!.textContent).toBe('正在生成预览…');
+
+    // 先放行早发起的 workbench.state，再放行晚发起的同项目 serena.preview
+    releaseState!();
+    await waitUntil(() => rootEl.dataset.syncState === 'synced', 'workbench.state 同步落地');
+    releasePreview!();
+
+    await waitUntil(
+      () => rootEl.querySelector('[data-serena-preview-op="register"][data-serena-confirmable="true"]') !== null,
+      '同项目新发起的 register 预览必须正常渲染（不被早发起的 workbench.state 冲掉）',
+      500,
+    );
+    expect(rootEl.textContent).toContain('127.0.0.1');
+    expect(rootEl.textContent).toContain('JDTLS');
+    expect(rootEl.textContent).toContain('外部 Hook');
+    const finalRegBtn = rootEl.querySelector('button[data-serena-op="register"]');
+    expect(finalRegBtn!.disabled).toBe(false);
+    expect(finalRegBtn!.textContent).toBe('登记预览');
+  });
+
+  it('RED②（产品竞态）：先点慢 register 预览再点快 exempt-add 预览，慢旧回包被丢弃后原按钮必须脱离「正在生成预览…」禁用态', async () => {
+    const { rootBindingId, delivered, makeStateReply } = await buildIsolatedProject('baton-f6-stalebtn-');
+    let releaseSlowRegister: (() => void) | null = null;
+
+    const bridge = async (payload: string): Promise<string> => {
+      const req = JSON.parse(Buffer.from(payload, 'base64').toString('utf8')) as {
+        requestId: string;
+        action: string;
+        params: Record<string, string>;
+      };
+      if (req.action === 'health') {
+        return Buffer.from(JSON.stringify({ version: IPC_VERSION, requestId: req.requestId, ok: true })).toString('base64');
+      }
+      if (req.action === 'workbench.state') {
+        const reply = makeStateReply({ projectId: req.params.projectId!, rootBindingId: req.params.rootBindingId! });
+        return Buffer.from(JSON.stringify({ version: IPC_VERSION, requestId: req.requestId, ...reply })).toString('base64');
+      }
+      if (req.action === 'serena.preview') {
+        if (req.params.operation === 'register') {
+          await new Promise<void>(resolve => { releaseSlowRegister = resolve; });
+        }
+        const reply = await delivered.previewSerena!({
+          projectId: req.params.projectId!,
+          rootBindingId: req.params.rootBindingId!,
+          operation: req.params.operation as 'register' | 'exempt-add',
+        });
+        return Buffer.from(JSON.stringify({ version: IPC_VERSION, requestId: req.requestId, ...reply })).toString('base64');
+      }
+      throw new Error(`unexpected-action:${req.action}`);
+    };
+
+    const doc = new LightDocument();
+    const rootEl = doc.createElement('div');
+    await mount(rootEl, bridge, {
+      initialProjects: [{ projectId: 'proj-f6', rootBindingId, label: '项目 F6 (Java)' }],
+    });
+
+    rootEl.querySelector('[role="tab"][data-view="serena"]')!.click();
+    await waitUntil(() => rootEl.dataset.syncState === 'synced', '初始状态同步完成');
+
+    rootEl.querySelector('button[data-serena-op="register"]')!.click();
+    await waitUntil(() => releaseSlowRegister !== null, '慢 register 预览进入在途');
+    expect(rootEl.querySelector('button[data-serena-op="register"]')!.disabled).toBe(true);
+
+    rootEl.querySelector('button[data-serena-op="exempt-add"]')!.click();
+    await waitUntil(
+      () => rootEl.querySelector('[data-serena-preview-op="exempt-add"][data-serena-confirmable="true"]') !== null,
+      '快 exempt-add 预览先行渲染',
+    );
+
+    // 放行迟到的 register 回包：不得覆盖 exempt-add，同时必须重绘解除 register 按钮禁用态
+    releaseSlowRegister!();
+    await waitUntil(
+      () => {
+        const btn = rootEl.querySelector('button[data-serena-op="register"]');
+        return btn !== null && !btn.disabled && btn.textContent === '登记预览';
+      },
+      '被丢弃的慢旧预览返回后原按钮必须解除禁用并恢复文案',
+      500,
+    );
+    expect(rootEl.querySelector('[data-serena-preview-op="exempt-add"]')).not.toBeNull();
+    expect(rootEl.querySelector('[data-serena-preview-op="register"]')).toBeNull();
+  });
+
+  it('RED③（桥接并发缺陷）：createSocketBridge 在两个真实 socket 请求并发在途时，各自精准收回原 requestId 且互不覆写 waiter', async () => {
+    const { homeDir, rootBindingId, delivered } = await buildIsolatedProject('baton-f6-bridge-');
+    let releaseFirst: (() => void) | null = null;
+    const svc = await serveWorkbench(homeDir, {}, {
+      desktop: {
+        async previewSerena(params) {
+          if (params.operation === 'register') {
+            await new Promise<void>(resolve => { releaseFirst = resolve; });
+          }
+          return delivered.previewSerena!(params);
+        },
+      },
+    });
+    const client = await createSocketBridge(homeDir, svc.socketPath);
+    try {
+      const id1 = randomUUID();
+      const id2 = randomUUID();
+      const req1 = Buffer.from(JSON.stringify({
+        version: IPC_VERSION,
+        requestId: id1,
+        action: 'serena.preview',
+        params: { projectId: 'proj-f6', rootBindingId, operation: 'register' },
+      })).toString('base64');
+      const req2 = Buffer.from(JSON.stringify({
+        version: IPC_VERSION,
+        requestId: id2,
+        action: 'serena.preview',
+        params: { projectId: 'proj-f6', rootBindingId, operation: 'exempt-add' },
+      })).toString('base64');
+
+      const p1 = client.call(req1);
+      await waitUntil(() => releaseFirst !== null, '首个并发请求抵达服务端');
+      const p2 = client.call(req2);
+
+      // 放行首个请求后，两条请求都必须在 1500ms 内准确返回各自 requestId 与 operation
+      releaseFirst!();
+      const [raw1, raw2] = await Promise.race([
+        Promise.all([p1, p2]),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('并发 createSocketBridge 挂死超时')), 1_500)),
+      ]);
+      const r1 = JSON.parse(Buffer.from(raw1, 'base64').toString('utf8')) as { requestId: string; ok: boolean; data?: { operation: string } };
+      const r2 = JSON.parse(Buffer.from(raw2, 'base64').toString('utf8')) as { requestId: string; ok: boolean; data?: { operation: string } };
+      expect(r1.ok).toBe(true);
+      expect(r1.requestId).toBe(id1);
+      expect(r1.data?.operation).toBe('register');
+      expect(r2.ok).toBe(true);
+      expect(r2.requestId).toBe(id2);
+      expect(r2.data?.operation).toBe('exempt-add');
+    } finally {
+      await client.close();
+      await svc.close();
+    }
+  });
+
+  it('RED④（固定盲等缺陷）：可控 120ms 服务延迟下点击预览与逐项确认必须稳定完成', async () => {
+    const { homeDir, rootBindingId, delivered, makeStateReply } = await buildIsolatedProject('baton-f6-delay-');
+    const svc = await serveWorkbench(homeDir, {}, {
+      desktop: {
+        async workbenchState(params) {
+          await new Promise(resolve => setTimeout(resolve, 120));
+          return makeStateReply(params);
+        },
+        async previewSerena(params) {
+          await new Promise(resolve => setTimeout(resolve, 120));
+          return delivered.previewSerena!(params);
+        },
+        async confirmSerena(params) {
+          await new Promise(resolve => setTimeout(resolve, 120));
+          return delivered.confirmSerena!(params);
+        },
+      },
+    });
+    const client = await createSocketBridge(homeDir, svc.socketPath);
+    try {
+      const doc = new LightDocument();
+      const rootEl = doc.createElement('div');
+      await mount(rootEl, client.call, {
+        initialProjects: [{ projectId: 'proj-f6', rootBindingId, label: '项目 F6 (Java)' }],
+      });
+      rootEl.querySelector('[role="tab"][data-view="serena"]')!.click();
+      await waitForUi(
+        () => rootEl.dataset.view === 'serena' && rootEl.dataset.syncState === 'synced',
+        '120ms 延迟下切入 Serena 页并完成状态同步',
+        rootEl,
+      );
+      rootEl.querySelector('button[data-serena-op="register"]')!.click();
+      await waitForUi(
+        () => rootEl.querySelector('[data-serena-preview-op="register"][data-serena-confirmable="true"]') !== null,
+        '120ms 延迟下渲染 register 预览',
+        rootEl,
+      );
+      expect(rootEl.querySelector('[data-serena-confirmable="true"]')).not.toBeNull();
+      expect(rootEl.textContent).toContain('127.0.0.1');
+      for (const cb of rootEl.querySelectorAll('input[data-confirm-serena]')) cb.click();
+      rootEl.querySelector('button[data-action="serena.confirm-approve"]')!.click();
+      await waitForUi(
+        () => rootEl.querySelector('[data-serena-outcome="drill-validated"]') !== null,
+        '120ms 延迟下完成逐项确认并渲染结果',
+        rootEl,
+      );
+      expect(rootEl.querySelector('[data-serena-outcome="drill-validated"]')).not.toBeNull();
+
+      // 验证 waitForUi 超时时给出清楚可读的失败信息（含描述与当前视图状态）
+      await expect(waitForUi(() => false, '故意永不成立条件', rootEl, 40)).rejects.toThrow(
+        /等待界面状态超时（40ms）：故意永不成立条件.*当前视图=serena/,
+      );
+    } finally {
+      await client.close();
+      await svc.close();
+    }
+  });
+
+  it('兼容边界：已有预览与勾选后手动刷新 workbench.state，仍必须清空旧预览与旧勾选', async () => {
+    const { rootBindingId, delivered, makeStateReply } = await buildIsolatedProject('baton-f6-compat-');
+    const bridge = async (payload: string): Promise<string> => {
+      const req = JSON.parse(Buffer.from(payload, 'base64').toString('utf8')) as {
+        requestId: string;
+        action: string;
+        params: Record<string, string>;
+      };
+      if (req.action === 'health') {
+        return Buffer.from(JSON.stringify({ version: IPC_VERSION, requestId: req.requestId, ok: true })).toString('base64');
+      }
+      if (req.action === 'workbench.state') {
+        const reply = makeStateReply({ projectId: req.params.projectId!, rootBindingId: req.params.rootBindingId! });
+        return Buffer.from(JSON.stringify({ version: IPC_VERSION, requestId: req.requestId, ...reply })).toString('base64');
+      }
+      if (req.action === 'serena.preview') {
+        const reply = await delivered.previewSerena!({
+          projectId: req.params.projectId!,
+          rootBindingId: req.params.rootBindingId!,
+          operation: req.params.operation as 'register',
+        });
+        return Buffer.from(JSON.stringify({ version: IPC_VERSION, requestId: req.requestId, ...reply })).toString('base64');
+      }
+      throw new Error(`unexpected-action:${req.action}`);
+    };
+
+    const doc = new LightDocument();
+    const rootEl = doc.createElement('div');
+    await mount(rootEl, bridge, {
+      initialProjects: [{ projectId: 'proj-f6', rootBindingId, label: '项目 F6 (Java)' }],
+    });
+
+    rootEl.querySelector('[role="tab"][data-view="serena"]')!.click();
+    await waitUntil(() => rootEl.dataset.syncState === 'synced', '初始状态同步');
+    rootEl.querySelector('button[data-serena-op="register"]')!.click();
+    await waitUntil(() => rootEl.querySelector('[data-serena-confirmable="true"]') !== null, '生成 register 预览');
+    for (const cb of rootEl.querySelectorAll('input[data-confirm-serena]')) cb.click();
+    expect(rootEl.querySelector('button[data-action="serena.confirm-approve"]')!.disabled).toBe(false);
+
+    // 切到资源页手动点击刷新状态，再回 Serena 页：旧预览与旧勾选必须已被清空
+    rootEl.querySelector('[role="tab"][data-view="resources"]')!.click();
+    const refreshBtn = rootEl.querySelector('button[data-action="workbench.state"]');
+    expect(refreshBtn).not.toBeNull();
+    refreshBtn!.click();
+    await waitUntil(() => rootEl.dataset.syncState === 'synced' && !refreshBtn!.disabled, '手动刷新完成');
+    rootEl.querySelector('[role="tab"][data-view="serena"]')!.click();
+    expect(rootEl.querySelector('[data-serena-confirmable="true"]')).toBeNull();
+    expect(rootEl.querySelector('button[data-action="serena.confirm-approve"]')).toBeNull();
   });
 });

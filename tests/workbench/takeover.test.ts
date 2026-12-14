@@ -317,8 +317,25 @@ class LightDocument {
   createElementNS(ns: string, tag: string): LightNode { return new LightNode(this, tag, ns); }
 }
 
-async function flushUi(): Promise<void> {
-  for (let i = 0; i < 6; i++) await new Promise(resolve => setTimeout(resolve, 10));
+const UI_WAIT_TIMEOUT_MS = 5_000;
+const UI_WAIT_POLL_MS = 10;
+
+async function waitForUi(
+  predicate: () => boolean,
+  description: string,
+  rootEl?: LightNode,
+  timeoutMs = UI_WAIT_TIMEOUT_MS,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise(resolve => setTimeout(resolve, UI_WAIT_POLL_MS));
+  }
+  if (predicate()) return;
+  const detail = rootEl
+    ? `；当前视图=${rootEl.dataset.view ?? ''}，同步态=${rootEl.dataset.syncState ?? ''}，片段="${rootEl.textContent.slice(0, 160)}"`
+    : '';
+  throw new Error(`等待界面状态超时（${timeoutMs}ms）：${description}${detail}`);
 }
 
 async function createSocketBridge(home: string, socketPath: string): Promise<{
@@ -326,39 +343,62 @@ async function createSocketBridge(home: string, socketPath: string): Promise<{
   close(): Promise<void>;
 }> {
   const key = await fs.readFile(join(home, 'workbench.key'));
-  const socket: Socket = connect(socketPath);
-  const rl = createInterface({ input: socket });
-  const queue: string[] = [];
-  let waiter: ((line: string) => void) | null = null;
-  rl.on('line', line => {
-    if (waiter) {
-      const resolve = waiter;
-      waiter = null;
-      resolve(line);
-    } else {
-      queue.push(line);
-    }
-  });
-  const nextLine = () => queue.length > 0
-    ? Promise.resolve(queue.shift()!)
-    : new Promise<string>(resolve => { waiter = resolve; });
-
-  const challengeMsg = JSON.parse(await nextLine()) as { challenge: string };
-  const proof = createHmac('sha256', key).update(`baton:${IPC_VERSION}:${challengeMsg.challenge}`).digest('hex');
-  socket.write(`${JSON.stringify({ version: IPC_VERSION, action: 'hello', proof })}\n`);
-  const ack = JSON.parse(await nextLine()) as { ok: boolean };
-  if (!ack.ok) throw new Error('handshake-failed');
+  const activeSockets = new Set<Socket>();
+  let closed = false;
 
   return {
     async call(payload: string): Promise<string> {
+      if (closed) throw new Error('bridge-closed');
       const decoded = Buffer.from(payload, 'base64').toString('utf8');
-      socket.write(`${decoded}\n`);
-      const reply = await nextLine();
-      return Buffer.from(reply, 'utf8').toString('base64');
+      return new Promise<string>((resolvePromise, rejectPromise) => {
+        const socket: Socket = connect(socketPath);
+        const rl = createInterface({ input: socket });
+        activeSockets.add(socket);
+        let stage: 'challenge' | 'hello-ok' | 'reply' = 'challenge';
+        let settled = false;
+
+        const finish = (err?: Error, reply?: string) => {
+          if (settled) return;
+          settled = true;
+          activeSockets.delete(socket);
+          rl.close();
+          socket.destroy();
+          if (err) rejectPromise(err);
+          else resolvePromise(Buffer.from(reply!, 'utf8').toString('base64'));
+        };
+
+        socket.on('error', err => finish(err));
+        rl.on('close', () => finish(new Error('socket-closed-before-reply')));
+        rl.on('line', line => {
+          try {
+            if (stage === 'challenge') {
+              const challengeMsg = JSON.parse(line) as { challenge: string };
+              const proof = createHmac('sha256', key)
+                .update(`baton:${IPC_VERSION}:${challengeMsg.challenge}`)
+                .digest('hex');
+              stage = 'hello-ok';
+              socket.write(`${JSON.stringify({ version: IPC_VERSION, action: 'hello', proof })}\n`);
+            } else if (stage === 'hello-ok') {
+              const ack = JSON.parse(line) as { ok: boolean };
+              if (!ack.ok) {
+                finish(new Error('handshake-failed'));
+                return;
+              }
+              stage = 'reply';
+              socket.write(`${decoded}\n`);
+            } else {
+              finish(undefined, line);
+            }
+          } catch (error) {
+            finish(error instanceof Error ? error : new Error(String(error)));
+          }
+        });
+      });
     },
     async close(): Promise<void> {
-      rl.close();
-      socket.destroy();
+      closed = true;
+      for (const socket of activeSockets) socket.destroy();
+      activeSockets.clear();
     },
   };
 }
@@ -1260,13 +1300,21 @@ describe('oneManager', () => {
         initialProjects: [{ projectId: project.projectId, rootBindingId: project.rootBindingId, label: '交接演练项目' }],
       });
       uiRoot.querySelector('[role="tab"][data-view="serena"]')!.click();
-      await flushUi();
+      await waitForUi(
+        () => uiRoot.dataset.view === 'serena' && uiRoot.dataset.syncState === 'synced',
+        '交接面板切到 Serena 视图并完成初始同步',
+        uiRoot,
+      );
 
       // 缺停写证明时 UI 交接预览明确阻断，不显示批准按钮
       const tkPrevBtn = uiRoot.querySelector('button[data-takeover-op="apply-takeover"]');
       expect(tkPrevBtn).not.toBeNull();
       tkPrevBtn!.click();
-      await flushUi();
+      await waitForUi(
+        () => uiRoot.querySelector('[data-takeover-confirmable="false"]') !== null,
+        '缺停写证明时渲染阻断交接预览',
+        uiRoot,
+      );
       expect(uiRoot.querySelector('[data-takeover-confirmable="false"]')).not.toBeNull();
       expect(uiRoot.textContent).toContain('missing-stop-write-proof');
       expect(uiRoot.querySelector('button[data-action="takeover.confirm-approve"]')).toBeNull();
@@ -1283,8 +1331,14 @@ describe('oneManager', () => {
       expect(okCliCode).toBe(0);
       expect(JSON.parse(cliOut.join('\n'))).toMatchObject({ status: 'drill-validated', realEffectApplied: false, mutations: 0 });
 
-      tkPrevBtn!.click();
-      await flushUi();
+      const tkPrevBtnReady = uiRoot.querySelector('button[data-takeover-op="apply-takeover"]');
+      expect(tkPrevBtnReady).not.toBeNull();
+      tkPrevBtnReady!.click();
+      await waitForUi(
+        () => uiRoot.querySelector('[data-takeover-confirmable="true"]') !== null,
+        '补齐停写证明后渲染可确认交接预览',
+        uiRoot,
+      );
       expect(uiRoot.querySelector('[data-takeover-confirmable="true"]')).not.toBeNull();
       const checks = uiRoot.querySelectorAll('input[data-confirm-takeover]');
       expect(checks.length).toBeGreaterThanOrEqual(4);
@@ -1293,7 +1347,11 @@ describe('oneManager', () => {
       expect(approveBtn).not.toBeNull();
       expect(approveBtn!.disabled).toBe(false);
       approveBtn!.click();
-      await flushUi();
+      await waitForUi(
+        () => uiRoot.querySelector('[data-takeover-outcome="drill-validated"]') !== null,
+        '完成交接隔离演练逐项确认',
+        uiRoot,
+      );
       expect(uiRoot.querySelector('[data-takeover-outcome="drill-validated"]')).not.toBeNull();
 
       // 真实隔离 socket 路径：交接完成后可经交付适配器演练逆序回退，且重复预览/取消/重复项/多余项均不可绕过
@@ -1389,9 +1447,13 @@ describe('oneManager', () => {
     });
     demoRoot.querySelector('button[data-action="toggle-demo"]')!.click();
     demoRoot.querySelector('[role="tab"][data-view="serena"]')!.click();
-    await flushUi();
+    await waitForUi(() => demoRoot.dataset.view === 'serena', 'demo 模式切到 Serena 交接视图', demoRoot);
     demoRoot.querySelector('button[data-takeover-op="apply-takeover"]')!.click();
-    await flushUi();
+    await waitForUi(
+      () => demoRoot.querySelector('[data-takeover-confirmable="false"]') !== null,
+      'demo 模式渲染交接阻断预览',
+      demoRoot,
+    );
     expect(demoRoot.querySelector('[data-takeover-confirmable="false"]')).not.toBeNull();
     expect(demoRoot.querySelector('button[data-action="takeover.confirm-approve"]')).toBeNull();
     expect(demoRealCalls).toBe(0);
