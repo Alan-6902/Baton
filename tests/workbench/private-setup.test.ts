@@ -1477,3 +1477,29 @@ describe('newMac', () => {
     expect(result.stdout).not.toMatch(/--- (FAIL|SKIP):/);
   }, 150_000);
 });
+
+describe('F5 终审修复：未连接私库时桌面文案不夸大内置工作流能力', () => {
+  it('RED：未连接私库时 sync 与 knowledge 页不含「正常使用内置工作流」，且明确说明内置流程入口尚未接入', () => {
+    const doc = new MiniDocument();
+
+    const syncContainer = doc.createElement('div');
+    const syncPanel = renderSync({ doc, connected: false }, syncContainer);
+    const syncText = syncPanel.textContent;
+    expect(syncText).not.toContain('正常使用内置工作流');
+    expect(syncText).toContain('内置流程入口尚未接入');
+    expect(syncText).toContain('无需配置私人同步');
+
+    const knowledgeContainer = doc.createElement('div');
+    const knowledgePanel = renderKnowledge({ doc, connected: false, sources: [] }, knowledgeContainer);
+    const knowledgeText = knowledgePanel.textContent;
+    expect(knowledgeText).not.toContain('正常使用内置工作流');
+    expect(knowledgeText).not.toContain('不影响内置流程浏览');
+    expect(knowledgeText).toContain('内置流程说明浏览');
+
+    // 兼容：连接后的文案保持不变
+    const syncConnected = renderSync({ doc, connected: true }, syncContainer).textContent;
+    expect(syncConnected).toContain('首次连接固定为仅接收模式');
+    const knowledgeConnected = renderKnowledge({ doc, connected: true, sources: [] }, knowledgeContainer).textContent;
+    expect(knowledgeConnected).toContain('已连接隔离私库');
+  });
+});
