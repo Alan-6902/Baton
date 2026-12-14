@@ -218,6 +218,40 @@ export interface TmuxStartRequest {
   readonly instanceId: string;
   readonly processEpoch: number;
   readonly jumpRef?: string;
+  readonly readProcessStartTime?: (pid: number) => string | undefined;
+}
+
+export interface TmuxServerIdentity {
+  readonly pid: number;
+  readonly startedAt: string;
+}
+
+export interface TmuxRelocateRequest {
+  readonly config: TmuxControllerConfig;
+  readonly sessionName: string;
+  readonly intentCreatedAt: number;
+  readonly expectedServer?: TmuxServerIdentity;
+  readonly projectId: string;
+  readonly workspaceKey: string;
+  readonly ref: Readonly<Ref>;
+  readonly ownerEpoch: number;
+  readonly instanceId: string;
+  readonly processEpoch: number;
+  readonly jumpRef?: string;
+  readonly probeProcess?: ProcessProbeFn;
+  readonly readProcessStartTime?: (pid: number) => string | undefined;
+}
+
+export class TmuxLaunchError extends Error {
+  readonly code: string;
+  readonly uncertain: boolean;
+
+  constructor(code: string, uncertain: boolean) {
+    super(code);
+    this.name = 'TmuxLaunchError';
+    this.code = code;
+    this.uncertain = uncertain;
+  }
 }
 
 interface ParsedPaneRow {
@@ -429,21 +463,136 @@ function makeTmuxGuidance(): TmuxGuidance {
   });
 }
 
+function parseProcessStartTimeSec(startedAt: string): number | undefined {
+  if (!startedAt || !startedAt.trim()) return undefined;
+  const ms = Date.parse(startedAt);
+  if (!Number.isFinite(ms) || ms < 0) return undefined;
+  return Math.floor(ms / 1000);
+}
+
+export async function probeTmuxServerIdentity(
+  config: TmuxControllerConfig,
+  readStartTime: (pid: number) => string | undefined = readProcessStartTime,
+): Promise<TmuxServerIdentity | undefined> {
+  const tmuxBin = resolveTmuxBinary(config.tmuxBin);
+  if (!tmuxBin || !hasOwnedSocket(config.socketPath)) return undefined;
+  let output: string;
+  try {
+    output = await execIsolatedTmux(tmuxBin, config.socketPath, config.homeDir, [
+      'list-panes',
+      '-a',
+      '-F',
+      '#{pid}',
+    ]);
+  } catch {
+    // 私有服务器未运行（含 no server running）或探测异常一律记为无，绝不阻断启动。
+    return undefined;
+  }
+  const firstLine = output.split('\n').map(line => line.trim()).find(Boolean);
+  if (!firstLine) return undefined;
+  const serverPid = Number(firstLine);
+  if (!Number.isSafeInteger(serverPid) || serverPid <= 0) return undefined;
+  const startedAt = readStartTime(serverPid);
+  if (!startedAt || !startedAt.trim()) return undefined;
+  return Object.freeze({ pid: serverPid, startedAt });
+}
+
+export async function relocateTmuxSessionByName(
+  request: TmuxRelocateRequest,
+): Promise<TmuxOriginBinding | undefined> {
+  const tmuxBin = resolveTmuxBinary(request.config.tmuxBin);
+  if (!tmuxBin) return undefined;
+  if (!hasOwnedSocket(request.config.socketPath)) return undefined;
+  if (!ID_PATTERN.test(request.sessionName)) return undefined;
+  if (!Number.isSafeInteger(request.intentCreatedAt) || request.intentCreatedAt < 0) return undefined;
+
+  let output: string;
+  try {
+    output = await execIsolatedTmux(tmuxBin, request.config.socketPath, request.config.homeDir, [
+      'list-panes',
+      '-s',
+      '-t',
+      `=${request.sessionName}`,
+      '-F',
+      PANE_FORMAT,
+    ]);
+  } catch {
+    return undefined;
+  }
+
+  const lines = output.split('\n').map(line => line.trim()).filter(Boolean);
+  if (lines.length !== 1) return undefined;
+  const row = parsePaneRow(lines[0]!);
+  if (!row || row.sessionName !== request.sessionName) return undefined;
+
+  const readStart = request.readProcessStartTime ?? readProcessStartTime;
+  const probe = request.probeProcess ?? probeProcess;
+  const serverStartedAt = readStart(row.serverPid);
+  const paneStartedAt = readStart(row.panePid);
+  if (!serverStartedAt || !paneStartedAt) return undefined;
+
+  const serverStartedSec = parseProcessStartTimeSec(serverStartedAt);
+  const paneStartedSec = parseProcessStartTimeSec(paneStartedAt);
+  if (serverStartedSec === undefined || paneStartedSec === undefined) return undefined;
+
+  const intentSec = Math.floor(request.intentCreatedAt / 1000);
+  if (paneStartedSec < intentSec) return undefined;
+
+  if (request.expectedServer) {
+    if (
+      row.serverPid !== request.expectedServer.pid ||
+      serverStartedAt !== request.expectedServer.startedAt
+    ) {
+      return undefined;
+    }
+    if (probe(row.serverPid, request.expectedServer.startedAt).status !== 'alive') {
+      return undefined;
+    }
+  } else {
+    // 冷启动分支（写意图前无私有服务器）：秒精度要求 serverStartedSec <= paneStartedSec 且 paneStartedSec >= intentSec。
+    if (serverStartedSec > paneStartedSec) {
+      return undefined;
+    }
+    if (probe(row.serverPid, serverStartedAt).status !== 'alive') {
+      return undefined;
+    }
+  }
+
+  return Object.freeze({
+    socketPath: request.config.socketPath,
+    serverPid: row.serverPid,
+    serverStartedAt,
+    sessionId: row.sessionId,
+    sessionName: row.sessionName,
+    windowId: row.windowId,
+    paneId: row.paneId,
+    panePid: row.panePid,
+    paneStartedAt,
+    projectId: request.projectId,
+    workspaceKey: request.workspaceKey,
+    ref: Object.freeze({ ...request.ref }),
+    ownerEpoch: request.ownerEpoch,
+    instanceId: request.instanceId,
+    processEpoch: request.processEpoch,
+    ...(request.jumpRef !== undefined ? { jumpRef: request.jumpRef } : {}),
+  });
+}
+
 export async function startTmuxSession(request: TmuxStartRequest): Promise<TmuxOriginBinding> {
   const tmuxBin = resolveTmuxBinary(request.config.tmuxBin);
-  if (!tmuxBin) throw new Error('tmux-missing');
+  if (!tmuxBin) throw new TmuxLaunchError('tmux-missing', false);
   await assertSafeSocketPath(request.config.socketPath);
   await checkPrivateDirectory(request.config.homeDir);
 
-  if (!ID_PATTERN.test(request.sessionName)) throw new Error('invalid-session-name');
+  if (!ID_PATTERN.test(request.sessionName)) throw new TmuxLaunchError('invalid-session-name', false);
   if (!isAbsolute(request.executable) || DISALLOWED_SHELLS.has(basename(request.executable))) {
-    throw new Error('disallowed-executable');
+    throw new TmuxLaunchError('disallowed-executable', false);
   }
 
   const envArgs: string[] = [];
   for (const [key, value] of Object.entries(request.env)) {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || value.includes('\0')) {
-      throw new Error('invalid-env');
+      throw new TmuxLaunchError('invalid-env', false);
     }
     envArgs.push('-e', `${key}=${value}`);
   }
@@ -470,11 +619,12 @@ export async function startTmuxSession(request: TmuxStartRequest): Promise<TmuxO
   );
 
   const row = parsePaneRow(output);
-  if (!row) throw new Error('tmux-launch-unparseable');
+  if (!row) throw new TmuxLaunchError('tmux-launch-unparseable', true);
 
   // 立即采集服务进程和窗格根进程启动时间，并开启 remain-on-exit 便于准确观察自然退出。
-  const serverStartedAt = readProcessStartTime(row.serverPid);
-  const paneStartedAt = readProcessStartTime(row.panePid);
+  const readStart = request.readProcessStartTime ?? readProcessStartTime;
+  const serverStartedAt = readStart(row.serverPid);
+  const paneStartedAt = readStart(row.panePid);
   try {
     await execIsolatedTmux(
       tmuxBin,
@@ -487,7 +637,8 @@ export async function startTmuxSession(request: TmuxStartRequest): Promise<TmuxO
   }
 
   if (!serverStartedAt || !paneStartedAt) {
-    // 出生时间缺失时拒绝签发半残绑定，并仅回收本次创建的该会话。
+    // 出生时间缺失时尝试回收本次创建的该会话；仅 kill-session 确认成功才视为确定未启动。
+    let killConfirmed = false;
     try {
       await execIsolatedTmux(
         tmuxBin,
@@ -495,10 +646,11 @@ export async function startTmuxSession(request: TmuxStartRequest): Promise<TmuxO
         request.config.homeDir,
         ['kill-session', '-t', row.sessionId],
       );
+      killConfirmed = true;
     } catch {
-      // 忽略已退出会话清理错误
+      killConfirmed = false;
     }
-    throw new Error('process-start-time-unavailable');
+    throw new TmuxLaunchError('process-start-time-unavailable', !killConfirmed);
   }
 
   return Object.freeze({

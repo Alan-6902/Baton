@@ -925,6 +925,21 @@ export class LocalCoordinator {
         const bindingBefore = await this.#executor.getAttemptBindingInfo(claim.ref);
         if (!bindingBefore || bindingBefore.revoked || bindingBefore.compromised) {
           this.handoff.revokeAttempt(claim.ref, this.#handoffAuthority);
+          if (task.state === 'running') {
+            const unknownObs = parseObservation({
+              ref: claim.ref,
+              source: this.#executor.backend,
+              roleId: claim.roleId,
+              phase: claim.phase,
+              ownerEpoch: claim.ownerEpoch,
+              state: 'unknown',
+              seq: 0,
+              observedAt: this.#now(),
+              evidence: 'unverified',
+              reasonCode: bindingBefore?.compromised ? 'identity-mismatch' : 'source-unavailable',
+            });
+            await this.#scheduler.reconcile(unknownObs);
+          }
           continue;
         }
 
@@ -938,7 +953,8 @@ export class LocalCoordinator {
             bindingAfter.revoked ||
             bindingAfter.compromised ||
             nextTask?.state === 'failed' ||
-            nextTask?.state === 'cancelled'
+            nextTask?.state === 'cancelled' ||
+            (bindingAfter.receipt.state === 'unknown' && !this.#executor.isAttemptLiveSync(claim.ref))
           ) {
             this.handoff.revokeAttempt(claim.ref, this.#handoffAuthority);
             continue;
