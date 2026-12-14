@@ -1,0 +1,7 @@
+# 第 7 段 · 仅任务 19（用户选定隔离范围）
+
+先读原简报 `/Users/ma/cache/AI/Baton/.worktrees/v1.0/.superpowers/sdd/baton-workbench-plan/task-19-brief.md`，按本限定执行。起点 `934e61a3ca3b765cc59b20985c959bdbf957dd46`，仅在 `/Users/ma/cache/AI/Baton/.worktrees/v1.0`、`feature/v1.0` 开发与中文本地提交。读同简报目录 `progress.md` 的 Isolation、最新 Boundary/Ruling（260–261 行及最新 Task 19 来源裁决）、Pre-flight 65–67 行；`PLAN_ROOT` 下计划共同约定、规格 §3 B、§5 和 `evidence/super-dev-phase2-task16-report.md`。第 7 段任务 18 已验收，禁止重做或改上项。
+
+- 计划 251 行所需独立管理源版本、合法分发的 Python 3.13、固定 Serena 与证书、哈希、宿主与 arm64 依赖均无完整获准证据；用户已选择无来源分支。只做完全只读的临时合成样例核验与安全安装指引。不虚构锁、来源、版本或哈希；没有凭证不得假装可安装或已就绪。不要复制现有运行时，禁止实际安装、下载、迁移、修复或启停。不触碰任务 4/17/20 及之后项目，不读取作者资产或查询、恢复任何搁置文件。不得调用可能写入的旧 snapshot/inspect、真实 Serena CLI、真实注册或个人配置、白名单、密钥、日志、宿主数据或其他仓。仅可用本代码 worktree 已接入的 graphify / Serena MCP 开发门禁，不作为产品测试数据。不得真实调度、访问用户终端、GUI、联网、付费、改宿主、推送或合并。
+- 产品数据只接收明确选定的隔离根和受限只读投影；没有受信输入保持待核验。核对规范根身份与边界，不跟随软链越界，不读任意路径、凭据或正文。区分登记/准入、进程、宿主连接、语义可用，不能靠一项推断全部；不可用或证据不全只报未知，保留原记录与停用意图。RF4 `offlineVolume`：临时 ENOENT、离线卷、无权限、半登记、重复端口以及正常对照，逐项证明读前后内容一致、零写入、零清理修复和自动恢复。不让输入或伪批准启用安装。按任务 16 可选能力约定最小接入 probeProject，保留桌面协议与原测试。仅任务 19 简报所列必要文件；无可用来源时按指引分支处理锁并记裁决，不填占位哈希。
+- 独立执行 P.1/P.3/P.5 及 graphify + Serena 规则、TDD 组件；先真实断言红灯再绿，全部聚焦测试经 `test-run.py`（task19-red/green 等）。`pnpm exec vitest run tests/workbench/serena-inventory.test.ts`、项目检查与受影响的隔离关联回归、离线 `pnpm build`、严格类型、差异检查与提交后诊断/回图，保留原始结果。用进程内 `/usr/local/bin` 优先的 Node 26.5.0 arm64 / pnpm 10.23.0，禁网、只用缓存；不提前跑整套。中文报告按本次派发新路径，列真实证据、Ruling、未验事项和四件套 4.5。不得改账本、计划、规格或旧证据，不做 S5/finish/release，不转派。遇无法核验、权限要求或冲突立即停止并经原生 Orca ask 问本段，等待明确回复；不得按沉默或自动提示自行推进。

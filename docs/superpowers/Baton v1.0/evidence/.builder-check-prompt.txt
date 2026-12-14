@@ -1,0 +1,151 @@
+## 段 1：super-gates 快照
+
+```
+main_repo_root=/Users/ma/cache/AI/Baton
+workspace=/Users/ma/cache/AI/Baton/.worktrees/v1.0
+current_branch=feature/v1.0
+plan_root_name=Baton v1.0
+initialized_at=2026-11-10T09:26:32Z
+graphify=ACTIVE
+serena=ACTIVE
+evidence_mode=hook
+graphify
+serena
+```
+
+## 段 2：super-init/iron-law-serena.md 命中行摘录
+
+```
+<!-- 摘录自 /Users/ma/.agents/skills/super-init/iron-law-serena.md；全文含未命中行与执行模板，用到摘录外的行先 Read 全文 -->
+## 红线（先工具、再降级）
+
+**允许**：先核验项目绑定与语义健康 → 使用首选工具；调用失败时立即**记录证据**（MCP 错误 payload / stderr / state 片段）并阻塞依赖语义能力的工作。
+**禁止**：将管理工具未暴露误判为故障；实际语义故障后降级到 Grep、rg、手工扫描或其它 LSP = **流程失败**。
+## 工具使用表（本 Task 预计命中行）
+
+`serena=ACTIVE` 分支：
+
+| # | Phase/场景 | 首选工具 | 首选命令/模板 | 兜底工具 | 兜底命令/模板 | 触发兜底条件 | 证据要求 |
+|---|---|---|---|---|---|---|---|
+## DECLINED 通用约束
+
+- 禁止伪造"已用 Serena"的证据以绕过审查。
+- 禁止在不必要场景反复重试挂载 Serena MCP。
+- 若后续确实因证据不足走不下去，可按当前宿主结构化询问契约确认是否现在重跑 `/super-init` 改装 Serena。
+## 跨状态通用禁止
+
+- 禁止调用任何其他名义上提供 LSP 能力的 MCP server 作为 Serena 替身。
+- 禁止绕过 `/super-init` 直接使用 Serena（`super-gates.txt` 缺 `serena=` 行即非法）。
+- 禁止在同一 Phase 内擅自切换分支（ACTIVE↔DECLINED 必须由 `/super-init` 重新写入后才变）。
+## 零容忍硬停
+
+| 触发条件 | 处置 |
+|---|---|
+| `serena=ACTIVE` 且任务命中 S1-S4 却未走 Serena 且未记录首选失败证据 | 立即硬停，报告违反点 |
+| `super-gates.txt` 中无 `serena=` 行 | 立即硬停，引导跑 `/super-init` |
+| 当前 Phase 开头未按调用方 skill 规范输出证据工具状态声明 | 立即硬停，补声明后重出 |
+| 声明中 `serena` 状态/reason 与 `super-gates.txt` 不一致 | 立即硬停 |
+| 使用了其他 MCP server 的类 LSP 工具替代 Serena | 立即硬停 |
+> 本 Task 不预计命中 serena 矩阵行；确需使用时先 Read 全文对应行。
+```
+
+## 段 3：super-init/iron-law-graphify.md 命中行摘录
+
+```
+<!-- 摘录自 /Users/ma/.agents/skills/super-init/iron-law-graphify.md；全文含未命中行与执行模板，用到摘录外的行先 Read 全文 -->
+## 红线（先工具、再降级）
+
+**允许**：先跑首选工具 → 调用失败 → **记录证据**（stderr/exit code/state 片段）→ 查表取兜底。
+**禁止**：未尝试首选工具、未记录失败原因，直接选用兜底 = **流程失败**。
+## 工具使用表（本 Task 预计命中行）
+
+`graphify=ACTIVE` 分支：
+
+| # | Phase/场景 | 首选工具 | 首选命令/模板 | 兜底工具 | 兜底命令/模板 | 触发兜底条件 | 证据要求 |
+|---|---|---|---|---|---|---|---|
+## DECLINED 通用约束
+
+- 禁止伪造"已用 graphify"的证据（编造 `graphify query` 的输出）。
+- 禁止在不必要场景反复重试安装 graphify（DECLINED 是用户明确决定）。
+- 若确需宏观分析但证据不足，可按当前宿主结构化询问契约确认是否现在重跑 `/super-init` 安装 graphify。
+## 跨状态通用禁止
+
+- 禁止把 graphify 当 MCP 用：`CallMcpTool(server="graphify", ...)` 一律非法。
+- 禁止绕过 `/super-init` 直接跑 `graphify` 命令（`super-gates.txt` 缺 `graphify=` 行即非法）。
+- 禁止在同一 Phase 内擅自切换分支（ACTIVE↔DECLINED 必须由 `/super-init` 重新写入后才变）。
+## 零容忍硬停
+
+| 触发条件 | 处置 |
+|---|---|
+| `graphify=ACTIVE` 且任务命中 G1-G6 却未走 CLI 且未记录首选失败证据 | 立即硬停，报告违反点 |
+| `super-gates.txt` 中无 `graphify=` 行 | 立即硬停，引导跑 `/super-init` |
+| 当前 Phase 开头未按调用方 skill 规范输出证据工具状态声明 | 立即硬停，补声明后重出 |
+| 声明中 `graphify` 状态/reason 与 `super-gates.txt` 不一致 | 立即硬停 |
+| 发现尝试 `CallMcpTool(server="graphify", ...)` | 立即硬停 |
+> 本 Task 不预计命中 graphify 矩阵行；确需使用时先 Read 全文对应行。
+```
+
+## 段 4：本任务指令 + 自检清单
+
+### 4.1 本任务指令
+
+- 子代理角色：`explore`
+- 任务说明：builder check：阅读 spec，只列出规划前仍必须由作者回答、猜错会影响计划的问题，按重要性排序；无则回答 nothing important left。spec 路径：/Users/ma/cache/AI/Baton/docs/superpowers/Baton v1.0/specs/baton-v1.0-spec.md
+- 上下文文件：/Users/ma/cache/AI/Baton/docs/superpowers/Baton v1.0/specs/baton-v1.0-spec.md, /Users/ma/cache/AI/Baton/.worktrees/v1.0/docs/01-立项书.md
+- Task brief：`-`
+- 报告文件：`-`
+- review package：`-`
+
+文件交接规则：prompt 只传路径和边界，不内联堆叠完整交付内容；审查者读取 review package 与指定的 plan/spec/账本路径，不自行重算 diff。
+
+### 4.2 预计命中的铁律表行
+
+```
+-
+```
+
+此值用于 Phase 末尾证据校验。
+
+### 4.3 子代理开头强制自检
+
+在返回任何实质性输出前，子代理必须：
+
+1. Read `${SUPER_X_SHARED_ROOT}/phase-precheck.md`
+2. 独立跑 Step P.1、P.3、P.5：P.2 由段 2/3 的摘录代替，不重复 Read 两份全文，只在要用摘录外的矩阵行时 Read 对应全文；P.4 已由主 skill 在 Phase 1 跑过一次并落标，子代理不重复
+3. `initial_instructions` 可能只返回手册；缺项目路径且管理工具未暴露时，先按 P.3 做受限只读补证，不直接要求用户重装。候选探针：`-`。只有子代理实际工具返回的绝对 Source URI 与自己的 canonical 工作区、所查文件匹配且查询成功，才能通过；父代理的成功、state 快照或探针参数不代替独立证据。
+4. 输出一次与主 skill Phase 首条消息同格式的“状态声明”；诊断调用及完整 Source URI 立即写入自己的证据日志。
+5. 自检仍失败 → 返回以“🛑 硬停”开头的报告，区分绑定证据不足、绑定冲突、实际调用失败或未准入；通过前不做业务导航、编辑、构建测试或提交。
+
+### 4.4 子代理过程约束
+
+- graphify CLI / Serena MCP 调用的证据：P.3 核验 hook 在场则由 hook 自动记录；否则每次结束**立即**往
+  `/Users/ma/cache/AI/Baton/docs/superpowers/Baton v1.0/evidence/super-plan-phase2-builder-check.jsonl` 追加一行（格式见 `${SUPER_X_SHARED_ROOT}/evidence-log.md`）
+- 禁止在 ACTIVE 工具的矩阵命中场景用 Grep/Read 替代
+- 禁止伪造证据日志（空 `output_excerpt`、捏造命令）
+- 所有 git commit message 用中文
+- **Recursion Guard**：你本身就是被派发的子代理，不得再派发子代理（Task / Agent / `spawn_agent` 等任何派发工具），也不得调用 `/super-*` 或 subagent-driven-development 等编排 skill；需要别的角色或更多人手时，在报告里写明并返回主 skill
+
+### 4.5 子代理返回前自检清单
+
+返回最后一条消息必须包含以下三项，缺一视为硬停：
+
+- **📊 证据摘要**：实际命中的铁律行（来自 jsonl `iron_law_row` 去重）/ jsonl 文件绝对路径 / 日志行数
+- **✅ 铁律合规性声明**：逐行列出"命中行 → 有日志证据（行号）"
+- **⛔ 硬停标记**：如有任何未满足，消息**最开头**标注 "🛑 硬停" 并说明原因
+
+
+---
+
+# Builder check 契约（brainstorming 组件 builder-check-prompt.md）
+
+You are a talented software engineer specializing in terminal tooling and multi-agent orchestration. You've been handed a design document and asked to put together a plan to build what it describes. You will not be able to talk to the person who wrote it.
+
+Read the design document given in the task description.
+
+Report only the questions you'd still need answered before you could plan this well: places where you'd have to guess and a wrong guess would matter. For each, give the question and why the answer changes the plan. Rank them by importance.
+
+Skip anything the document explicitly leaves to the builder, and anything you could reasonably decide yourself. Skip nitpicks about wording.
+
+If nothing important is left, say "nothing important left".
+
+补充边界：本检查只读，不写任何文件、不改 spec、不派子代理、不运行构建；回答用中文。预计不命中任何 Serena/graphify 矩阵行（设计文档是 Markdown，仓库无代码），因此不要调用 Serena 或 graphify；如确需核对本机 CLI 旗标可用 `--help` 只读探测。

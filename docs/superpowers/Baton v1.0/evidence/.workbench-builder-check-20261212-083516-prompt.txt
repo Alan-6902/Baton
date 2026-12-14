@@ -1,0 +1,125 @@
+## 段 1：super-gates 快照
+
+```
+main_repo_root=/Users/ma/cache/AI/Baton
+workspace=/Users/ma/cache/AI/Baton/.worktrees/v1.0
+current_branch=feature/v1.0
+plan_root_name=Baton v1.0
+initialized_at=2026-11-10T09:26:32Z
+graphify=ACTIVE
+serena=ACTIVE
+evidence_mode=hook
+graphify
+serena
+```
+
+## 段 2：super-init/iron-law-serena.md 命中行摘录
+
+```
+<!-- 摘录自 /Users/ma/.agents/skills/super-init/iron-law-serena.md；全文含未命中行与执行模板，用到摘录外的行先 Read 全文 -->
+## 红线（先工具、再降级）
+
+- 先核验项目绑定与语义健康再使用首选工具；调用失败时立即记录真实错误证据（MCP payload / stderr / state）并阻塞依赖语义能力的工作。
+- 管理工具未暴露不算故障；实际语义故障后不用 Grep、`rg`、手工扫描或其它 LSP 降级替代。
+## 工具使用表（本 Task 预计命中行）
+
+`serena=ACTIVE` 分支：
+
+| # | Phase/场景 | 首选工具 | 首选命令/模板 | 兜底工具 | 兜底命令/模板 | 触发兜底条件 | 证据要求 |
+|---|---|---|---|---|---|---|---|
+| S1 | 符号定位（类/方法/字段定义） | Serena MCP | `find_symbol` / `get_symbols_overview`（精确 `relative_path`） | 无 | — | 已准入故障 → 停；未准入 → 准入流程；DECLINED 不做语义任务 | 绑定信息、错误 payload/stderr |
+## DECLINED 通用约束
+
+- 不伪造 Serena 证据，不反复重试挂载；确因语义证据不足受阻时，经结构化询问确认是否重跑 `/super-init`。
+## 跨状态通用禁止
+
+- 不以其他类 LSP MCP server 替身；不绕过 `/super-init`（缺 `serena=` 行即停）；同一 Phase 内不擅切 ACTIVE/DECLINED。
+## 零容忍硬停
+
+| 触发条件 | 处置 |
+|---|---|
+| `serena=ACTIVE` 命中 S1–S4 未走 Serena 且无首选失败证据 | 停下并报告违反点 |
+| `super-gates` 缺 `serena=` 行，或状态声明缺失/与 state 不一致 | 停下并引导 `/super-init` 或补声明 |
+| 使用其他类 LSP MCP server 替代 Serena | 停下 |
+```
+
+## 段 3：super-init/iron-law-graphify.md 命中行摘录
+
+```
+<!-- 摘录自 /Users/ma/.agents/skills/super-init/iron-law-graphify.md；全文含未命中行与执行模板，用到摘录外的行先 Read 全文 -->
+## 红线（先工具、再降级）
+
+- 先执行首选命令；仅在调用失败并记录 stderr / 退出码 / state 证据后查表取兜底。未尝试首选或未记失败证据即走兜底视为流程失败。
+- 不用 Grep、`rg`、`find` 或 IDE 文本搜索冒充影响面、依赖路径或架构结论。graphify 的唯一兜底是 Serena 语义递归；Serena 也不可用时如实标注「证据受限」，不做文本降级。
+## 工具使用表（本 Task 预计命中行）
+
+`graphify=ACTIVE` 分支：
+
+| # | Phase/场景 | 首选工具 | 首选命令/模板 | 兜底工具 | 兜底命令/模板 | 触发兜底条件 | 证据要求 |
+|---|---|---|---|---|---|---|---|
+## DECLINED 通用约束
+
+- 不伪造 graphify 证据，不反复重试安装；确因缺宏观证据受阻时，经结构化询问确认是否重跑 `/super-init`。
+## 跨状态通用禁止
+
+- 不调用 `CallMcpTool(server="graphify", ...)`；不绕过 `/super-init`（缺 `graphify=` 行即停）；同一 Phase 内不擅切 ACTIVE/DECLINED；不用文本搜索结果冒充 G1–G3 结论。
+## 零容忍硬停
+
+| 触发条件 | 处置 |
+|---|---|
+| `graphify=ACTIVE` 命中 G1–G6 未走 CLI 且无首选失败证据 | 停下并报告违反点 |
+| `super-gates` 缺 `graphify=` 行，或状态声明缺失/与 state 不一致 | 停下并引导 `/super-init` 或补声明 |
+| 尝试 `CallMcpTool(server="graphify", ...)` 或以文本搜索冒充 G1–G3 结论 | 停下并按 G1–G3 重做 |
+> 本 Task 不预计命中 graphify 矩阵行；确需使用时先 Read 全文对应行。
+```
+
+## 段 4：本任务指令 + 自检清单
+
+### 4.1 本任务指令
+
+- 子代理角色：`explore`
+- 任务说明：独立检查新工作台设计是否足以制定实施计划。请执行末尾的 brainstorming 设计复核指令，仅报告有实质影响的未决问题。
+- 上下文文件：/Users/ma/cache/AI/Baton/docs/superpowers/Baton v1.0/specs/baton-workbench-spec.md
+- Task brief：`/Users/ma/cache/AI/Baton/docs/superpowers/Baton v1.0/evidence/.workbench-builder-check-20261212-083516.md`
+- 报告文件：`/Users/ma/cache/AI/Baton/docs/superpowers/Baton v1.0/evidence/workbench-builder-check-20261212-083516-report.md`
+- review package：`-`
+
+交接只传路径与边界，不内联堆叠完整交付物；审查者读 review package 与指定路径，不重算 diff。
+
+### 4.2 预计命中的铁律表行
+
+```
+S1
+```
+
+### 4.3 子代理开头自检
+
+返回实质输出前完成：
+
+1. Read `${SUPER_X_SHARED_ROOT}/phase-precheck.md`，独立跑 P.1、P.3、P.5（P.2 由段 2/3 的摘录代替，仅用到摘录外行时 Read 全文；P.4 已由主 skill 落标，不重跑）。
+2. `initial_instructions` 仅返回手册且管理工具未暴露时，按 P.3 用候选探针 `relative_path=src/tui/App.tsx name_path_pattern=/App` 做受限只读补证；仅凭本代理实际返回的绝对 `file://` Source URI 与 canonical 工作区及所查文件一致通过，父代理快照/探针不替代独立证据。
+3. 输出状态声明，记录诊断调用与完整 Source URI；失败则返回以 `🛑 硬停` 开头的报告，区分绑定证据不足、绑定冲突、实际调用失败或未准入，通过前不做业务导航、编辑、测试或提交。
+
+### 4.4 子代理过程约束
+
+- 证据：P.3 确认 hook 在场由 hook 记录，否则每次结束立即写 `/Users/ma/cache/AI/Baton/docs/superpowers/Baton v1.0/evidence/super-plan-phase2-workbench-builder-check-20261212-083516.jsonl`（见 `${SUPER_X_SHARED_ROOT}/evidence-log.md`）。
+- ACTIVE 工具命中场景不用 Grep/Read 替代，不伪造证据；commit message 用中文。
+- **Recursion Guard**：你本身就是被派发的子代理，不得再派发子代理（Task / Agent / `spawn_agent` / `orca orchestration worker-start` 等任何派发工具），也不得调用 `/super-*` 或 subagent-driven-development 等编排 skill；需要别的角色或更多人手时，在报告里写明并返回主 skill
+
+### 4.5 子代理返回自检清单
+
+最终回复包含三项：
+
+- **📊 证据摘要**：实际命中行（去重）/ jsonl 绝对路径 / 行数
+- **✅ 铁律合规性声明**：逐行「命中行 → 日志行号」
+- **⛔ 硬停标记**：任一未满足时消息开头标 `🛑 硬停` 与原因
+
+# 独立设计可实施性检查
+
+按 `brainstorming/builder-check-prompt.md` 执行一次独立复核。你是擅长 macOS 桌面工具、CLI 编排、配置迁移的工程师。你接到一份设计稿，需要据此制定实施计划，但不能与设计作者讨论。
+
+请读 `/Users/ma/cache/AI/Baton/docs/superpowers/Baton v1.0/specs/baton-workbench-spec.md`（本次登记 SHA-256：`ecb5d200faa4bb8e149924fcdc748243e5259905f43a45d9cc37bda606767efa`；仅核对指定版本，发现已变更则报告，不改稿）。只读这份设计作为业务输入，不评旧版 CLI 计划，不写实施计划。不看其他会话的结论或报告。
+
+只报告仍需得到答案才能可靠制定实施计划的问题：哪些地方不得不猜，猜错会造成实质后果？逐条写清问题和答案将改变计划的原因，按重要程度排序，给章节定位。忽略交给实施者决定的事、合理判断能解决的细节和措辞挑错。不要把已有明确验证任务的外部技术假设直接退给用户。没有重要缺口就直说“没有重要遗留问题”。不建议修改、不开展实现、不发起第二次评审。
+
+工作区仅限本机当前 Baton worktree。按任务四件套执行独立门禁，当前已知探针 `src/tui/App.tsx` 的 `/App`。门禁不通过立即报告具体失败，不能绕过。完成检查只需读设计稿，不跨工作区、不搜索源码、不运行构建/测试、不访问业务服务或个人配置、不改分支、代码、方案或设置，不执行同步和远端写入，不转派。允许仅写指定的工具证据及本次独立复核回报。结果交原协调者，按 Orca 指南发送 worker_done，回报附实际检查的文件、版本与门禁证据，不代替用户审批。

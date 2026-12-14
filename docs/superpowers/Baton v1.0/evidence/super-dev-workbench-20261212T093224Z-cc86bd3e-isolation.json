@@ -1,0 +1,62 @@
+{
+  "tag": "super-dev-workbench-20261212T093224Z-cc86bd3e",
+  "workspace": "/Users/ma/cache/AI/Baton/.worktrees/v1.0",
+  "head": "d09ab486e7da74110366d639380c73274c6f6dec",
+  "tracked": [
+    ".gitignore",
+    "README.md",
+    "src/cli.ts",
+    "src/core/identity.ts",
+    "src/core/preset.ts",
+    "src/core/protocol.ts",
+    "src/core/state.ts",
+    "src/runners/types.ts",
+    "src/tui/App.tsx",
+    "src/tui/Input.tsx",
+    "tests/runners/lifecycle.test.ts"
+  ],
+  "untracked": [
+    "examples/presets/builder.yaml",
+    "examples/presets/researcher.yaml",
+    "examples/presets/reviewer.yaml",
+    "examples/presets/tester.yaml",
+    "src/demo.ts",
+    "src/tui/TeamGraph.tsx",
+    "src/tui/workspace.ts",
+    "tests/tui/canvas.test.tsx",
+    "tests/tui/cli-labels.test.tsx",
+    "tests/tui/workspace.test.tsx"
+  ],
+  "sha256": {
+    ".gitignore": "c522d6da13d4bd19212464a1c8fa3984115308f2006064476adfd474d686ea05",
+    "README.md": "c28c94fc9681d4d275a2c89ccec11e18dfac07fb226ff0f6a9cd592c5ee76e10",
+    "src/cli.ts": "cd9c51d5c1ac9ca08c62c7f3a744fbfac745c7fe3569bdc5f4826d495415fe0c",
+    "src/core/identity.ts": "391af727f083e4cbd340864413de0737ea1d14253bbf153526f6ea8be2da6b6d",
+    "src/core/preset.ts": "e8ebd032daba181b0530bab0f95d69b061bb49800650fbbe77dc2dd2e7dcafca",
+    "src/core/protocol.ts": "d2976501b1cda7a0a4a0d8250bc935f03ecbbaf1ba0cd7ce8baa60eb921a72d7",
+    "src/core/state.ts": "53521ab0484211099f307ea1d44d6611630d2b0502a29c09d0ff0a683e7435dc",
+    "src/runners/types.ts": "a013b92101b09b9db24c0a3b1a241e0c712ee1058a1875ec6238b69dfcb95c27",
+    "src/tui/App.tsx": "fef98cd55a8474cbd2c8c1cfc4f36549c0503c301ae6a39aa507bac97c9f1190",
+    "src/tui/Input.tsx": "dc3d778c428747178e18881792fbc7cca17fbc9d11f9cec1ec644e3200cf0fb2",
+    "tests/runners/lifecycle.test.ts": "5ff515f62092b57c2e639a39351beb247826c7e1e0f924d94dd45830ec89f22b",
+    "examples/presets/builder.yaml": "174bb03be0129721555757feaf419ff68414613f50c00f80f6036cef3961bb7f",
+    "examples/presets/researcher.yaml": "e39145834bb20c06bf5182c38f59c10a33b6f08b1119c5b7418efbbbb51ad919",
+    "examples/presets/reviewer.yaml": "d3e4120a89db90bf12aa105a8b239b27510f8665fe91cf0549e6572118f5f9e8",
+    "examples/presets/tester.yaml": "5eeaacb8bab8c7e54c9d9405ba490a91965bcbd4980b07ea14be4bc42c17943f",
+    "src/demo.ts": "d571a460d97ab01778294bda7fea5c30678d67bf2b1d17d33b9c4dbe819c246b",
+    "src/tui/TeamGraph.tsx": "bbffaffec15f70986a45e10ce4b757d14b3bab6d1c8546d4eb43d973daa65da8",
+    "src/tui/workspace.ts": "86d26a4c14a150329fbf499209f2dde4b6c6b1b75d2aaf3090671f2f907071a7",
+    "tests/tui/canvas.test.tsx": "7673bee8c64e47abd8177fe138814b7ede5d2a120e68d212161080f632b48835",
+    "tests/tui/cli-labels.test.tsx": "205b3516ddf234f3ef662f59d7410e25bbb94f7d3d72d05f609a6da61a98fffc",
+    "tests/tui/workspace.test.tsx": "bc4a8c151c9395d7e2f970524573171ffb0310256e3d41b6935e610d6bfd7d67"
+  },
+  "exclude_original_sha256": "1b777fd1cf1142dcdc43c8531c40fd9b0394f35a1a2c73f5b841dbec4440cead",
+  "excluded": [
+    "/.codex/config.toml",
+    "/.kiro/settings/mcp.json",
+    "/.mcp.json",
+    "/.pi/mcp.json",
+    "/.cursor/"
+  ],
+  "recovery": "交付后由原协调者按完整 SHA 执行 git stash apply，核对文件指纹和状态后再按标记重新定位条目并移除。仅撤销对应本地排除块，中途暂停保留恢复点。"
+}

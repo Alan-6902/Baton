@@ -1,0 +1,33 @@
+Final: fixed F1 本机执行器启动后、绑定落盘前崩溃导致合法迟到回报被拒且任务卡在 starting（RF1；local.ts:904/1036/1133、coordinator.ts:925；双审 I4/I5）— 9a3f0eb：拉起前原子落盘启动意图，bindAttempt 或意图落盘失败返回 failed，重启按精确会话名 =baton-<sessionId> 并核对服务器与窗格身份后重定位、恢复通道绑定，找不到时保留 unknown 不重派；tests/workbench/local.test.ts「F1 终审修复」RED①–⑤及细化单测 final-fix1-red(6 失败)→final-fix1-green 86/86 RED→GREEN, suite 530/530
+Final: fixed M4（同根因并入 F1）tmux 会话已建但输出解析失败或出生时间缺失且 kill 失败时误判 failed、放行重试出现第二个执行者（tmux.ts:473/489-501）— 9a3f0eb：TmuxLaunchError.uncertain 区分，不确定结果立即重定位，否则 unknown 保留意图；local.test.ts RED⑤ RED→GREEN, suite 530/530
+Final: fixed F2 发行检查凭证据自报判可分发（任务 27；release-check.mjs:305/465/637/648/684；双审 I2/I3）— 61c8138：未实跑 stapler validate 一律 stapler-unvalidated，任务 4/17 只认注入的 verifyPrerequisites（CLI 默认无法核实），版本只取 package.json，清单固定同级路径，实机项须带与核对清单 SHA-256 一致的 artifactDigest，acceptance.md:46 写明证据只能追加阻断；release.test.ts「F2 终审修复」RED①–④ final-fix2-red(4 失败)→final-fix2-green 14/14 RED→GREEN, suite 530/530
+Final: fixed F3 私库写入门禁只认自报 storeKind（RF5；github.ts:894；双审 I7）— ad79361：模块私有 WeakSet 登记 createSimulatedPrivateStore 产出，未登记且 REAL_PUBLISH_VERIFIED_FLAG 非真固定 real-publish-unverified，publisher.ts 移除冗余字符串判断；publisher.test.ts「F3 终审修复」final-fix3-red(1 失败)→final-fix3-green 22/22 RED→GREEN, suite 530/530
+Final: fixed F4 接收端经“只读”句柄可撤销、授权、停发（RF5；github.ts:882/1309-1382；规格评审 I6）— 899c5a6：getInjectedStoreForReadOnly 只返回冻结只读视图，模拟私库为撤销、授权、停发做服务端账户级管理凭据核验（缺失或错误 unauthorized-writer，状态不变），凭据只经演练模式写代理注入；publisher.test.ts「F4 终审修复」RED①② final-fix4-red(2 失败)→final-fix4-green 24/24 RED→GREEN, suite 530/530
+Final: fixed F5 桌面未连接私库时声称“正常使用内置工作流”（任务 4/17 能力夸大；sync.js:95、knowledge.js:70；质量评审 I1）— c8e7ded：改为“使用本地工作台与团队协作；内置流程入口尚未接入”“本地工作台使用与内置流程说明浏览”；private-setup.test.ts「F5 终审修复」final-fix5-red(1 失败)→final-fix5-green 6/6 RED→GREEN, suite 530/530
+Final: Ruling: F1 重启重定位的服务器身份校验按 msg_3a3ce00ea784 的答复细化 — 写意图前只读探测 Baton 私有 tmux 服务器，记录 intentServer{pid,startedAt}；有记录时须完全一致，冷启动无记录时要求 serverStartedSec<=paneStartedSec 且 paneStartedSec>=intentSec，两支都须满足精确会话名、恰好一个窗格并走 #verifyLiveTarget 与 restoreAttemptBinding。依据 spec 第 56 行与 sessionId 每次随机、#ensureLoaded 先于任何新启动 — 若判断错误，冷启动分支理论上可能接收同名冒充会话的回报，但该会话名只由本次启动产生，现实路径不存在
+Final: Ruling: F2 兼容用例只改输入不改断言 — release.test.ts:349-363 与 :495-530 补 allowStaplerCheck:true、注入 verifyPrerequisites、合成 stapler 成功 exec 与正确 artifactDigest，使原前提重新成立，REAL_DEVICE_UNVERIFIED 等原断言一字未改（:362 新增“stapler 确实执行”的断言）— 依据修复清单 F2 与 msg_3a3ce00ea784 答复 — 若判断错误，这些用例只证明工具核实路径可达，不再覆盖“仅凭证据”的旧路径，而旧路径正是本次要堵住的
+Final: Ruling: 本地执行器中找不回进程的未知尝试继续占用写入，暂不提供“经用户确认放弃”入口 — spec 第 58、141 行要求未证实未执行时禁止重发、未知只核对不盲目重跑，产品四个 CLI 适配器都走 tmux（claude.ts:93 NativeSession#command interactive:true），可以重定位；headless 仅剩测试与非产品命令 — 若判断错误，极少数崩溃会让工作区写入被挂起，需要人工处理，待真实接入时补带证据的放弃入口
+Final: Ruling: 双审 Declined「代码质量维度、逐条核对计划完成度」— 两份报告分工互补：规格报告逐条核计划，质量报告覆盖代码质量，没有空档 — 若判断错误，会漏掉跨维度问题，但两份报告都已逐条核对 RF1–RF5 与九项重点
+Final: Ruling: 双审 Declined「测试和构建是否真的通过」— 修复后在干净树 c8e7ded 上跑 final-suite 530/530（20261214T082416Z），离线 pnpm build exit 0（20261214T082249Z-final-fix-build.log），3.3 lookup REUSE 命中 — 若判断错误，回归结论无效，因此 3.3 以 lookup 记录为准
+Final: Ruling: 双审 Declined「真实机器行为（真实 tmux、Gatekeeper、钥匙串、Orca、Magpie、原生 Serena、四种 CLI 真实会话）」— 历段 Boundary 均未授权真实环境，acceptance.md M1–M8 标为待验，演练不当实测，属已知范围 — 若判断错误，实机差异只能在获准实测时暴露
+Final: Ruling: 双审 Declined「Go 原生层 bridge.go、confirm.go、secrets.go 内部实现」— 本轮未改任何 .go 文件；Task 26、27 段 worker 在干净提交上离线全量复跑 go test，43 条 PASS（账本 Task 26/27 Ruling）— 若判断错误，Go 层缺陷要靠后续专项安全评审发现
+Final: Ruling: 规格 Declined「登录恢复幂等记录只在内存（resume.ts seenLoginSessionSet）」— 真实登录恢复默认禁用，只有隔离演练，重启后丢失记录不会触发真实动作；接入真实登录恢复前必须持久化 — 若判断错误，真实接入后重启可能重复执行恢复动作
+Final: Ruling: 双审 Declined「旧 12 个 CLI 任务与 src/core 的内部质量」— 属旧规格 baton-v1.0-spec.md，本规格明确不继承；质量评审已核实工作台提交没有改动 src/core 与旧 CLI — 若判断错误，旧 CLI 的问题不会因本次交付而变好或变坏
+Final: Ruling: 规格 Declined「README 未介绍独立工作台」— 规格和计划都没要求更新 README，按 Minor 暂缓处理（见 minor 行）— 若判断错误，使用者只能从 docs/workbench 了解工作台
+Final: Ruling: 双审 Declined「Proxy RS 侧停写、isSerenaSender 拆分和旧模块退役」— 属跨仓变更，规格明确不由 Baton 计划代改，本段禁止跨仓操作 — 若判断错误，真实管理交接仍要等对方仓完成
+Final: Ruling: 规格 Declined「不经 import 的全局网络调用」— 段 worker 用 Serena search_for_pattern 核查 src、desktop、scripts 的 ts/js/mjs/go：没有 fetch(、http.Get(、https.request(、net.connect(、new WebSocket( 调用；desktop/main.go:69-92 的 net/http 只用于 Wails 资源处理，bridge.go:517 的 net.DialTimeout 只连本机 unix socket — 若判断错误，可能存在未被发现的隐式联网
+Final: Ruling: 质量 Declined「用户已拍板的产品决策（默认仅接收、远端删除不自动删本地、任务 4/17 暂缓、任务 27 判不可分发）」— 均为账本既有 Ruling 与用户表单决定，属已定范围 — 若判断错误，应由用户重新拍板，而不是在终审中改动
+Final: Ruling: 质量 Declined「超大库和大附件的容量与内存」— 只做了边界处理，恢复时全量扫描的问题已记为 Minor 暂缓（M10），容量评估待真实接入 — 若判断错误，大库恢复可能卡顿或内存暴涨
+Final: Ruling: 质量 Declined「界面视觉与交互细节」— 规格写明暂不设计视觉样式 — 若判断错误，只影响观感，不影响功能边界
+Final: minor (deferred): M1 README「当前状态」只写了旧 CLI，没有介绍独立工作台、workbench:package、workbench:release-check 以及“本地测试包不可分发”的边界（README.md:14）
+Final: minor (deferred): M2 执行器回执为 delivered 时协调器直接返回，第一个状态帧到达前视图一直显示 starting，没有单独显示“已送达”（coordinator.ts:1280）
+Final: minor (deferred): M3 ID 格式与 canonicalJson、sha256*、CONTROL_CHAR_PATTERN 等工具在 contracts/coordinator/handoff/status-channel/scheduler/commands.js 及 sync、knowledge 多处重复定义，应由 contracts.ts 统一导出（coordinator.ts:192 等）
+Final: minor (deferred): M5 ipc.ts:106-111 的 6 个新增错误码已在 Task 26 段 worker 验收裁决中列明（账本“DESKTOP_ERROR_CODES 末尾 6 个错误码”），不再另补裁决，代码无需改动
+Final: minor (deferred): M6 magpie.ts 的 mergeContractVerified 实为适配器自报结果，名称易被误当成已验证，接入真实 Magpie 前应实测或改名为 mergeContractAttested（magpie.ts:380/658）
+Final: minor (deferred): M7/M8 同步与恢复的互斥锁（auto.ts ACTIVE_SYNC_MUTEXES、restore.ts RESTORE_STORE_LOCKS）只在进程内有效，接入真实同步或第二个入口前须在 stateDir 加跨进程独占锁（auto.ts:119/242、restore.ts:1006）
+Final: minor (deferred): M9 测试替身 createSimulatedPrivateStore 与生产类 GitHubStore 同模块导出，会随 pnpm build 进入 dist（服务四文件锁不含这些模块，打包产物不受影响），宜移到测试专用入口（github.ts:1130）
+Final: minor (deferred): M10 scanLocalDestinationManifest 递归整个绑定根，并把每个文件全量读入内存求摘要，大库或大附件会卡顿；应只扫描选区、改为流式哈希并沿用任务 22 的上限（restore.ts:707）
+Final: minor (deferred): 测试时序脆弱 — serena-manager.test.ts:290-292 的 flushUi 只固定等待 6×10ms，整套并行高负载下真实 socket 往返没完成就断言 DOM，导致 :1362 偶发失败（final-suite 首跑 20261214T082304Z 1/530 失败；同树重跑 530/530；段 worker 单独复跑 3/3、开发者 20/20 通过；该文件与 F1–F5 改动无交集）；应改为等待 DOM 条件
+Dispatch: released dispatch:ctx_788f3797a85a — 终审修复开发者 worker_done（outcome=succeeded，DONE），worker-show completed/settled/succeeded，worker-release 回执 released；verify-model MATCH antigravity/gemini-4-neon-xhigh
+Final review: fixed 5 — spec With fixes / quality With fixes（7 条 Important 合为 F1–F5 五组，一次修完 4f5d070..c8e7ded，同根因 Minor M4 一并修复；修复后不复审；Ruling 15 条；Minor 暂缓 9 条）
+Final suite: REUSE 2026-12-14T08:24:16Z tests=530 tree=6435593cf75f baseline=baseline baseline_record=82c27ce986f2 log=/Users/ma/cache/AI/Baton/docs/superpowers/Baton v1.0/evidence/test-runs/20261214T082416Z-final-suite.log（HEAD c8e7ded 干净树；同树首跑 20261214T082304Z 有 1 例改动范围外的时序抖动，已记 minor）— pnpm test
