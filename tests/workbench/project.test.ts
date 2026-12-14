@@ -1,16 +1,14 @@
-import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, realpath, rename, symlink, utimes, writeFile } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
-import { afterEach, expect, it, vi } from 'vitest';
+import { mkdir, readFile, rename, symlink, utimes, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { afterAll, afterEach, expect, it, vi } from 'vitest';
 import { approveGraph, prepareGraph, type GraphCommand, type GraphPreview } from '../../src/workbench/tools/graphify.js';
 import { planInstall, type ToolId } from '../../src/workbench/tools/install.js';
 import { probeProject, type ProjectAccess } from '../../src/workbench/tools/project.js';
+import { createTestTempSandbox } from '../helpers/temp-sandbox.js';
 
-const roots: string[] = [];
-afterEach(async () => {
-  for (const root of roots.splice(0)) await rename(root, join(homedir(), '.Trash', `${basename(root)}-${randomUUID()}`));
-});
+const temp = createTestTempSandbox();
+afterEach(() => temp.cleanupTracked());
+afterAll(() => temp.cleanupRoot());
 
 const headTime = 1_700_000_000_000;
 const graphFile = (root: string) => join(root, 'graphify-out', 'graph.json');
@@ -22,8 +20,7 @@ async function graphFixture(root: string, time = headTime) {
 }
 
 async function workspace() {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), 'bt-project-')));
-  roots.push(dir);
+  const dir = await temp.makeDirReal('prj-');
   const main = join(dir, 'main', 'same-name');
   const linked = join(dir, 'other', 'same-name');
   await mkdir(join(main, '.git'), { recursive: true });

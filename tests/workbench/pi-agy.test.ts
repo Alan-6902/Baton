@@ -1,13 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, mkdtemp, realpath, rename, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { chmod, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { adapterFor, capabilitiesFor } from '../../src/workbench/execution/capabilities.js';
 import type { SessionHost, SessionTarget } from '../../src/workbench/execution/claude.js';
 import { LocalExecutor, type CliAdapter, type CliLaunchContext } from '../../src/workbench/execution/local.js';
 import { createStatusChannel } from '../../src/workbench/execution/status-channel.js';
 import { focusOrigin } from '../../src/workbench/execution/tmux.js';
+import { createTestTempSandbox } from '../helpers/temp-sandbox.js';
+
+const temp = createTestTempSandbox();
+afterAll(() => temp.cleanupRoot());
 import { CLI_IDS, RUN_PLAN_SCHEMA_VERSION, type Claim, type CliId } from '../../src/workbench/schedule/types.js';
 
 const profiles = [
@@ -133,7 +136,7 @@ describe('capabilityMatrix', () => {
 
     it(`${id} 诊断仅验证伪进程与本次通道，不授予真实会话能力`, async () => {
       const { checkSession } = await import(new URL('../../scripts/workbench/session-check.mjs', import.meta.url).href);
-      await expect(checkSession(id)).resolves.toEqual({
+      await expect(checkSession(id, 'fixture', { trashDir: await temp.ensureTrashDir() })).resolves.toEqual({
         id, mode: 'fixture', exactResume: true, events: ['running', 'waiting-user', 'succeeded'],
         nativeSession: 'unverified', nativeStatusChannel: 'unverified',
       });
@@ -142,7 +145,7 @@ describe('capabilityMatrix', () => {
     });
 
     it(`${id} 无事件时自退伪程序即使退出码为 0 也不能推断成功`, async () => {
-      const home = await realpath(await mkdtemp('/tmp/bt10-'));
+      const home = await temp.makeDirReal('p0-');
       await chmod(home, 0o700);
       const channel = await createStatusChannel(home);
       try {
@@ -177,7 +180,7 @@ describe('capabilityMatrix', () => {
         expect(await executor.observe(ref)).toMatchObject({ state: 'unknown', evidence: 'unverified', seq: 0 });
       } finally {
         await channel.close({ revokeActiveBindings: true });
-        await rename(home, join(homedir(), '.Trash', `${basename(home)}-${randomUUID()}`));
+        await temp.removeOwned(home);
       }
     });
   }

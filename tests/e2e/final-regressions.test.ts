@@ -1,15 +1,15 @@
-import { mkdtemp, rename, readFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
-import { afterEach, expect, test } from 'vitest';
+import { readFile } from 'node:fs/promises';
+import { afterAll, afterEach, expect, test } from 'vitest';
 import { createRuntime } from '../../src/cli.js';
 import { FakeRunner } from '../../src/runners/fake.js';
 import { writeMcpConfig } from '../../src/runners/mcp-config.js';
-const dirs: string[] = [], close: Array<() => Promise<void>> = [];
-afterEach(async () => { for (const fn of close.splice(0)) await fn(); for (const dir of dirs.splice(0)) await rename(dir, join(homedir(), '.Trash', `baton-final-${Date.now()}-${dir.split('/').pop()}`)); });
+import { createTestTempSandbox } from '../helpers/temp-sandbox.js';
+const temp = createTestTempSandbox(), close: Array<() => Promise<void>> = [];
+afterEach(async () => { for (const fn of close.splice(0)) await fn(); await temp.cleanupTracked(); });
+afterAll(() => temp.cleanupRoot());
 async function runtime(runner = new FakeRunner([{ kind: 'text', data: 'x' }])) {
-  const dir = await mkdtemp('/tmp/bt-final-'); dirs.push(dir);
-  const app = await createRuntime({ cwd: process.cwd(), stateDir: dir, presetsDir: 'examples/presets', consensusDir: 'examples/consensus', rootRunner: 'fake', maxDepth: 2, runners: [runner] });
+  const dir = await temp.makeDir('fin-');
+  const app = await createRuntime({ cwd: process.cwd(), stateDir: dir, presetsDir: 'examples/presets', consensusDir: 'examples/consensus', rootRunner: 'fake', maxDepth: 2, runners: [runner], trashDir: await temp.ensureTrashDir() });
   close.push(() => app.close()); return app;
 }
 test('late old assignment completion cannot alter retried assignment', async () => {
@@ -78,7 +78,7 @@ test('delegate cwd reaches actual SpawnRequest', async () => {
   await expect.poll(() => seen.length).toBe(1); expect(seen[0]).toBe('/tmp');
 });
 test('MCP configs for slash and hyphen names cannot collide', async () => {
-  const dir = await mkdtemp('/tmp/bt-collision-'); dirs.push(dir);
+  const dir = await temp.makeDir('col-');
   const a = await writeMcpConfig(dir, 'lead/a-b', '/tmp/core.sock', 'claude');
   const b = await writeMcpConfig(dir, 'lead/a/b', '/tmp/core.sock', 'claude');
   expect(a).not.toBe(b);

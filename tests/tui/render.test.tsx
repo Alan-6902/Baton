@@ -1,14 +1,15 @@
 import React from 'react';
-import { mkdtemp, rename } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { expect, test } from 'vitest';
+import { afterAll, expect, test } from 'vitest';
 import { render } from 'ink-testing-library';
 import { EventLog } from '../../src/core/events.js';
 import { BatonState } from '../../src/core/state.js';
 import { App } from '../../src/tui/App.js';
+import { createTestTempSandbox } from '../helpers/temp-sandbox.js';
+const temp = createTestTempSandbox();
+afterAll(() => temp.cleanupRoot());
 test('render shows tree with state icons and locks input while ask pending', async () => {
-  const dir = await mkdtemp('/tmp/bt-render-');
+  const dir = await temp.makeDir('ren-');
   const log = new EventLog(join(dir, 'events.jsonl')), state = new BatonState(log);
   await state.createNode({ name: 'lead', runner: 'fake', preset: 'lead', depth: 0 });
   let submitted = '', answered = '';
@@ -22,5 +23,5 @@ test('render shows tree with state icons and locks input while ask pending', asy
     ui.stdin.write('1');
     await new Promise(resolve => setTimeout(resolve, 30));
     expect(answered).toBe('是');
-  } finally { ui.unmount(); await rename(dir, join(homedir(), '.Trash', `baton-render-${Date.now()}`)); }
+  } finally { ui.unmount(); await temp.removeOwned(dir); }
 });

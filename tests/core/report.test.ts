@@ -1,16 +1,16 @@
-import { mkdtemp, rename } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, expect, test } from 'vitest';
+import { afterAll, afterEach, expect, test } from 'vitest';
 import { EventLog } from '../../src/core/events.js';
 import { BatonState } from '../../src/core/state.js';
 import { Inbox } from '../../src/core/inbox.js';
 import { Protocol } from '../../src/core/protocol.js';
 import { parseReport } from '../../src/core/report-schema.js';
-const dirs: string[] = [];
-afterEach(async () => { for (const dir of dirs.splice(0)) await rename(dir, join(homedir(), '.Trash', `baton-report-${Date.now()}-${dir.split('/').pop()}`)); });
+import { createTestTempSandbox } from '../helpers/temp-sandbox.js';
+const temp = createTestTempSandbox();
+afterEach(() => temp.cleanupTracked());
+afterAll(() => temp.cleanupRoot());
 async function setup() {
-  const dir = await mkdtemp(join(tmpdir(), 'baton-report-')); dirs.push(dir);
+  const dir = await temp.makeDir('rep-');
   const log = new EventLog(join(dir, 'events.jsonl')), state = new BatonState(log), inbox = new Inbox();
   await state.createNode({ name: 'lead', preset: 'lead', runner: 'fake', depth: 0 });
   const starts: string[] = [];

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 import { packageLocal } from '../../scripts/workbench/package.mjs';
@@ -11,23 +11,18 @@ import {
   createDefaultLocalEvidence,
   verifyRelease,
 } from '../../scripts/workbench/release-check.mjs';
+import { createTestTempSandbox } from '../helpers/temp-sandbox.js';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const baseLock = JSON.parse(await fs.readFile(join(ROOT, 'desktop', 'runtime.lock.json'), 'utf8'));
 const baseNotice = await fs.readFile(join(ROOT, 'desktop', 'NOTICE.md'), 'utf8');
 const projectPackage = JSON.parse(await fs.readFile(join(ROOT, 'package.json'), 'utf8'));
-const dirs: string[] = [];
+const temp = createTestTempSandbox();
 
-afterAll(async () => {
-  for (const dir of dirs.splice(0)) {
-    await fs.rename(dir, join(homedir(), '.Trash', `baton-release-${Date.now()}-${basename(dir)}`)).catch(() => undefined);
-  }
-});
+afterAll(() => temp.cleanupRoot());
 
 async function scratch(prefix: string) {
-  const dir = await fs.mkdtemp(`/tmp/${prefix}`);
-  dirs.push(dir);
-  return dir;
+  return temp.makeDir(prefix);
 }
 
 function sha256Buffer(data: Buffer | string) {
@@ -605,8 +600,8 @@ describe('failClosed', () => {
   });
 
   it('真实离线本地测试包经只读核验只能判为「本地可运行、真机验收未完成」，绝不判可分发', async () => {
-    const outDir = await scratch('bt27-real-pkg-');
-    const pkg = await packageLocal({ outDir });
+    const outDir = await scratch('rel-pkg-');
+    const pkg = await packageLocal({ outDir, trashDir: await temp.ensureTrashDir() });
 
     expect(pkg.distributable).toBe(false);
     expect(pkg.manifest).toBe(join(outDir, 'Baton.app.manifest.json'));

@@ -1,8 +1,6 @@
-import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, realpathSync, renameSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import { LocalCoordinator, startRun } from '../../src/workbench/execution/coordinator.js';
 import { LocalExecutor } from '../../src/workbench/execution/local.js';
 import { compileRun } from '../../src/workbench/schedule/graph.js';
@@ -10,18 +8,17 @@ import { RunStore } from '../../src/workbench/schedule/run-store.js';
 import { Scheduler } from '../../src/workbench/schedule/scheduler.js';
 import { OrcaExecutor, type IsolatedOrca, type OrcaRequest } from '../../src/workbench/execution/orca.js';
 import { parseReceipt } from '../../src/workbench/execution/orca-receipt.js';
+import { createTestTempSandbox } from '../helpers/temp-sandbox.js';
 
-const roots: string[] = [];
+const temp = createTestTempSandbox();
 afterEach(() => {
   vi.restoreAllMocks();
-  for (const root of roots.splice(0)) {
-    renameSync(root, join(homedir(), '.Trash', `${basename(root)}-${randomUUID()}`));
-  }
+  temp.cleanupTrackedSync();
 });
+afterAll(() => temp.cleanupRootSync());
 
 function fixture() {
-  const dir = realpathSync(mkdtempSync('/tmp/b12-'));
-  roots.push(dir);
+  const dir = temp.makeDirRealSync('o2-');
   const root = join(dir, 'selected', 'repo');
   const other = join(dir, 'other', 'repo');
   for (const path of [root, other]) mkdirSync(join(path, '.git'), { recursive: true });

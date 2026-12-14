@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdtemp, rename, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, rename, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { pathToFileURL } from 'node:url';
@@ -57,9 +57,9 @@ async function runFixture(home, id, nativeId, args, binding) {
   if (code !== 0) throw new Error('fixture-failed');
 }
 
-/** @param {string} id @param {string} [mode] */
+/** @param {string} id @param {string} [mode] @param {{ trashDir?: string }} [options] */
 
-export async function checkSession(id, mode = 'fixture') {
+export async function checkSession(id, mode = 'fixture', options = {}) {
   if (mode !== 'fixture') throw new Error('real-session-authorization-required');
   const { adapterFor } = await tsImport(REGISTRY, import.meta.url);
   const { Session, version } = adapterFor(id);
@@ -93,7 +93,9 @@ export async function checkSession(id, mode = 'fixture') {
     return { id, mode, exactResume: true, events, nativeSession: 'unverified', nativeStatusChannel: 'unverified' };
   } finally {
     await channel?.close({ revokeActiveBindings: true });
-    await rename(home, join(homedir(), '.Trash', `${basename(home)}-${randomUUID()}`));
+    const targetTrashDir = options?.trashDir ?? join(homedir(), '.Trash');
+    if (options?.trashDir) await mkdir(options.trashDir, { recursive: true });
+    await rename(home, join(targetTrashDir, `${basename(home)}-${randomUUID()}`));
   }
 }
 

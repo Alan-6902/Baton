@@ -1,14 +1,13 @@
-import { mkdtemp, rename } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
-import { afterEach, expect, test } from 'vitest';
+import { afterAll, afterEach, expect, test } from 'vitest';
 import { createRuntime } from '../../src/cli.js';
 import { FakeRunner } from '../../src/runners/fake.js';
-const closers: Array<() => Promise<void>> = [], dirs: string[] = [];
-afterEach(async () => { for (const close of closers.splice(0)) await close(); for (const dir of dirs.splice(0)) await rename(dir, join(homedir(), '.Trash', `baton-e2e-${Date.now()}-${dir.split('/').pop()}`)); });
+import { createTestTempSandbox } from '../helpers/temp-sandbox.js';
+const temp = createTestTempSandbox(), closers: Array<() => Promise<void>> = [];
+afterEach(async () => { for (const close of closers.splice(0)) await close(); await temp.cleanupTracked(); });
+afterAll(() => temp.cleanupRoot());
 async function setup(runner: FakeRunner) {
-  const dir = await mkdtemp('/tmp/bt-e2e-'); dirs.push(dir);
-  const runtime = await createRuntime({ cwd: process.cwd(), stateDir: dir, presetsDir: 'examples/presets', consensusDir: 'examples/consensus', rootRunner: 'fake', runners: [runner], maxDepth: 2 });
+  const dir = await temp.makeDir('e2e-');
+  const runtime = await createRuntime({ cwd: process.cwd(), stateDir: dir, presetsDir: 'examples/presets', consensusDir: 'examples/consensus', rootRunner: 'fake', runners: [runner], maxDepth: 2, trashDir: await temp.ensureTrashDir() });
   closers.push(() => runtime.close());
   return runtime;
 }

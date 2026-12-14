@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rename, symlink, writeFile } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { chmod, lstat, mkdir, readdir, readFile, readlink, realpath, symlink, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { createTestTempSandbox } from '../helpers/temp-sandbox.js';
 import type { Approval } from '../../src/workbench/contracts.js';
 import {
   inspectReadOnly,
@@ -22,22 +23,19 @@ import { probeProject, type ProjectAccess } from '../../src/workbench/tools/proj
 
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const SECRET_CANARY = 'SERENA_SECRET_CANARY_DO_NOT_LEAK_19';
-const tempRoots: string[] = [];
+const temp = createTestTempSandbox();
 const lockedPaths: Array<{ path: string; mode: number }> = [];
 
 afterEach(async () => {
   for (const item of lockedPaths.splice(0).reverse()) {
     await chmod(item.path, item.mode).catch(() => {});
   }
-  for (const dir of tempRoots.splice(0)) {
-    await rename(dir, join(homedir(), '.Trash', `${basename(dir)}-${randomUUID()}`)).catch(() => {});
-  }
+  await temp.cleanupTracked();
 });
+afterAll(() => temp.cleanupRoot());
 
-async function makeTempSandbox(prefix = 'bt-serena-'): Promise<string> {
-  const dir = await realpath(await mkdtemp(join(tmpdir(), prefix)));
-  tempRoots.push(dir);
-  return dir;
+async function makeTempSandbox(prefix = 'si-'): Promise<string> {
+  return temp.makeDirReal(prefix);
 }
 
 interface TreeEntry {

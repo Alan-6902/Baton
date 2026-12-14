@@ -1,13 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, realpath, rename, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { chmod, mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { afterAll, describe, expect, it } from 'vitest';
 import { ClaudeSession, type SessionHost, type SessionTarget } from '../../src/workbench/execution/claude.js';
 import { CodexSession } from '../../src/workbench/execution/codex.js';
 import { LocalExecutor, type CliAdapter, type CliLaunchContext } from '../../src/workbench/execution/local.js';
 import { createStatusChannel } from '../../src/workbench/execution/status-channel.js';
 import { focusOrigin } from '../../src/workbench/execution/tmux.js';
+import { createTestTempSandbox } from '../helpers/temp-sandbox.js';
+
+const temp = createTestTempSandbox();
+afterAll(() => temp.cleanupRoot());
 import { RUN_PLAN_SCHEMA_VERSION, type Claim } from '../../src/workbench/schedule/types.js';
 
 const ref = { projectId: 'project-a', runId: 'run-a', taskId: 'task-a', attemptId: 'attempt-a' };
@@ -51,7 +54,7 @@ describe('checkSession', () => {
   for (const { id } of clients) {
     it(`${id} 只以伪进程验证参数和状态，不把夹具当作真实验证`, async () => {
       const { checkSession } = await import(script.href);
-      const result = await checkSession(id);
+      const result = await checkSession(id, 'fixture', { trashDir: await temp.ensureTrashDir() });
       expect(result).toEqual({
         id, mode: 'fixture', exactResume: true, events: ['running', 'waiting-user', 'succeeded'],
         nativeSession: 'unverified', nativeStatusChannel: 'unverified',
@@ -127,7 +130,7 @@ describe('exactSession', () => {
     });
 
     it(`${id} 取消只停止隔离的原子进程，不生成第二次启动或接续`, async () => {
-      const root = await realpath(await mkdtemp('/tmp/bt9-'));
+      const root = await temp.makeDirReal('c9-');
       await chmod(root, 0o700);
       const work = join(root, 'work');
       await mkdir(work, { mode: 0o700 });
@@ -168,7 +171,7 @@ describe('exactSession', () => {
         expect(channel.getBinding(ref.attemptId)).toBeUndefined();
       } finally {
         await channel.close({ revokeActiveBindings: true });
-        await rename(root, join(homedir(), '.Trash', `${basename(root)}-${randomUUID()}`));
+        await temp.removeOwned(root);
       }
     });
   }

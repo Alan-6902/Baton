@@ -3,10 +3,11 @@ import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { constants, promises as fs } from 'node:fs';
 import { connect, type Socket } from 'node:net';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it, vi } from 'vitest';
+import { createTestTempSandbox } from '../helpers/temp-sandbox.js';
 import { mount } from '../../desktop/ui/app.js';
 import { dispatchAction } from '../../desktop/ui/commands.js';
 import { readBoard, type BoardRow } from '../../src/workbench/board/view.js';
@@ -29,18 +30,12 @@ const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const LOCK = JSON.parse(await fs.readFile(join(ROOT, 'desktop', 'runtime.lock.json'), 'utf8'));
 const GO_BINARY = execFileSync('/bin/sh', ['-c', 'command -v go'], { encoding: 'utf8' }).trim();
 const SECRET_CANARY = 'SECRET_PROMPT_CANARY_18_DO_NOT_LEAK';
-const trashDirs: string[] = [];
+const temp = createTestTempSandbox();
 
-afterAll(async () => {
-  for (const dir of trashDirs.splice(0)) {
-    await fs.rename(dir, join(homedir(), '.Trash', `baton-desktop-test-${Date.now()}-${basename(dir)}`)).catch(() => {});
-  }
-});
+afterAll(() => temp.cleanupRoot());
 
-async function scratchDir(prefix: string): Promise<string> {
-  const dir = await fs.mkdtemp(`/tmp/${prefix}`);
-  trashDirs.push(dir);
-  return dir;
+async function scratchDir(_prefix: string): Promise<string> {
+  return temp.makeDir('s');
 }
 
 // ---------------------------------------------------------------------------

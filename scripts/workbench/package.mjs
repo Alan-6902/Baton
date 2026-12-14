@@ -125,13 +125,15 @@ async function stageService(root, lock, dir) {
 }
 
 // 输出位置已有旧包时，只在确认是 Baton 自己的产物后移入废纸篓，绝不覆盖其他内容。
-async function replaceBundle(target, staged, lock) {
+async function replaceBundle(target, staged, lock, trashDir) {
   const existing = await fs.lstat(target).catch(() => undefined);
   if (existing) {
     const plist = spawnSync(TOOLS.plutil, ['-convert', 'json', '-o', '-', join(target, 'Contents', 'Info.plist')], { encoding: 'utf8' });
     const info = plist.status === 0 ? JSON.parse(plist.stdout) : {};
     if (!existing.isDirectory() || info.CFBundleIdentifier !== lock.bundleId) fail('output-occupied');
-    const trashed = join(homedir(), '.Trash', `${APP}.${new Date().toISOString().replace(/[:.]/g, '')}`);
+    const targetTrashDir = trashDir ?? join(homedir(), '.Trash');
+    if (trashDir) await fs.mkdir(trashDir, { recursive: true });
+    const trashed = join(targetTrashDir, `${APP}.${new Date().toISOString().replace(/[:.]/g, '')}`);
     await fs.rename(target, trashed).catch(error => {
       if (error.code !== 'EXDEV') throw error;
       run(TOOLS.trash, [target]);
@@ -220,10 +222,10 @@ async function writeFingerprintsManifest(outDir, app, lock, project) {
 
 /**
  * 生成 `<outDir>/Baton.app` 与同级指纹清单 `Baton.app.manifest.json`：主程序、包内 Node、服务资源、声明与版本锁都按固定布局放置。
- * @param {{ root?: string, outDir?: string }} [options]
+ * @param {{ root?: string, outDir?: string, trashDir?: string }} [options]
  * @returns {Promise<{ app: string, executable: string, node: string, entry: string, manifest: string, fingerprints: Record<string, any>, distributable: false }>}
  */
-export async function packageLocal({ root = ROOT, outDir = join(root, 'build', 'workbench') } = {}) {
+export async function packageLocal({ root = ROOT, outDir = join(root, 'build', 'workbench'), trashDir } = {}) {
   if (process.platform !== 'darwin' || process.arch !== 'arm64') fail('package-requires-darwin-arm64');
   const lock = JSON.parse(await fs.readFile(join(root, 'desktop', 'runtime.lock.json'), 'utf8'));
   const notice = await fs.readFile(join(root, 'desktop', 'NOTICE.md'), 'utf8');
@@ -248,7 +250,7 @@ export async function packageLocal({ root = ROOT, outDir = join(root, 'build', '
   await fs.copyFile(join(root, 'desktop', 'runtime.lock.json'), join(contents, 'Resources', 'runtime.lock.json'));
 
   const app = join(outDir, APP);
-  await replaceBundle(app, join(staging, APP), lock);
+  await replaceBundle(app, join(staging, APP), lock, trashDir);
   await fs.rmdir(staging);
   const { manifest, fingerprints } = await writeFingerprintsManifest(outDir, app, lock, project);
   const final = join(app, 'Contents');

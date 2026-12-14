@@ -15,7 +15,14 @@ export class CoreServer {
   private sockets = new Set<Socket>();
   private nodeTools = new Map<string, ToolName[]>();
   private extras = new Map<ToolName, (node: string, args: Record<string, unknown>) => Promise<unknown>>();
-  constructor(readonly protocol: Protocol, readonly consensus: ConsensusStore, readonly socketPath: string) {
+  private readonly trashDir?: string;
+  constructor(
+    readonly protocol: Protocol,
+    readonly consensus: ConsensusStore,
+    readonly socketPath: string,
+    options?: { trashDir?: string },
+  ) {
+    this.trashDir = options?.trashDir;
     this.server = createServer(socket => {
       const connection = new AbortController();
       this.sockets.add(socket);
@@ -73,6 +80,11 @@ export class CoreServer {
       if (!socket.destroyed) socket.write(`${JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32000, message: error instanceof Error ? error.message : String(error) } })}\n`);
     }
   }
+  private async moveSocketToTrash(fileName: string): Promise<void> {
+    const targetDir = this.trashDir ?? join(homedir(), '.Trash');
+    if (this.trashDir) await mkdir(this.trashDir, { recursive: true });
+    await rename(this.socketPath, join(targetDir, fileName));
+  }
   async listen(): Promise<void> {
     await mkdir(dirname(this.socketPath), { recursive: true });
     try {
@@ -84,7 +96,7 @@ export class CoreServer {
         probe.once('error', error => { const code = (error as NodeJS.ErrnoException).code; if (code === 'ECONNREFUSED' || code === 'ENOENT') resolve(true); else reject(error); });
       });
       if (!stale) throw new Error('core-already-running');
-      await rename(this.socketPath, join(homedir(), '.Trash', `baton-stale-${Date.now()}-${process.pid}.sock`));
+      await this.moveSocketToTrash(`baton-stale-${Date.now()}-${process.pid}.sock`);
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
     await new Promise<void>((resolve, reject) => {
       const fail = (error: Error) => { this.server.off('listening', ready); reject(error); };
@@ -98,7 +110,7 @@ export class CoreServer {
     for (const socket of this.sockets) socket.destroy();
     if (!this.server.listening) return;
     // Node 在 close 时会清理其创建的 Unix socket；先移走以遵守可恢复清理规则。
-    await rename(this.socketPath, join(homedir(), '.Trash', `baton-core-${Date.now()}-${process.pid}.sock`)).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    await this.moveSocketToTrash(`baton-core-${Date.now()}-${process.pid}.sock`).catch(error => { if (error.code !== 'ENOENT') throw error; });
     await new Promise<void>((resolve, reject) => this.server.close(error => error ? reject(error) : resolve()));
   }
 }

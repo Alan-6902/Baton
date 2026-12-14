@@ -1,12 +1,13 @@
-import { mkdtemp, rename, writeFile } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterEach, expect, test } from 'vitest';
+import { afterAll, afterEach, expect, test } from 'vitest';
 import { ConsensusStore } from '../../src/consensus/store.js';
-const dirs: string[] = [];
-afterEach(async () => { for (const dir of dirs.splice(0)) await rename(dir, join(homedir(), '.Trash', `baton-consensus-${Date.now()}-${dir.split('/').pop()}`)); });
+import { createTestTempSandbox } from '../helpers/temp-sandbox.js';
+const temp = createTestTempSandbox();
+afterEach(() => temp.cleanupTracked());
+afterAll(() => temp.cleanupRoot());
 async function fixture(count = 2) {
-  const dir = await mkdtemp(join(tmpdir(), 'baton-consensus-')); dirs.push(dir);
+  const dir = await temp.makeDir('cons-');
   const entries = count === 2 ? '- key: payday\n  value: 每月 10 日\n- key: work-hours\n  value: 10:00–19:00\n' : Array.from({ length: count }, (_, n) => `- key: key-${n}\n  value: value-${n}\n`).join('');
   await writeFile(join(dir, 'hr.yaml'), `---\ntopic: hr\n---\n${entries}`);
   return { store: await ConsensusStore.load(dir), dir };

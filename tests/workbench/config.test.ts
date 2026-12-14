@@ -1,8 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, readdir, rename, stat, symlink, writeFile } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
-import { afterEach, expect, it, vi } from 'vitest';
+import { chmod, mkdir, readFile, readdir, stat, symlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { afterAll, afterEach, expect, it, vi } from 'vitest';
 import { previewConfig, type Selection, type Source } from '../../src/workbench/config/import.js';
 import { approveTeam, saveTeam } from '../../src/workbench/config/team.js';
 import { adapterFor } from '../../src/workbench/execution/capabilities.js';
@@ -10,13 +9,11 @@ import type { SessionHost } from '../../src/workbench/execution/claude.js';
 import type { ResourceRef } from '../../src/workbench/resources/magpie.js';
 import { compileRun } from '../../src/workbench/schedule/graph.js';
 import type { CliId, Flow, Team } from '../../src/workbench/schedule/types.js';
+import { createTestTempSandbox } from '../helpers/temp-sandbox.js';
 
-const roots: string[] = [];
-afterEach(async () => {
-  for (const root of roots.splice(0)) {
-    await rename(root, join(homedir(), '.Trash', `${basename(root)}-${randomUUID()}`));
-  }
-});
+const temp = createTestTempSandbox();
+afterEach(() => temp.cleanupTracked());
+afterAll(() => temp.cleanupRoot());
 
 const project = { projectId: 'demo', rootBindingId: 'binding' };
 const tool: ResourceRef = { kind: 'mcp', id: 'db', agent: 'claude', route: 'direct', localOnly: false, perCallApproval: true };
@@ -42,8 +39,7 @@ function host(cli: CliId): SessionHost {
 }
 
 async function fixture() {
-  const root = await mkdtemp(join(tmpdir(), 'bt-team-'));
-  roots.push(root);
+  const root = await temp.makeDir('tm-');
   await mkdir(join(root, '.git'));
   const preferences = join(root, 'preferences');
   await mkdir(preferences, { mode: 0o700 });

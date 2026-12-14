@@ -1,15 +1,15 @@
 import { spawn } from 'node:child_process';
-import { mkdtemp, rename } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, expect, test } from 'vitest';
+import { afterAll, afterEach, expect, test } from 'vitest';
 import { processHandle, spawnCli } from '../../src/runners/types.js';
 import { EventLog } from '../../src/core/events.js';
 import { BatonState } from '../../src/core/state.js';
 import { Protocol } from '../../src/core/protocol.js';
 import { Inbox } from '../../src/core/inbox.js';
-const dirs: string[] = [];
-afterEach(async () => { for (const dir of dirs.splice(0)) await rename(dir, join(homedir(), '.Trash', `baton-life-${Date.now()}-${dir.split('/').pop()}`)); });
+import { createTestTempSandbox } from '../helpers/temp-sandbox.js';
+const temp = createTestTempSandbox();
+afterEach(() => temp.cleanupTracked());
+afterAll(() => temp.cleanupRoot());
 test('killed runner yields error stopReason without retry turn', async () => {
   const child = spawn('/bin/sleep', ['60'], { stdio: ['ignore', 'pipe', 'pipe'] });
   const handle = processHandle(child, 'claude');
@@ -25,7 +25,7 @@ test('process runner closes stdin and fails on empty successful output', async (
   expect(outcome).toMatchObject({ stopReason: 'error', diagnostic: 'empty-event-stream' });
 });
 test('runner result sessionId is persisted on node', async () => {
-  const dir = await mkdtemp('/tmp/bt-life-'); dirs.push(dir);
+  const dir = await temp.makeDir('life-');
   const state = new BatonState(new EventLog(join(dir, 'events.jsonl')));
   await state.createNode({ name: 'lead', runner: 'fake', preset: 'lead', depth: 0 });
   const protocol = new Protocol(state, new Inbox(), { start() {}, async stop() {} }, { maxDepth: 1 });

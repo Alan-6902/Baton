@@ -1,15 +1,15 @@
-import { mkdtemp, rename } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, expect, test } from 'vitest';
+import { afterAll, afterEach, expect, test } from 'vitest';
 import { EventLog } from '../../src/core/events.js';
 import { BatonState } from '../../src/core/state.js';
 import { Inbox } from '../../src/core/inbox.js';
 import { Protocol } from '../../src/core/protocol.js';
-const dirs: string[] = [];
-afterEach(async () => { for (const dir of dirs.splice(0)) await rename(dir, join(homedir(), '.Trash', `baton-ticket-${Date.now()}-${dir.split('/').pop()}`)); });
+import { createTestTempSandbox } from '../helpers/temp-sandbox.js';
+const temp = createTestTempSandbox();
+afterEach(() => temp.cleanupTracked());
+afterAll(() => temp.cleanupRoot());
 async function setup() {
-  const dir = await mkdtemp('/tmp/bt-ticket-'); dirs.push(dir);
+  const dir = await temp.makeDir('tkt-');
   const state = new BatonState(new EventLog(join(dir, 'events.jsonl')));
   await state.createNode({ name: 'lead', preset: 'lead', runner: 'fake', depth: 0 });
   const starts: string[] = [];

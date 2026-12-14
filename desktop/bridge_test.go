@@ -260,22 +260,21 @@ func stopServices(t *testing.T, rt serviceRuntime) {
 	}
 }
 
-// privateTestHome 建 0700 的短路径私有目录（macOS socket 地址上限 103 字节）；结束时按仓库惯例移入废纸篓。
+// privateTestHome 建 0700 的短路径测试私有目录（兼顾 macOS Unix socket 103 字节上限）；
+// 优先落在系统 TMPDIR 内，结束时仅自行清理测试新建目录，绝不写入用户真实 ~/.Trash。
 func privateTestHome(t *testing.T) string {
 	t.Helper()
-	dir, err := os.MkdirTemp("/tmp", "bt-desk-")
+	base := os.TempDir()
+	if len(filepath.Join(base, "bt-d-000000", "workbench.sock")) > 95 {
+		base = "/tmp"
+	}
+	dir, err := os.MkdirTemp(base, "bt-d-")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			t.Errorf("找不到废纸篓：%v", err)
-			return
-		}
-		trash := filepath.Join(home, ".Trash", "baton-desktop-"+strconv.FormatInt(time.Now().UnixNano(), 36)+"-"+filepath.Base(dir))
-		if err := os.Rename(dir, trash); err != nil {
-			t.Errorf("临时目录移入废纸篓失败：%v", err)
+		if err := os.RemoveAll(dir); err != nil {
+			t.Errorf("清理测试临时目录失败：%v", err)
 		}
 	})
 	return dir

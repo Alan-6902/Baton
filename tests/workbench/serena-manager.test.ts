@@ -2,11 +2,11 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { connect, type Socket } from 'node:net';
-import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
+import { createTestTempSandbox } from '../helpers/temp-sandbox.js';
 import { mount } from '../../desktop/ui/app.js';
 import { evaluateDemoSerenaPreview, validateDemoSerenaConfirm } from '../../desktop/ui/serena.js';
 import type { Approval, ProjectRef } from '../../src/workbench/contracts.js';
@@ -26,19 +26,12 @@ import { serveWorkbench, type ServiceHandle } from '../../src/workbench/service.
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const LOCK = JSON.parse(await fs.readFile(join(ROOT, 'desktop', 'runtime.lock.json'), 'utf8'));
 const GO_BINARY = execFileSync('/bin/sh', ['-c', 'command -v go'], { encoding: 'utf8' }).trim();
-const trashDirs: string[] = [];
+const temp = createTestTempSandbox();
 
-afterAll(async () => {
-  for (const dir of trashDirs.splice(0)) {
-    await fs.rename(dir, join(homedir(), '.Trash', `baton-serena-mgr-${Date.now()}-${basename(dir)}`)).catch(() => {});
-  }
-});
+afterAll(() => temp.cleanupRoot());
 
-async function scratchDir(prefix: string): Promise<string> {
-  const raw = await fs.mkdtemp(`/tmp/${prefix}`);
-  const canonical = await fs.realpath(raw);
-  trashDirs.push(canonical);
-  return canonical;
+async function scratchDir(_prefix: string): Promise<string> {
+  return temp.makeDirReal('s');
 }
 
 async function createFakeProject(parent: string, name: string, kind: 'git-dir' | 'worktree' | 'serena-yml' | 'none' = 'git-dir'): Promise<string> {

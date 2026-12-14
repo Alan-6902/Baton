@@ -5,7 +5,6 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
-  mkdtempSync,
   promises as fs,
   readFileSync,
   realpathSync,
@@ -13,10 +12,10 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { connect, type Socket } from 'node:net';
-import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { createTestTempSandbox } from '../helpers/temp-sandbox.js';
 import type { ProjectRef, Ref, StatusFrame } from '../../src/workbench/contracts.js';
 import { adapterFor } from '../../src/workbench/execution/capabilities.js';
 import type { SessionHost, SessionTarget } from '../../src/workbench/execution/claude.js';
@@ -281,8 +280,10 @@ poll();
   writeFileSync(scriptPath, source, { mode: 0o700 });
 }
 
+const temp = createTestTempSandbox();
+
 function createSandbox(): IsolationSandbox {
-  const root = realpathSync(mkdtempSync('/tmp/b11-'));
+  const root = temp.makeDirRealSync('b11-');
   chmodSync(root, 0o700);
   const home = join(root, 'home');
   const storeDir = join(root, 'store');
@@ -775,10 +776,7 @@ interface TrackableChild extends EventEmitter {
 
 function isOwnedSandboxRoot(dirPath: string): boolean {
   const base = basename(dirPath);
-  return (
-    (dirPath.startsWith('/tmp/b11-') || dirPath.startsWith('/private/tmp/b11-')) &&
-    base.startsWith('b11-')
-  );
+  return temp.isOwned(dirPath) && base.startsWith('b11-');
 }
 
 class SandboxCleanupController {
@@ -870,7 +868,7 @@ class SandboxCleanupController {
       if (this.#recycleHook) {
         await this.#recycleHook(sandbox.root);
       } else if (isOwnedSandboxRoot(sandbox.root) && existsSync(sandbox.root)) {
-        await fs.rename(sandbox.root, join(homedir(), '.Trash', `${basename(sandbox.root)}-${randomUUID()}`));
+        await temp.removeOwned(sandbox.root);
       }
       this.#sandboxes.pop();
     }
@@ -898,6 +896,8 @@ afterEach(async () => {
   }
   await defaultCleanupController.cleanup();
 });
+
+afterAll(() => temp.cleanupRoot());
 
 function makeSyntheticChild(pid: number, options?: { readonly autoExitOnSigterm?: boolean }): TrackableChild & {
   readonly signals: Array<NodeJS.Signals | number | undefined>;

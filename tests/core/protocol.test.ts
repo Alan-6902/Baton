@@ -1,19 +1,19 @@
-import { mkdtemp, rename } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, expect, test, vi } from 'vitest';
+import { afterAll, afterEach, expect, test, vi } from 'vitest';
 import { EventLog } from '../../src/core/events.js';
 import { BatonState } from '../../src/core/state.js';
 import { Inbox } from '../../src/core/inbox.js';
 import { Protocol } from '../../src/core/protocol.js';
+import { createTestTempSandbox } from '../helpers/temp-sandbox.js';
 
-const dirs: string[] = [];
+const temp = createTestTempSandbox();
 afterEach(async () => {
   vi.useRealTimers();
-  for (const dir of dirs.splice(0)) await rename(dir, join(homedir(), '.Trash', `baton-protocol-${Date.now()}-${dir.split('/').pop()}`));
+  await temp.cleanupTracked();
 });
+afterAll(() => temp.cleanupRoot());
 async function setup(maxDepth = 2) {
-  const dir = await mkdtemp(join(tmpdir(), 'baton-protocol-')); dirs.push(dir);
+  const dir = await temp.makeDir('proto-');
   const log = new EventLog(join(dir, 'events.jsonl'));
   const state = new BatonState(log);
   await state.createNode({ name: 'lead', preset: 'lead', runner: 'fake', depth: 0 });

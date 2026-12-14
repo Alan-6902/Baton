@@ -1,10 +1,9 @@
 import { createHmac, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { connect } from 'node:net';
-import { homedir, tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { describe, expect, it, vi } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import { IPC_VERSION } from '../../src/workbench/ipc.js';
 import { serveWorkbench } from '../../src/workbench/service.js';
 import { adapterFor, capabilitiesFor } from '../../src/workbench/execution/capabilities.js';
@@ -12,6 +11,10 @@ import { CLI_IDS, type Observation } from '../../src/workbench/schedule/types.js
 import { discover, type BoardSource } from '../../src/workbench/board/discovery.js';
 import { mergeObservations } from '../../src/workbench/board/observe.js';
 import { boardRows, readBoard, type BoardRow } from '../../src/workbench/board/view.js';
+import { createTestTempSandbox } from '../helpers/temp-sandbox.js';
+
+const temp = createTestTempSandbox();
+afterAll(() => temp.cleanupRoot());
 
 const ref = { projectId: 'project', runId: 'run', taskId: 'task', attemptId: 'attempt' };
 const instance = { instanceId: 'agent', processEpoch: 11 };
@@ -23,7 +26,7 @@ const row = {
 
 // 订阅后追加健康请求作为边界：没有快照时也能确定性失败，不靠等待超时。
 async function windowSnapshot(readBoard: () => Promise<readonly BoardRow[]>, runId?: string) {
-  const home = await fs.mkdtemp(join(tmpdir(), 'bt-board-'));
+  const home = await temp.makeDir('bd-');
   const service = await serveWorkbench(home, {}, { readBoard });
   const socket = connect(service.socketPath);
   try {
@@ -50,7 +53,7 @@ async function windowSnapshot(readBoard: () => Promise<readonly BoardRow[]>, run
     socket.destroy();
     await service.close();
     const files = await fs.readdir(home);
-    await fs.rename(home, join(homedir(), '.Trash', `${basename(home)}-${randomUUID()}`));
+    await temp.removeOwned(home);
     expect(files).toEqual(['workbench.key']);
   }
 }

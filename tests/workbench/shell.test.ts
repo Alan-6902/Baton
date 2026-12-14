@@ -2,12 +2,13 @@ import { execFileSync, spawnSync, type SpawnSyncReturns } from 'node:child_proce
 import { createHash } from 'node:crypto';
 import { constants, promises as fs } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 import { mount } from '../../desktop/ui/app.js';
 import { packageLocal } from '../../scripts/workbench/package.mjs';
 import { IPC_VERSION } from '../../src/workbench/ipc.js';
+import { createTestTempSandbox } from '../helpers/temp-sandbox.js';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const lock = JSON.parse(await fs.readFile(join(root, 'desktop', 'runtime.lock.json'), 'utf8'));
@@ -15,16 +16,12 @@ const goBinary = execFileSync('/bin/sh', ['-c', 'command -v go'], { encoding: 'u
 const NO_NODE_PATH = '/usr/bin:/bin';
 const DETACHED_CASES = ['两次启动只有一个窗口管理者', '窗口关闭后服务存续且重开复用同一服务', '系统PATH中没有Node仍能握手', '残留地址不删除也不另起服务'];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const dirs: string[] = [];
+const temp = createTestTempSandbox();
 
-afterAll(async () => {
-  for (const dir of dirs.splice(0)) await fs.rename(dir, join(homedir(), '.Trash', `baton-shell-${Date.now()}-${basename(dir)}`));
-});
+afterAll(() => temp.cleanupRoot());
 
 async function scratch(prefix: string) {
-  const dir = await fs.mkdtemp(`/tmp/${prefix}`);
-  dirs.push(dir);
-  return dir;
+  return temp.makeDir(prefix);
 }
 
 async function sha256(path: string) {
@@ -84,8 +81,8 @@ describe('separateApp', () => {
   }, 300_000);
 
   it('本地测试包与 Magpie 隔离：独立标识与布局、锁定依赖，包内 Node 在无系统 Node 时完成握手', async () => {
-    const outDir = await scratch('bt-pkg-');
-    const pkg = await packageLocal({ outDir });
+    const outDir = await scratch('pkg-');
+    const pkg = await packageLocal({ outDir, trashDir: await temp.ensureTrashDir() });
     const contents = join(outDir, 'Baton.app', 'Contents');
     expect(pkg).toMatchObject({ app: join(outDir, 'Baton.app'), executable: join(contents, 'MacOS', 'Baton'), distributable: false });
     expect((await fs.readdir(contents)).sort()).toEqual(['Helpers', 'Info.plist', 'MacOS', 'Resources']);

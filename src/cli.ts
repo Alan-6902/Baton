@@ -24,7 +24,7 @@ import { LIMITS, NODE_STATES } from './core/enums.js';
 import { App } from './tui/App.js';
 import { runShim } from './shim/index.js';
 
-export async function createRuntime(opts: { cwd: string; stateDir?: string; configDir?: string; presetsDir?: string; consensusDir?: string; rootRunner?: string; maxDepth?: number; runners?: Runner[] }) {
+export async function createRuntime(opts: { cwd: string; stateDir?: string; configDir?: string; presetsDir?: string; consensusDir?: string; rootRunner?: string; maxDepth?: number; runners?: Runner[]; trashDir?: string }) {
   const paths = resolvePaths(opts), packageRoot = fileURLToPath(new URL('../', import.meta.url));
   const examples = existsSync(join(packageRoot, 'examples')) ? join(packageRoot, 'examples') : fileURLToPath(new URL('../../examples', import.meta.url));
   const presets = await loadPresets(opts.presetsDir ?? (existsSync(paths.presetsDir) ? paths.presetsDir : join(examples, 'presets')));
@@ -35,7 +35,7 @@ export async function createRuntime(opts: { cwd: string; stateDir?: string; conf
   if (!registry.get(rootRunner).capabilities.rootSafe) throw new Error('root-execution-unsupported');
   const lead = await state.createNode({ name: 'lead', runner: rootRunner, preset: 'lead', depth: 0, cwd: opts.cwd });
   const protocol = new Protocol(state, inbox, registry, { maxDepth: opts.maxDepth ?? LIMITS.maxDepthDefault, presets, ask });
-  const server = new CoreServer(protocol, consensus, paths.socketPath);
+  const server = new CoreServer(protocol, consensus, paths.socketPath, opts.trashDir ? { trashDir: opts.trashDir } : undefined);
   const originalStart = registry.start.bind(registry);
   registry.start = (node, ticket, assignment, prompt) => { server.setTools(node.name, presets.get(node.preset)!.tools); originalStart(node, ticket, assignment, prompt); };
   registry.bind(protocol, { cwd: opts.cwd, socketPath: paths.socketPath, configDir: join(paths.stateDir, 'mcp'), command: process.execPath, prefix: import.meta.url.endsWith('.ts') ? ['--import', 'tsx', fileURLToPath(import.meta.url)] : [fileURLToPath(import.meta.url)], identity: node => identityText(node, presets.get(node.preset)!), execution: node => presets.get(node.preset)!.execution, model: node => node.runner === presets.get(node.preset)!.runner ? presets.get(node.preset)!.model : undefined });

@@ -1,14 +1,14 @@
-import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process';
+import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
-import { chmodSync, mkdirSync, mkdtempSync, promises as fs, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, promises as fs, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
-import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { createTestTempSandbox } from '../helpers/temp-sandbox.js';
 import { parseReceipt, type ProjectRef, type StatusFrame } from '../../src/workbench/contracts.js';
 import {
   LocalExecutor,
@@ -58,6 +58,7 @@ interface TestSandbox {
 }
 
 const sandboxes: TestSandbox[] = [];
+const temp = createTestTempSandbox();
 const openSockets = new Set<Socket>();
 const activeServices: ServiceHandle[] = [];
 const activeChannels: StatusChannel[] = [];
@@ -245,7 +246,7 @@ main().catch(() => process.exit(2));
 }
 
 function createSandbox(): TestSandbox {
-  const root = mkdtempSync(join('/tmp', PREFIX));
+  const root = temp.makeDirSync(PREFIX);
   chmodSync(root, 0o700);
   const home = join(root, 'h');
   const tmpHome = join(root, 'th');
@@ -397,18 +398,14 @@ async function connectWindow(home: string) {
 
 function trashOwnedSandbox(sandbox: TestSandbox): void {
   const dirName = basename(sandbox.root);
-  if (!dirName.startsWith(PREFIX)) {
+  if (!dirName.startsWith(PREFIX) || !temp.isOwned(sandbox.root)) {
     throw new Error(`refuse-trash-unexpected-dir:${sandbox.root}`);
   }
   const info = statSync(sandbox.root);
   if (info.uid !== process.getuid!()) {
     throw new Error(`refuse-trash-unowned-dir:${sandbox.root}`);
   }
-  const dest = join(homedir(), '.Trash', `${dirName}.${Date.now()}-${Math.floor(Math.random() * 1e6)}`);
-  const res = spawnSync('/bin/mv', [sandbox.root, dest], { encoding: 'utf8' });
-  if (res.status !== 0) {
-    spawnSync('/usr/bin/trash', [sandbox.root], { encoding: 'utf8' });
-  }
+  temp.removeOwnedSync(sandbox.root);
 }
 
 type TestHost = EventEmitter & Pick<ChildProcess, 'pid' | 'exitCode' | 'signalCode' | 'kill'>;
@@ -495,6 +492,8 @@ afterEach(async () => {
     trashOwnedSandbox(sandbox);
   }
 });
+
+afterAll(() => temp.cleanupRootSync());
 
 it('tmuxGeneration：同一专属 socket 重建后允许跨代复用编号，但同代重复和旧身份仍拒绝', async () => {
   const sandbox = createSandbox();

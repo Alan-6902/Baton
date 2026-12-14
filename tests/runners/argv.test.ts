@@ -1,13 +1,13 @@
-import { mkdtemp, readFile, rename } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
-import { afterEach, expect, test } from 'vitest';
+import { readFile } from 'node:fs/promises';
+import { afterAll, afterEach, expect, test } from 'vitest';
 import { buildClaudeArgs } from '../../src/runners/claude.js';
 import { buildCodexArgs } from '../../src/runners/codex.js';
 import { buildPiArgs } from '../../src/runners/pi.js';
 import { writeMcpConfig } from '../../src/runners/mcp-config.js';
-const dirs: string[] = [];
-afterEach(async () => { for (const dir of dirs.splice(0)) await rename(dir, join(homedir(), '.Trash', `baton-argv-${Date.now()}-${dir.split('/').pop()}`)); });
+import { createTestTempSandbox } from '../helpers/temp-sandbox.js';
+const temp = createTestTempSandbox();
+afterEach(() => temp.cleanupTracked());
+afterAll(() => temp.cleanupRoot());
 const req = { cwd: '/work', prompt: '任务', systemAppend: '身份', mcpConfigPath: '/cfg.json', disallowExecution: false };
 test('claude argv snapshot with and without disallowExecution', () => {
   expect(buildClaudeArgs(req).join('|')).toMatchInlineSnapshot('"-p|任务|--output-format|stream-json|--verbose|--strict-mcp-config|--mcp-config|/cfg.json|--append-system-prompt|身份"');
@@ -25,7 +25,7 @@ test('pi argv snapshot', () => {
   expect(buildPiArgs({ ...req, disallowExecution: true })).toContain('--no-builtin-tools');
 });
 test('mcp config for claude/pi contains shim command with node and socket', async () => {
-  const dir = await mkdtemp('/tmp/bt-config-'); dirs.push(dir);
+  const dir = await temp.makeDir('cfg-');
   for (const cli of ['claude', 'pi'] as const) {
     const file = await writeMcpConfig(dir, 'lead/a', '/tmp/core.sock', cli);
     expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({ mcpServers: { baton: { command: 'baton', args: ['mcp-shim', '--node', 'lead/a', '--socket', '/tmp/core.sock'] } } });

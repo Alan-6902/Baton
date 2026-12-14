@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync } from 'node:fs';
-import { chmod, link, mkdir, mkdtemp, open, readdir, realpath, rename, symlink, truncate, writeFile } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { chmod, link, mkdir, open, readdir, realpath, symlink, truncate, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+import { createTestTempSandbox } from '../helpers/temp-sandbox.js';
 import { ConsensusStore } from '../../src/consensus/store.js';
 import { resolvePaths } from '../../src/core/paths.js';
 import { memoryExport, type MagpieMemoryAdapter } from '../../src/workbench/knowledge/magpie.js';
@@ -23,23 +23,19 @@ vi.mock('node:fs', async original => {
   const fs = await original<typeof import('node:fs')>();
   return { ...fs, lstatSync: vi.fn(fs.lstatSync) };
 });
-const roots: string[] = [];
+const temp = createTestTempSandbox();
 const lockedDirs: string[] = [];
 
 afterEach(async () => {
   for (const dir of lockedDirs.splice(0).reverse()) {
     await chmod(dir, 0o700).catch(() => {});
   }
-  for (const root of roots.splice(0)) {
-    await rename(root, join(homedir(), '.Trash', `${basename(root)}-${randomUUID()}`));
-  }
+  await temp.cleanupTracked();
 });
+afterAll(() => temp.cleanupRoot());
 
-async function makeTempRoot(prefix = 'bt-know-'): Promise<string> {
-  const raw = await mkdtemp(join(tmpdir(), prefix));
-  const canonical = await realpath(raw);
-  roots.push(canonical);
-  return canonical;
+async function makeTempRoot(prefix = 'kn-'): Promise<string> {
+  return temp.makeDirReal(prefix);
 }
 
 async function lockDir(dir: string): Promise<void> {

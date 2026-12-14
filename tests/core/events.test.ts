@@ -1,21 +1,16 @@
-import { mkdir, mkdtemp, readFile, rename, writeFile } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { afterEach, expect, test } from 'vitest';
+import { afterAll, afterEach, expect, test } from 'vitest';
 import { EventLog, truncate } from '../../src/core/events.js';
+import { createTestTempSandbox } from '../helpers/temp-sandbox.js';
 
-const dirs: string[] = [];
+const temp = createTestTempSandbox();
 async function fixture() {
-  const dir = await mkdtemp(join(tmpdir(), 'baton-events-'));
-  dirs.push(dir);
+  const dir = await temp.makeDir('ev-');
   return join(dir, 'events.jsonl');
 }
-afterEach(async () => {
-  await mkdir(join(homedir(), '.Trash'), { recursive: true });
-  for (const dir of dirs.splice(0)) {
-    await rename(dir, join(homedir(), '.Trash', `baton-events-${Date.now()}-${dir.split('/').pop()}`));
-  }
-});
+afterEach(() => temp.cleanupTracked());
+afterAll(() => temp.cleanupRoot());
 
 test('append assigns monotonic seq and persists one JSON line', async () => {
   const file = await fixture();
