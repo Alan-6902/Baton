@@ -1288,14 +1288,19 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         renderApp();
       }
     },
-    async connectSync(/** @type {string} */ operation, /** @type {{ repoKey?: string, keyHandleId?: string }} */ extra = {}) {
+    /**
+     * @param {string} operation
+     * @param {{ repoKey?: string, keyHandleId?: string }} [extra]
+     */
+    async connectSync(operation, extra) {
       if (!guardAuthorizedRealAction()) return;
+      const opt = extra ?? {};
       const proj = currentProjectRef();
       const token = state.viewToken;
       const payload = Object.assign(
         { projectId: proj.projectId, rootBindingId: proj.rootBindingId, operation },
-        extra.repoKey ? { repoKey: extra.repoKey } : {},
-        extra.keyHandleId ? { keyHandleId: extra.keyHandleId } : {},
+        opt.repoKey ? { repoKey: opt.repoKey } : {},
+        opt.keyHandleId ? { keyHandleId: opt.keyHandleId } : {},
       );
       const result = await dispatchAction(
         'sync.connect',
@@ -1311,20 +1316,25 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         renderApp();
       }
     },
-    async runSyncAction(/** @type {string} */ operation, /** @type {{ sourceKey?: string, conflictKey?: string, resolution?: string }} */ extra = {}) {
+    /**
+     * @param {string} operation
+     * @param {{ sourceKey?: string, conflictKey?: string, resolution?: string }} [extra]
+     */
+    async runSyncAction(operation, extra) {
       if (!guardAuthorizedRealAction()) return;
+      const opt = extra ?? {};
       const proj = currentProjectRef();
       const token = state.viewToken;
       const payload = Object.assign(
         { projectId: proj.projectId, rootBindingId: proj.rootBindingId, operation },
-        extra.sourceKey ? { sourceKey: extra.sourceKey } : {},
-        extra.conflictKey ? { conflictKey: extra.conflictKey } : {},
-        extra.resolution ? { resolution: extra.resolution } : {},
+        opt.sourceKey ? { sourceKey: opt.sourceKey } : {},
+        opt.conflictKey ? { conflictKey: opt.conflictKey } : {},
+        opt.resolution ? { resolution: opt.resolution } : {},
       );
       const result = await dispatchAction(
         'sync.action',
         payload,
-        { bridge, expectedProject: proj, inflight: state.inflight, lockKey: scopedLockKey('sync.action', `${operation}:${extra.sourceKey || ''}`) },
+        { bridge, expectedProject: proj, inflight: state.inflight, lockKey: scopedLockKey('sync.action', `${operation}:${opt.sourceKey || ''}`) },
       );
       if (!stillCurrent(token, 'real', proj)) return;
       if (result.ok && result.data) {
@@ -1335,15 +1345,20 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         renderApp();
       }
     },
-    async runDeviceAction(/** @type {string} */ operation, /** @type {{ targetDeviceId?: string, previewFingerprint?: string, decision?: string }} */ extra = {}) {
+    /**
+     * @param {string} operation
+     * @param {{ targetDeviceId?: string, previewFingerprint?: string, decision?: string }} [extra]
+     */
+    async runDeviceAction(operation, extra) {
       if (!guardAuthorizedRealAction()) return;
+      const opt = extra ?? {};
       const proj = currentProjectRef();
       const token = state.viewToken;
       const payload = Object.assign(
         { projectId: proj.projectId, rootBindingId: proj.rootBindingId, operation },
-        extra.targetDeviceId ? { targetDeviceId: extra.targetDeviceId } : {},
-        extra.previewFingerprint ? { previewFingerprint: extra.previewFingerprint } : {},
-        extra.decision ? { decision: extra.decision } : {},
+        opt.targetDeviceId ? { targetDeviceId: opt.targetDeviceId } : {},
+        opt.previewFingerprint ? { previewFingerprint: opt.previewFingerprint } : {},
+        opt.decision ? { decision: opt.decision } : {},
       );
       const result = await dispatchAction(
         'devices.action',
