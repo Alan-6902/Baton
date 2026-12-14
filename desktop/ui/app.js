@@ -462,6 +462,9 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     const token = state.viewToken;
     state.stateRefreshToken += 1;
     const refreshSeq = state.stateRefreshToken;
+    const teamTokenAtStart = state.teamPreviewToken;
+    const serenaTokenAtStart = state.serenaPreviewToken;
+    const takeoverTokenAtStart = state.takeoverPreviewToken;
     const lockKey = scopedLockKey('workbench.state', String(refreshSeq));
     state.projectSyncState = 'loading';
     const promise = dispatchAction(
@@ -472,12 +475,22 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     renderApp();
     const result = await promise;
     if (!stillCurrent(token, 'real', proj) || state.stateRefreshToken !== refreshSeq) return;
-    clearPendingConfirmations();
     if (result.ok && result.data) {
       state.realSnapshot = result.data;
-      state.teamPreview = null;
-      state.serenaPreview = null;
-      state.serenaPreviewToken += 1;
+      state.graphConfirmedToken = null;
+      state.resourceConfirmedTokens.clear();
+      if (state.teamPreviewToken === teamTokenAtStart) {
+        state.teamPreview = null;
+        state.teamConfirmedTokens.clear();
+      }
+      if (state.serenaPreviewToken === serenaTokenAtStart) {
+        state.serenaPreview = null;
+        state.serenaPreviewToken += 1;
+        state.serenaConfirmedTokens.clear();
+      }
+      if (state.takeoverPreviewToken === takeoverTokenAtStart) {
+        state.takeoverConfirmedTokens.clear();
+      }
       state.projectSyncState = 'synced';
       state.syncedProjects.add(projectScopeKey(proj.projectId, proj.rootBindingId));
       const templates = result.data.templates ?? [];
@@ -486,10 +499,14 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       }
       setBanner('ok', '已同步当前受控项目的最新状态投影。');
     } else if (!result.ok) {
+      clearPendingConfirmations();
       state.projectSyncState = 'failed';
       state.teamPreview = null;
+      state.teamPreviewToken += 1;
       state.serenaPreview = null;
       state.serenaPreviewToken += 1;
+      state.takeoverPreview = null;
+      state.takeoverPreviewToken += 1;
       state.syncedProjects.delete(projectScopeKey(proj.projectId, proj.rootBindingId));
       state.realSnapshot = createUnverifiedProjectSnapshot(proj, state.realSnapshot.projects ?? []);
       setBanner('warn', result.message);
@@ -1009,7 +1026,11 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       );
       renderApp();
       const result = await promise;
-      if (!stillCurrent(token, 'real', proj) || state.serenaPreviewToken !== previewToken) return;
+      if (!stillCurrent(token, 'real', proj)) return;
+      if (state.serenaPreviewToken !== previewToken) {
+        renderApp();
+        return;
+      }
       state.serenaConfirmedTokens.clear();
       if (result.ok && result.data) {
         state.serenaPreview = result.data;
@@ -1137,7 +1158,11 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       );
       renderApp();
       const result = await promise;
-      if (!stillCurrent(token, 'real', proj) || state.takeoverPreviewToken !== previewToken) return;
+      if (!stillCurrent(token, 'real', proj)) return;
+      if (state.takeoverPreviewToken !== previewToken) {
+        renderApp();
+        return;
+      }
       state.takeoverConfirmedTokens.clear();
       if (result.ok && result.data) {
         state.takeoverPreview = result.data;
