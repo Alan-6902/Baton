@@ -915,3 +915,116 @@ describe('F3 终审修复：私库写入门禁只认模块私有登记，不认�
     expect(forgedWriteCalls).toBe(0);
   });
 });
+
+describe('F4 终审修复：只读句柄零写方法与模拟私库管理权限服务端核验', () => {
+  it('RED①：receive-only GitHubStore 的 getInjectedStoreForReadOnly 返回冻结只读视图，不含任何写方法', async () => {
+    const sim = createSimulatedPrivateStore({
+      owner: 'alice-synth',
+      repo: 'readonly-view-repo',
+      branch: 'main',
+      visibility: 'private',
+      initialized: true,
+      initialOwnerDeviceId: 'device-a',
+    });
+    const receiver = new GitHubStore({
+      target: { owner: 'alice-synth', repo: 'readonly-view-repo', branch: 'main' },
+      store: sim.store,
+      mode: 'receive-only',
+    });
+
+    const roView = receiver.getInjectedStoreForReadOnly() as unknown as Record<string, unknown>;
+    expect(Object.isFrozen(roView)).toBe(true);
+    expect(roView.storeKind).toBe('isolated-test-double');
+    expect(typeof roView.getRepoMeta).toBe('function');
+    expect(typeof roView.readSnapshotByOid).toBe('function');
+    expect(typeof roView.listHistory).toBe('function');
+
+    expect('revokeDeviceWrite' in roView).toBe(false);
+    expect('grantDeviceWrite' in roView).toBe(false);
+    expect('suspendPublishing' in roView).toBe(false);
+    expect('initializeRepository' in roView).toBe(false);
+    expect('conditionalPublish' in roView).toBe(false);
+  });
+
+  it('RED②：不带或带错误管理凭据直接调用原始模拟 store 的撤销、授权、停发一律被 unauthorized-writer 拒绝且元数据不变；演练模式 GitHubStore 转移与停发照常成功', async () => {
+    const sim = createSimulatedPrivateStore({
+      owner: 'alice-synth',
+      repo: 'admin-auth-repo',
+      branch: 'main',
+      visibility: 'private',
+      initialized: true,
+      initialOwnerDeviceId: 'device-a',
+    });
+    const metaBefore = await sim.store.getRepoMeta();
+    const activeWriter = metaBefore.activeWriters[0]!;
+
+    // 1. 不带管理凭据直接调用 revoke / grant / suspend -> unauthorized-writer
+    await expect(
+      sim.store.revokeDeviceWrite({
+        repoKey: metaBefore.repoKey,
+        targetDeviceId: activeWriter.deviceId,
+        credentialId: activeWriter.credentialId,
+      }),
+    ).rejects.toMatchObject({ code: 'unauthorized-writer' });
+
+    await expect(
+      sim.store.grantDeviceWrite({
+        repoKey: metaBefore.repoKey,
+        targetDeviceId: 'device-evil',
+        expectedOwnerEpoch: metaBefore.ownerEpoch,
+        expectedHeadOid: metaBefore.headOid,
+      }),
+    ).rejects.toMatchObject({ code: 'unauthorized-writer' });
+
+    await expect(
+      sim.store.suspendPublishing({
+        repoKey: metaBefore.repoKey,
+        expectedOwnerEpoch: metaBefore.ownerEpoch,
+        expectedHeadOid: metaBefore.headOid,
+      }),
+    ).rejects.toMatchObject({ code: 'unauthorized-writer' });
+
+    // 2. 携带伪造管理凭据同样被 unauthorized-writer 拒绝
+    await expect(
+      sim.store.revokeDeviceWrite({
+        repoKey: metaBefore.repoKey,
+        targetDeviceId: activeWriter.deviceId,
+        credentialId: activeWriter.credentialId,
+        adminCredential: 'baton-admin-forged-secret',
+      } as Parameters<PrivateStore['revokeDeviceWrite']>[0]),
+    ).rejects.toMatchObject({ code: 'unauthorized-writer' });
+
+    // 3. 元数据（设备清单、所有者、代次、状态）前后完全一致
+    const metaAfter = await sim.store.getRepoMeta();
+    expect(metaAfter).toEqual(metaBefore);
+
+    // 4. 兼容：经演练模式 GitHubStore（甚至不持有旧设备写凭据，模拟旧机丢失）的 transferOwner 与 suspendPublishing 照常成功
+    const drillAdminStore = new GitHubStore({
+      target: { owner: 'alice-synth', repo: 'admin-auth-repo', branch: 'main' },
+      store: sim.store,
+      mode: 'isolated-publish-drill',
+    });
+    const transferPrev = await previewTransfer(drillAdminStore, { targetDeviceId: 'device-b' });
+    const ownerB = await transferOwner({
+      store: drillAdminStore,
+      targetDeviceId: 'device-b',
+      expectedOwnerEpoch: metaBefore.ownerEpoch,
+      expectedHeadOid: metaBefore.headOid,
+      approval: transferPrev.requiredApproval,
+    });
+    expect(ownerB.ownerDeviceId).toBe('device-b');
+    expect(ownerB.ownerEpoch).toBe(metaBefore.ownerEpoch + 1);
+
+    const headAfterTransfer = await fetchHead(drillAdminStore);
+    const suspendPrev = await previewTransfer(drillAdminStore, { action: 'suspend' });
+    const suspended = await suspendPublishing({
+      store: drillAdminStore,
+      expectedOwnerEpoch: headAfterTransfer.ownerEpoch,
+      expectedHeadOid: headAfterTransfer.headOid,
+      approval: suspendPrev.requiredApproval,
+    });
+    expect(suspended.ownerState).toBe('suspended');
+    expect(suspended.ownerDeviceId).toBeNull();
+    expect(suspended.ownerEpoch).toBe(ownerB.ownerEpoch + 1);
+  });
+});

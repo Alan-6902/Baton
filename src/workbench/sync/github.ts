@@ -202,6 +202,7 @@ export interface RevokeDeviceRemoteRequest {
   readonly repoKey: string;
   readonly targetDeviceId: string;
   readonly credentialId: string;
+  readonly adminCredential?: string;
 }
 
 export interface GrantDeviceRemoteRequest {
@@ -209,12 +210,14 @@ export interface GrantDeviceRemoteRequest {
   readonly targetDeviceId: string;
   readonly expectedOwnerEpoch: number;
   readonly expectedHeadOid: string | null;
+  readonly adminCredential?: string;
 }
 
 export interface SuspendRemoteRequest {
   readonly repoKey: string;
   readonly expectedOwnerEpoch: number;
   readonly expectedHeadOid: string | null;
+  readonly adminCredential?: string;
 }
 
 export interface ConditionalPublishRemoteRequest {
@@ -236,12 +239,16 @@ export interface ConditionalPublishRemoteResult {
   readonly ownerEpoch: number;
 }
 
-/** 注入给 GitHubStore 的受控私库接口；默认隔离阶段仅使用独立内存测试替身，绝不内置真实网络或 git 传输。 */
-export interface PrivateStore {
+/** 仅包含只读方法的私库视图；供 receive-only 及只读路径使用，绝不暴露任何写方法。 */
+export interface ReadOnlyPrivateStore {
   readonly storeKind: 'isolated-test-double' | 'unverified-real-remote';
   getRepoMeta(): Promise<PrivateStoreRepoMeta>;
   readSnapshotByOid(oid: string): Promise<SealedSnapshot | null>;
   listHistory(): Promise<readonly StoredCommitRecord[]>;
+}
+
+/** 注入给 GitHubStore 的受控私库接口；默认隔离阶段仅使用独立内存测试替身，绝不内置真实网络或 git 传输。 */
+export interface PrivateStore extends ReadOnlyPrivateStore {
   initializeRepository(req: InitRepoRemoteRequest): Promise<PrivateStoreRepoMeta>;
   revokeDeviceWrite(req: RevokeDeviceRemoteRequest): Promise<{ readonly revoked: boolean; readonly credentialId: string }>;
   grantDeviceWrite(req: GrantDeviceRemoteRequest): Promise<{ readonly credentialId: string; readonly ownerEpoch: number }>;
@@ -306,12 +313,13 @@ const SNAPSHOT_ALLOWED_KEYS = [
 const FORBIDDEN_CREDENTIAL_KEY_PATTERN =
   /^(?:devicewrite|deviceauth|writecredential|credentialsecret|writetoken|publishpermit|pat|apikey|accesskey|privatekey|keyref|handleid|githubtoken|bearertoken)/i;
 const FORBIDDEN_CREDENTIAL_VALUE_PATTERN =
-  /(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|baton-dev-secret-[0-9a-f]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/;
+  /(?:gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|baton-dev-secret-[0-9a-f]{16,}|baton-admin-[0-9a-f]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)/;
 
 const CREDENTIAL_BINDINGS = new WeakMap<DeviceWriteCredential, InternalCredentialBinding>();
 const OWNER_PROOF_REGISTRY = new WeakMap<OwnerProof, InternalOwnerProofRecord>();
 const WRITE_PERMIT_REGISTRY = new WeakMap<WritePermit, InternalWritePermitRecord>();
 const VERIFIED_SIMULATED_STORES = new WeakSet<PrivateStore>();
+const SIMULATED_STORE_ADMIN_CREDENTIALS = new WeakMap<PrivateStore, string>();
 
 interface IssuedApprovalRecord {
   readonly action: string;
@@ -880,12 +888,18 @@ export class GitHubStore {
     });
   }
 
-  /** 供同目录控制面（publisher.ts / transfer.ts）读取经隔离门禁校验的底层接口。 */
-  getInjectedStoreForReadOnly(): PrivateStore {
+  /** 仅返回冻结的只读视图，不含任何写方法；绝不通过只读句柄暴露底层可写对象。 */
+  getInjectedStoreForReadOnly(): ReadOnlyPrivateStore {
     if (!this.#store) {
       throw new SyncRepositoryError('remote-unavailable');
     }
-    return this.#store;
+    const raw = this.#store;
+    return Object.freeze({
+      storeKind: raw.storeKind,
+      getRepoMeta: () => raw.getRepoMeta(),
+      readSnapshotByOid: (oid: string) => raw.readSnapshotByOid(oid),
+      listHistory: () => raw.listHistory(),
+    });
   }
 
   getInjectedStoreForIsolatedWrite(): PrivateStore {
@@ -896,7 +910,26 @@ export class GitHubStore {
     if (!this.#store || (!VERIFIED_SIMULATED_STORES.has(this.#store) && !realPublishAllowed)) {
       throw new SyncRepositoryError('real-publish-unverified');
     }
-    return this.#store;
+    const raw = this.#store;
+    const adminCredential = SIMULATED_STORE_ADMIN_CREDENTIALS.get(raw);
+    if (!adminCredential) {
+      return raw;
+    }
+    // 账户级管理凭据只在模块私有登记内由演练模式 GitHubStore 注入，绝不向外暴露原文。
+    return Object.freeze({
+      storeKind: raw.storeKind,
+      getRepoMeta: () => raw.getRepoMeta(),
+      readSnapshotByOid: (oid: string) => raw.readSnapshotByOid(oid),
+      listHistory: () => raw.listHistory(),
+      initializeRepository: (req: InitRepoRemoteRequest) => raw.initializeRepository(req),
+      revokeDeviceWrite: (req: RevokeDeviceRemoteRequest) =>
+        raw.revokeDeviceWrite({ ...req, adminCredential }),
+      grantDeviceWrite: (req: GrantDeviceRemoteRequest) =>
+        raw.grantDeviceWrite({ ...req, adminCredential }),
+      suspendPublishing: (req: SuspendRemoteRequest) =>
+        raw.suspendPublishing({ ...req, adminCredential }),
+      conditionalPublish: (req: ConditionalPublishRemoteRequest) => raw.conditionalPublish(req),
+    });
   }
 
   assertNotOverlappingMagpie(): void {
@@ -1196,16 +1229,25 @@ export function createSimulatedPrivateStore(
     return entry;
   };
 
+  // 每个模拟私库生成独立的账户级管理凭据（不绑定单台设备，旧机丢失仍可经演练模式转移）。
+  const adminCredential = `baton-admin-${randomBytes(24).toString('hex')}`;
+
   if (config.initialOwnerDeviceId) {
     createDeviceEntry(config.initialOwnerDeviceId, 'write', false);
   }
 
   const allSecretsList = (): string[] => {
-    const list: string[] = [];
+    const list: string[] = [adminCredential];
     for (const d of devices.values()) {
       list.push(d.secret, d.credentialId);
     }
     return list;
+  };
+
+  const verifyAdminAuthOnServer = (provided: string | undefined): void => {
+    if (typeof provided !== 'string' || !constantTimeStringEqual(adminCredential, provided)) {
+      throw new SyncRepositoryError('unauthorized-writer');
+    }
   };
 
   const buildMeta = (): PrivateStoreRepoMeta => {
@@ -1311,6 +1353,7 @@ export function createSimulatedPrivateStore(
     async revokeDeviceWrite(
       req: RevokeDeviceRemoteRequest,
     ): Promise<{ readonly revoked: boolean; readonly credentialId: string }> {
+      verifyAdminAuthOnServer(req.adminCredential);
       counts.revoke++;
       if (asyncDelayMs > 0) await sleepMs(asyncDelayMs);
       if (req.repoKey !== repoKey) throw new SyncRepositoryError('invalid-repo-ref');
@@ -1335,6 +1378,7 @@ export function createSimulatedPrivateStore(
     async grantDeviceWrite(
       req: GrantDeviceRemoteRequest,
     ): Promise<{ readonly credentialId: string; readonly ownerEpoch: number }> {
+      verifyAdminAuthOnServer(req.adminCredential);
       counts.grant++;
       if (asyncDelayMs > 0) await sleepMs(asyncDelayMs);
       if (req.repoKey !== repoKey) throw new SyncRepositoryError('invalid-repo-ref');
@@ -1363,6 +1407,7 @@ export function createSimulatedPrivateStore(
     },
 
     async suspendPublishing(req: SuspendRemoteRequest): Promise<PrivateStoreRepoMeta> {
+      verifyAdminAuthOnServer(req.adminCredential);
       counts.suspend++;
       if (req.repoKey !== repoKey) throw new SyncRepositoryError('invalid-repo-ref');
       if (visibility !== 'private') throw new SyncRepositoryError('public-repo-forbidden');
@@ -1478,6 +1523,7 @@ export function createSimulatedPrivateStore(
   };
 
   VERIFIED_SIMULATED_STORES.add(store);
+  SIMULATED_STORE_ADMIN_CREDENTIALS.set(store, adminCredential);
 
   return {
     store,
