@@ -332,6 +332,7 @@ async function createSocketBridge(home: string, socketPath: string): Promise<{
         };
 
         socket.on('error', err => finish(err));
+        rl.on('error', err => finish(err instanceof Error ? err : new Error(String(err))));
         rl.on('close', () => finish(new Error('socket-closed-before-reply')));
         rl.on('line', line => {
           try {

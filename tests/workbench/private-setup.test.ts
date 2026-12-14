@@ -330,30 +330,42 @@ function createSocketBridge(socketPath: string, keyFilePath: string): (payloadBa
       const socket: Socket = connect(socketPath);
       const rl = createInterface({ input: socket });
       let stage: 'challenge' | 'hello-ok' | 'reply' = 'challenge';
+      let settled = false;
 
-      socket.on('error', err => rejectPromise(err));
+      const finish = (err?: Error, reply?: string) => {
+        if (settled) return;
+        settled = true;
+        rl.close();
+        socket.destroy();
+        if (err) rejectPromise(err);
+        else resolvePromise(Buffer.from(reply!, 'utf8').toString('base64'));
+      };
+
+      socket.on('error', err => finish(err));
+      rl.on('error', err => finish(err instanceof Error ? err : new Error(String(err))));
+      rl.on('close', () => finish(new Error('socket-closed-before-reply')));
       rl.on('line', line => {
-        const msg = JSON.parse(line) as Record<string, unknown>;
-        if (stage === 'challenge') {
-          const challenge = String(msg.challenge ?? '');
-          const proof = createHmac('sha256', keyBuf)
-            .update(`baton:${IPC_VERSION}:${challenge}`)
-            .digest('hex');
-          socket.write(`${JSON.stringify({ version: IPC_VERSION, action: 'hello', proof })}\n`);
-          stage = 'hello-ok';
-        } else if (stage === 'hello-ok') {
-          if (msg.ok !== true) {
-            rl.close();
-            socket.end();
-            rejectPromise(new Error('handshake-failed'));
-            return;
+        try {
+          const msg = JSON.parse(line) as Record<string, unknown>;
+          if (stage === 'challenge') {
+            const challenge = String(msg.challenge ?? '');
+            const proof = createHmac('sha256', keyBuf)
+              .update(`baton:${IPC_VERSION}:${challenge}`)
+              .digest('hex');
+            socket.write(`${JSON.stringify({ version: IPC_VERSION, action: 'hello', proof })}\n`);
+            stage = 'hello-ok';
+          } else if (stage === 'hello-ok') {
+            if (msg.ok !== true) {
+              finish(new Error('handshake-failed'));
+              return;
+            }
+            stage = 'reply';
+            socket.write(`${rawReq}\n`);
+          } else {
+            finish(undefined, line);
           }
-          stage = 'reply';
-          socket.write(`${rawReq}\n`);
-        } else {
-          rl.close();
-          socket.end();
-          resolvePromise(Buffer.from(line, 'utf8').toString('base64'));
+        } catch (error) {
+          finish(error instanceof Error ? error : new Error(String(error)));
         }
       });
     });
