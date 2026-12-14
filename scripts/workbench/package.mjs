@@ -7,11 +7,19 @@ import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
-const APP = 'Baton.app';
-const EXECUTABLE = 'Baton';
-const NOTICE_SECTION = /<!-- notice:([a-z-]+) sha256=([0-9a-f]{64}) -->\n~~~~text\n([\s\S]*?)~~~~\n/g;
-const SYSTEM_ENTRY_KEYS = /URLTypes|^SM|LSUIElement|LSBackgroundOnly/;
-const TOOLS = Object.freeze({ codesign: '/usr/bin/codesign', lipo: '/usr/bin/lipo', plutil: '/usr/bin/plutil', trash: '/usr/bin/trash' });
+export const APP = 'Baton.app';
+export const EXECUTABLE = 'Baton';
+export const MANIFEST = 'Baton.app.manifest.json';
+export const NOTICE_SECTION = /<!-- notice:([a-z-]+) sha256=([0-9a-f]{64}) -->\n~~~~text\n([\s\S]*?)~~~~\n/g;
+export const SYSTEM_ENTRY_KEYS = /URLTypes|^SM|LSUIElement|LSBackgroundOnly/;
+export const TOOLS = Object.freeze({
+  codesign: '/usr/bin/codesign',
+  lipo: '/usr/bin/lipo',
+  plutil: '/usr/bin/plutil',
+  spctl: '/usr/sbin/spctl',
+  trash: '/usr/bin/trash',
+});
+const USER_PATH_PATTERN = /\/(?:Users|home)\/[A-Za-z0-9._-]+\//;
 
 function fail(code) {
   throw new Error(code);
@@ -39,7 +47,7 @@ function goEnv(lock) {
 }
 
 // 嵌入的 Node 只核对、不改动：散列、架构与原签名团队都要和版本锁一致，不重新签名。
-async function verifyNode(node, path) {
+export async function verifyNode(node, path) {
   if (await sha256(path) !== node.sha256) fail('node-sha256-mismatch');
   if (run(TOOLS.lipo, ['-archs', path]).trim() !== node.architecture) fail('node-arch-mismatch');
   run(TOOLS.codesign, ['--verify', '--strict', path]);
@@ -48,7 +56,7 @@ async function verifyNode(node, path) {
 }
 
 // 每节许可原文的散列都要与标注一致，且与版本锁登记的组件一一对应。
-function verifyNotices(text, lock) {
+export function verifyNotices(text, lock) {
   const sections = new Map();
   for (const [, id, digest, body] of text.matchAll(NOTICE_SECTION)) {
     if (createHash('sha256').update(body, 'utf8').digest('hex') !== digest) fail(`notice-altered: ${id}`);
@@ -68,9 +76,13 @@ async function stagePlist(root, lock, path) {
   run(TOOLS.plutil, ['-lint', '-s', path]);
   const info = JSON.parse(run(TOOLS.plutil, ['-convert', 'json', '-o', '-', path]));
   const project = JSON.parse(await fs.readFile(join(root, 'package.json'), 'utf8'));
+  const plistRaw = await fs.readFile(path, 'utf8');
+  if (plistRaw.includes(homedir()) || USER_PATH_PATTERN.test(plistRaw) || plistRaw.includes('magpie://')) fail('plist-embeds-sensitive-path');
   if (info.CFBundleIdentifier !== lock.bundleId || info.CFBundleExecutable !== EXECUTABLE
-    || info.LSMinimumSystemVersion !== lock.minimumSystemVersion || info.CFBundleShortVersionString !== project.version) fail('plist-mismatch');
+    || info.LSMinimumSystemVersion !== lock.minimumSystemVersion || info.CFBundleShortVersionString !== project.version
+    || !info.CFBundleVersion) fail('plist-mismatch');
   if (Object.keys(info).some(key => SYSTEM_ENTRY_KEYS.test(key))) fail('plist-claims-system-entry');
+  return project;
 }
 
 // 生产标签构建，离线且只读 go.sum；链接进来的模块必须与版本锁逐条相同，二进制不得带本机用户路径。
@@ -128,10 +140,88 @@ async function replaceBundle(target, staged, lock) {
   await fs.rename(staged, target);
 }
 
+async function writeFingerprintsManifest(outDir, app, lock, project) {
+  const relativeFiles = [
+    'Contents/Info.plist',
+    `Contents/MacOS/${EXECUTABLE}`,
+    `Contents/${lock.node.bundlePath}`,
+    'Contents/Resources/NOTICE.md',
+    'Contents/Resources/runtime.lock.json',
+    'Contents/Resources/service/package.json',
+    ...[...lock.service.files].sort().map(file => `Contents/Resources/service/${file}`),
+    ...lock.npmPackages.flatMap(pkg => [
+      `Contents/Resources/service/node_modules/${pkg.name}/package.json`,
+      `Contents/Resources/service/node_modules/${pkg.name}/LICENSE`,
+    ]),
+  ];
+  /** @type {Record<string, { sha256: string, bytes: number }>} */
+  const artifacts = {};
+  for (const rel of relativeFiles) {
+    const raw = await fs.readFile(join(app, rel));
+    artifacts[rel] = {
+      sha256: createHash('sha256').update(raw).digest('hex'),
+      bytes: raw.length,
+    };
+  }
+  const fingerprints = {
+    schemaVersion: 1,
+    kind: lock.distribution.kind,
+    distributable: false,
+    bundleId: lock.bundleId,
+    version: project.version,
+    architecture: lock.architecture,
+    minimumSystemVersion: lock.minimumSystemVersion,
+    buildInputs: {
+      goVersion: lock.go.version,
+      goBuildTags: ['production'],
+      trimpath: true,
+      buildvcs: false,
+      goModules: lock.goModules.map(({ path, version, sum }) => ({ path, version, sum })),
+      node: {
+        version: lock.node.version,
+        architecture: lock.node.architecture,
+        sha256: lock.node.sha256,
+        teamIdentifier: lock.node.signature.teamIdentifier,
+        authority: lock.node.signature.authority,
+        bundlePath: lock.node.bundlePath,
+      },
+      npmPackages: lock.npmPackages.map(({ name, version, license }) => ({
+        name,
+        version,
+        licenseSpdx: license.spdx,
+        licenseSha256: license.sha256,
+      })),
+      serviceFiles: [...lock.service.files].sort(),
+    },
+    artifacts,
+    signatures: {
+      nestedNode: {
+        path: `Contents/${lock.node.bundlePath}`,
+        verified: true,
+        teamIdentifier: lock.node.signature.teamIdentifier,
+        authority: lock.node.signature.authority,
+      },
+      appDeveloperIdSigned: false,
+      hardenedRuntime: false,
+      notarized: false,
+      stapled: false,
+    },
+  };
+  const serialized = `${JSON.stringify(fingerprints, null, 2)}\n`;
+  if (serialized.includes(homedir()) || USER_PATH_PATTERN.test(serialized) || serialized.includes('magpie://')) {
+    fail('manifest-embeds-sensitive-path');
+  }
+  const manifest = join(outDir, MANIFEST);
+  const tmp = join(outDir, `.${MANIFEST}.${process.pid}.tmp`);
+  await fs.writeFile(tmp, serialized, 'utf8');
+  await fs.rename(tmp, manifest);
+  return { manifest, fingerprints };
+}
+
 /**
- * 生成 `<outDir>/Baton.app`：主程序、包内 Node、服务资源、声明与版本锁都按固定布局放置。
+ * 生成 `<outDir>/Baton.app` 与同级指纹清单 `Baton.app.manifest.json`：主程序、包内 Node、服务资源、声明与版本锁都按固定布局放置。
  * @param {{ root?: string, outDir?: string }} [options]
- * @returns {Promise<{ app: string, executable: string, node: string, entry: string, distributable: false }>}
+ * @returns {Promise<{ app: string, executable: string, node: string, entry: string, manifest: string, fingerprints: Record<string, any>, distributable: false }>}
  */
 export async function packageLocal({ root = ROOT, outDir = join(root, 'build', 'workbench') } = {}) {
   if (process.platform !== 'darwin' || process.arch !== 'arm64') fail('package-requires-darwin-arm64');
@@ -148,7 +238,7 @@ export async function packageLocal({ root = ROOT, outDir = join(root, 'build', '
   const service = dirname(join(contents, lock.service.bundlePath));
   for (const dir of [dirname(executable), dirname(node), service]) await fs.mkdir(dir, { recursive: true });
 
-  await stagePlist(root, lock, join(contents, 'Info.plist'));
+  const project = await stagePlist(root, lock, join(contents, 'Info.plist'));
   await buildExecutable(root, lock, goEnv(lock), executable);
   await fs.copyFile(lock.node.source, node, constants.COPYFILE_FICLONE);
   await fs.chmod(node, 0o755);
@@ -160,12 +250,15 @@ export async function packageLocal({ root = ROOT, outDir = join(root, 'build', '
   const app = join(outDir, APP);
   await replaceBundle(app, join(staging, APP), lock);
   await fs.rmdir(staging);
+  const { manifest, fingerprints } = await writeFingerprintsManifest(outDir, app, lock, project);
   const final = join(app, 'Contents');
   return {
     app,
     executable: join(final, 'MacOS', EXECUTABLE),
     node: join(final, lock.node.bundlePath),
     entry: join(final, lock.service.bundlePath),
+    manifest,
+    fingerprints,
     distributable: false,
   };
 }
