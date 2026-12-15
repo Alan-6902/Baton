@@ -9,7 +9,7 @@
 // 隔离约定：
 //   - 全部临时产物收在 TMPDIR 下同一个临时根目录，并在测试结束时统一清理，不写入也不残留到用户真实 ~/.Trash。
 //   - 调用 deploy/deploy.sh 时注入带 .Trash 的沙箱 HOME（只读透传 GOMODCACHE），使脚本废纸篓动作全部落入沙箱。
-import { execFileSync, spawn, spawnSync, type SpawnSyncReturns } from 'node:child_process';
+import { execFileSync, spawn, spawnSync, type ChildProcess, type SpawnSyncReturns } from 'node:child_process';
 import { constants, promises as fs } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
@@ -24,6 +24,8 @@ const REAL_HOME = homedir();
 const BASE_TMP = (process.env.TMPDIR?.trim() || '/tmp').replace(/\/+$/, '') || '/tmp';
 const RUN_E2E = process.env.BATON_DEPLOY_E2E === '1';
 const BUNDLE_ID = 'local.baton.workbench';
+// 复用打包使用的独立 Node；运行 Vitest 的 Homebrew Node 移动后可能找不到 libnode。
+const BUNDLE_NODE = '/usr/local/bin/node';
 const REAL_GOMODCACHE = (() => {
   try {
     return execFileSync('go', ['env', 'GOMODCACHE'], {
@@ -90,6 +92,41 @@ async function createFakeValidBatonBundle(targetDir: string, markerText = 'old-m
   await fs.writeFile(join(helpersDir, 'node'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   await fs.writeFile(join(appDir, 'Contents', 'marker.txt'), markerText, 'utf8');
   return appDir;
+}
+
+// 真正启动沙箱中的独立二进制，验证进程身份、信号及退出顺序，不接触在用的 Baton。
+async function startTestProcess(executable: string, entry: string, log: string, role: string, extraArgs: string[] = []) {
+  await fs.mkdir(resolve(entry, '..'), { recursive: true });
+  await fs.writeFile(entry, `
+    const fs = require('node:fs');
+    process.on('SIGTERM', () => {
+      fs.appendFileSync(process.env.TEST_QUIT_LOG, process.env.TEST_ROLE + '\\n');
+      if (process.env.TEST_ROLE !== 'busy') process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 30000);
+    console.log('ready');
+  `);
+  const child = spawn(executable, [entry, ...extraArgs], {
+    env: buildSandboxEnv({ TEST_QUIT_LOG: log, TEST_ROLE: role }), stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  await new Promise<void>((ready, reject) => {
+    child.once('error', reject);
+    child.once('exit', code => reject(new Error(`测试进程提前退出：${code}`)));
+    child.stdout.once('data', () => ready());
+  });
+  return child;
+}
+
+// 仅替代耗时的构建与新包校验，旧包身份、部署锁、进程退出、安装和清理走真实脚本。
+async function deployPreparedBundle(targetDir: string) {
+  const prepared = await createFakeValidBatonBundle(await makeCaseDir('prepared-'), 'new-version');
+  return spawnSync('/bin/bash', ['-c', `
+    source "$1"
+    prepared="$2"
+    build_isolated_bundle() { BUILT_APP="$prepared"; }
+    verify_built_bundle() { NEW_APP_VERSION=test; log_info '测试新包校验完成'; }
+    main --target-dir "$3"
+  `, '--', DEPLOY_SCRIPT, prepared, targetDir], { env: buildSandboxEnv(), encoding: 'utf8', timeout: 20000 });
 }
 
 async function createLightweightRepoCopy(prefix: string) {
@@ -293,7 +330,78 @@ describe('deploy/deploy.sh 安全护栏、并发锁、故障与回退保护（�
     expect(res.stderr).toContain('不会自动提权');
   });
 
-  it('应用主程序或包内后台服务运行中仅提示手动退出，绝不强退也不替换旧包', async () => {
+  it.each([true, false])('新包就绪后自动退出目标 Baton 再更新，不误停仅参数带路径的进程（主程序在运行：%s）', async withMain => {
+    const target = await makeCaseDir('running app-');
+    const app = await createFakeValidBatonBundle(target);
+    const main = join(app, 'Contents', 'MacOS', 'Baton');
+    const node = join(app, 'Contents', 'Helpers', 'node');
+    const entry = join(app, 'Contents', 'Resources', 'service', 'service.js');
+    const log = join(target, 'quit.log');
+    const children: ChildProcess[] = [];
+    try {
+      if (withMain) {
+        await fs.copyFile(BUNDLE_NODE, main);
+        children.push(await startTestProcess(main, join(target, 'main.cjs'), log, 'main'));
+      }
+      await fs.copyFile(BUNDLE_NODE, node);
+      children.push(await startTestProcess(node, entry, log, 'service', [join(target, 'Application Support'), '--bootstrap-fd3']));
+      const other = await startTestProcess(process.execPath, join(target, 'other.cjs'), log, 'other', [main, entry]);
+      children.push(other);
+
+      const result = await deployPreparedBundle(target);
+      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+      expect(result.stdout).toMatch(/测试新包校验完成[\s\S]+请求退出[\s\S]+更新完成/);
+      expect(await fs.readFile(log, 'utf8')).toBe(withMain ? 'main\nservice\n' : 'service\n');
+      expect(() => process.kill(other.pid!, 0)).not.toThrow();
+      expect(await fs.readFile(join(app, 'Contents', 'marker.txt'), 'utf8')).toBe('new-version');
+    } finally {
+      for (const child of children) child.kill('SIGINT');
+    }
+  }, 25000);
+
+  it('目标服务拒绝退出时只请求一次，超时中止且保留旧包', async () => {
+    const target = await makeCaseDir('busy-');
+    const app = await createFakeValidBatonBundle(target);
+    const node = join(app, 'Contents', 'Helpers', 'node');
+    const entry = join(app, 'Contents', 'Resources', 'service', 'service.js');
+    const log = join(target, 'quit.log');
+    await fs.copyFile(BUNDLE_NODE, node);
+    const service = await startTestProcess(node, entry, log, 'busy', [target, '--bootstrap-fd3']);
+    try {
+      const result = await deployPreparedBundle(target);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('退出超时');
+      expect(await fs.readFile(log, 'utf8')).toBe('busy\n');
+      expect(() => process.kill(service.pid!, 0)).not.toThrow();
+      expect(await fs.readFile(join(app, 'Contents', 'marker.txt'), 'utf8')).toBe('old-marker');
+      expect((await fs.readdir(target)).filter(name => name.includes('.deploy-'))).toEqual([]);
+    } finally {
+      service.kill('SIGINT');
+    }
+  }, 25000);
+
+  it('包内 Node 正执行其他脚本时不向它发信号，即便参数包含服务入口', async () => {
+    const target = await makeCaseDir('other-script-');
+    const app = await createFakeValidBatonBundle(target);
+    const node = join(app, 'Contents', 'Helpers', 'node');
+    const log = join(target, 'quit.log');
+    await fs.copyFile(BUNDLE_NODE, node);
+    const other = await startTestProcess(node, join(target, 'other.cjs'), log, 'other', [
+      join(app, 'Contents', 'Resources', 'service', 'service.js'), '--bootstrap-fd3',
+    ]);
+    try {
+      const result = await deployPreparedBundle(target);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('无法确认身份或归属');
+      await expect(fs.lstat(log)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(() => process.kill(other.pid!, 0)).not.toThrow();
+      expect(await fs.readFile(join(app, 'Contents', 'marker.txt'), 'utf8')).toBe('old-marker');
+    } finally {
+      other.kill('SIGINT');
+    }
+  }, 15000);
+
+  it('包外解释器执行目标脚本时拒绝误停且不替换旧包', async () => {
     const runningTarget = await makeCaseDir('guard-running-');
     const appDir = await createFakeValidBatonBundle(runningTarget, 'running-old-version');
     const fakeExec = join(appDir, 'Contents', 'MacOS', 'Baton');
@@ -328,7 +436,7 @@ describe('deploy/deploy.sh 安全护栏、并发锁、故障与回退保护（�
     await fs.mkdir(serviceDir, { recursive: true });
     const fakeServiceScript = join(serviceDir, 'service.js');
     await fs.writeFile(fakeServiceScript, 'setTimeout(() => {}, 30000);\n', 'utf8');
-    const serviceProc = spawn('/usr/local/bin/node', [fakeServiceScript], { stdio: 'ignore' });
+    const serviceProc = spawn(BUNDLE_NODE, [fakeServiceScript], { stdio: 'ignore' });
     try {
       expect(serviceProc.pid).toBeTruthy();
       await new Promise(resolveDelay => setTimeout(resolveDelay, 150));
@@ -533,11 +641,30 @@ describe.runIf(RUN_E2E)('deploy/deploy.sh 重型离线 E2E（需设置 BATON_DEP
     const symlinkScript = join(linkDir, 'run-baton-deploy.sh');
     await fs.symlink(DEPLOY_SCRIPT, symlinkScript);
 
-    const second = runDeploy(symlinkScript, [`--target-dir=${targetDir}`], {
-      cwd: linkDir,
-      env: pollutedEnv,
-    });
-    expect(second.status, `${second.stdout}\n${second.stderr}`).toBe(0);
+    // 模拟窗口已关闭、包内服务独立存活。只等启动管道就绪，不打印或持久化管道内容。
+    const serviceHome = join(suiteRoot, 'svc');
+    const socketPath = join(serviceHome, 'workbench.sock');
+    const service = spawn(join(installedApp, 'Contents', 'Helpers', 'node'), [
+      join(installedApp, 'Contents', 'Resources', 'service', 'service.js'), serviceHome, '--bootstrap-fd3',
+    ], { env: buildSandboxEnv(), stdio: ['ignore', 'ignore', 'inherit', 'pipe'] });
+    let second: SpawnSyncReturns<string>;
+    try {
+      await new Promise<void>((ready, reject) => {
+        service.once('error', reject);
+        service.once('exit', code => reject(new Error(`包内服务提前退出：${code}`)));
+        service.stdio[3]!.once('data', () => ready());
+      });
+      expect((await fs.lstat(socketPath)).isSocket()).toBe(true);
+      second = runDeploy(symlinkScript, [`--target-dir=${targetDir}`], {
+        cwd: linkDir,
+        env: pollutedEnv,
+      });
+      expect(second.status, `${second.stdout}\n${second.stderr}`).toBe(0);
+      expect(second.stdout).toContain(`请求退出 Baton 后台服务（PID ${service.pid}）`);
+      await expect(fs.lstat(socketPath)).rejects.toMatchObject({ code: 'ENOENT' });
+    } finally {
+      if (service.exitCode === null && service.signalCode === null) service.kill('SIGINT');
+    }
     expect(second.stdout).toContain('更新完成');
     expect(second.stdout).toContain('旧版 Baton.app');
     expect(second.stdout).toContain('废纸篓清理去向');

@@ -7,7 +7,7 @@
 #      调用现有打包器 scripts/workbench/package.mjs 在独占隔离目录重新构建 Baton.app。
 #   3. 先对新包执行完整离线只读校验，确认结构、版本、依赖锁、许可与路径隔离无误后再安装。
 #   4. 默认安装到 /Applications/Baton.app，也支持通过 --target-dir 指定受控安装目录。
-#   5. 安全护栏：拒绝软链、错身份旧包与不安全路径；并发目录加锁防互踩；应用运行中仅提示退出、不强退；
+#   5. 安全护栏：拒绝软链、错身份旧包与不安全路径；并发目录加锁防互踩；新包就绪后请求目标应用和后台服务退出；
 #      无目录写权限仅提示用户、不自动提权；替换失败自动保留或回退旧版，替换成功将旧版移入废纸篓。
 #   6. 无论成功、失败或被信号中断，仅将本次生成的中间产物移入废纸篓（不使用 rm），不改动已有 build/、dist/ 与缓存，
 #      并明确报告所有移入废纸篓的去向。
@@ -29,6 +29,7 @@ readonly TOOL_TRASH="/usr/bin/trash"
 readonly TOOL_PERL="/usr/bin/perl"
 readonly TOOL_MKTEMP="/usr/bin/mktemp"
 readonly TOOL_PS="/bin/ps"
+readonly TOOL_LSOF="/usr/sbin/lsof"
 readonly TOOL_ENV="/usr/bin/env"
 readonly TOOL_STAT="/usr/bin/stat"
 readonly TOOL_CP="/bin/cp"
@@ -83,7 +84,8 @@ usage() {
   - 不传参数时默认安装到 /Applications/Baton.app。
   - 使用 --target-dir <目录> 可安装到指定的已存在目录（目标为 <目录>/Baton.app），便于离线验证。
   - 每次都会在独占临时目录中按当前本地最新源码重新打包，不复用旧包，不动仓库已有 build/ 与 dist/。
-  - 安装前会验证新包完整性并检查旧包身份与运行状态；不启动 App、不签名、不提权、不强退应用。
+  - 新包校验并暂存后，自动请求当前用户在目标位置运行的 Baton 主程序和后台服务依次退出。
+  - 身份无法确认或退出超时则中止更新，保留旧包；不强退、不自动启动 App、不签名、不提权。
   - 结束或中断时仅将本次生成的中间产物（以及被成功替换的旧版）移入废纸篓，并输出去向。
 EOF
 }
@@ -568,6 +570,7 @@ check_prerequisites() {
     "$TOOL_PERL"
     "$TOOL_MKTEMP"
     "$TOOL_PS"
+    "$TOOL_LSOF"
     "$TOOL_ENV"
     "$TOOL_STAT"
     "$TOOL_CP"
@@ -786,62 +789,102 @@ verify_existing_target() {
   EXISTING_APP_VERSION="$inspect_out"
 }
 
-# 只读检测目标安装位置的应用主程序或包内常驻服务是否正在运行；发现时仅提示退出，绝不强退
-ensure_app_not_running() {
-  if [ ! -d "$TARGET_APP" ] || [ -L "$TARGET_APP" ]; then
+# 构建前只检查；新包就绪后才请求退出。窗口退出不等于独立的 Node 服务已退出。
+check_app_processes() {
+  local phase="$1"
+  if [ "$HAS_EXISTING_APP" -ne 1 ]; then
     return 0
   fi
 
-  local running_out=""
-  local rc=0
-  running_out="$(run_clean_node -e '
+  run_clean_node -e '
     const { spawnSync } = require("node:child_process");
-    const psBin = process.argv[1];
-    const targetApp = process.argv[2];
-    const targetAppReal = process.argv[3];
-    const shellPid = Number(process.argv[4]);
-    const res = spawnSync(psBin, ["-axo", "pid=,command="], { encoding: "utf8" });
-    if (res.status !== 0) {
-      console.error("无法检测进程状态：" + (res.stderr || res.status));
-      process.exit(2);
-    }
-    const prefixes = new Set([
-      targetApp + "/Contents/",
-      targetAppReal + "/Contents/",
-    ]);
-    if (targetAppReal.startsWith("/System/Volumes/Data/")) {
-      prefixes.add(targetAppReal.slice("/System/Volumes/Data".length) + "/Contents/");
-    }
-    const hits = [];
-    for (const rawLine of (res.stdout || "").split("\n")) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      const match = line.match(/^(\d+)\s+(.+)$/);
-      if (!match) continue;
-      const pid = Number(match[1]);
-      const cmd = match[2];
-      if (pid === process.pid || pid === shellPid) continue;
-      for (const prefix of prefixes) {
-        if (cmd.includes(prefix)) {
-          hits.push(`PID ${pid}: ${cmd}`);
-          break;
-        }
-      }
-    }
-    if (hits.length > 0) {
-      console.log(hits.join("\n"));
-      process.exit(3);
-    }
-  ' "$TOOL_PS" "$TARGET_APP" "$TARGET_APP_REAL" "$$" 2>&1)" || rc=$?
+    const { realpathSync } = require("node:fs");
+    const { setTimeout: delay } = require("node:timers/promises");
+    const [ps, lsof, app, realApp, name, phase] = process.argv.slice(1);
+    const timeoutMs = 5000;
+    const pollMs = 150;
+    const roots = new Set([app, realApp, realApp.replace(/^\/System\/Volumes\/Data\//, "/")]);
+    const paths = suffix => Array.from(roots, root => `${root}/Contents/${suffix}`);
+    const mains = paths(`MacOS/${name}`);
+    const helpers = paths("Helpers/node");
+    const entries = paths("Resources/service/service.js");
+    const startsWithPath = (cmd, list) => list.some(path => cmd === path || cmd.startsWith(path + " "));
 
-  if [ "$rc" -eq 3 ]; then
-    log_error "检测到目标位置的 Baton 正在运行，请先手动退出应用后再重新部署（本脚本不会强制结束进程）："
-    printf '%s\n' "$running_out" >&2
-    log_error "提示：若桌面窗口已关闭但包内后台服务仍在运行，请先手动结束上述服务进程后再执行。"
-    exit 1
-  elif [ "$rc" -ne 0 ]; then
-    die "检测 Baton 运行状态失败：${running_out}"
-  fi
+    // macOS 会截短非末列的 comm；单独取完整可执行路径，不用参数中出现的路径决定停谁。
+    function table(column) {
+      const res = spawnSync(ps, ["-axww", "-o", `pid=,uid=,stat=,${column}=`], {
+        encoding: "utf8", maxBuffer: 16 * 1024 * 1024, timeout: 3000,
+      });
+      if (res.status !== 0 || !res.stdout) throw new Error("无法检测进程状态");
+      const rows = new Map();
+      for (const line of res.stdout.split("\n")) {
+        const m = line.match(/^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.+)$/);
+        if (m && !m[3].startsWith("Z")) rows.set(Number(m[1]), { uid: Number(m[2]), value: m[4] });
+      }
+      // 连检查器本身都未读到时，不把异常输出当成目标已经退出。
+      if (!rows.has(process.pid)) throw new Error("无法确认进程表完整性，已中止更新。");
+      return rows;
+    }
+
+    function running() {
+      const args = table("command");
+      const hits = [];
+      for (const [pid, { uid, value: exe }] of table("comm")) {
+        const cmd = args.get(pid)?.value || "";
+        const main = mains.includes(exe);
+        const helper = helpers.includes(exe);
+        if (!main && !helper) {
+          // 用外部解释器直接执行旧包入口时，保留原来的拒绝覆盖保护，不给解释器发信号。
+          const script = cmd.match(/^(?:\S*\/)?(?:sh|bash|zsh|node) (.+)$/)?.[1];
+          const viaInterpreter = script && (startsWithPath(script, mains) || startsWithPath(script, entries));
+          if (!viaInterpreter && !startsWithPath(cmd, mains) && !startsWithPath(cmd, helpers)) continue;
+        }
+        const service = helper && helpers.some(bin =>
+          cmd.startsWith(bin + " ") && startsWithPath(cmd.slice(bin.length + 1), entries));
+        if (pid <= 1 || uid !== process.getuid() || args.get(pid)?.uid !== uid || !(main || service)) {
+          throw new Error(`目标位置有进程正在运行，但无法确认身份或归属（PID ${pid}），不会强制结束进程。`);
+        }
+        hits.push({ pid, exe, main });
+      }
+      return hits;
+    }
+
+    async function quit() {
+      let active = running();
+      if (phase !== "quit" || !active.length) return;
+      for (const main of [true, false]) {
+        const label = main ? "主程序" : "后台服务";
+        const group = active.filter(p => p.main === main);
+        if (!group.length) continue;
+        for (const { pid, exe } of group) {
+          // 核对实际映射的二进制，拒绝软链越界，并在发信号前复查，避免误停同名或已换身份的进程。
+          const mapped = spawnSync(lsof, ["-nP", "-a", "-p", String(pid), "-d", "txt", "-Fp", exe], {
+            encoding: "utf8", timeout: 3000,
+          });
+          if (!running().some(p => p.pid === pid && p.exe === exe)) continue;
+          const matchesFile = mapped.status === 0 && mapped.stdout.split("\n").includes(`p${pid}`);
+          const inBundle = (main ? mains : helpers).includes(realpathSync(exe)) &&
+            (main || entries.includes(realpathSync(entries[0])));
+          if (!matchesFile || !inBundle) {
+            throw new Error(`无法核实 Baton ${label}的可执行文件（PID ${pid}），已中止更新。`);
+          }
+          console.log(`[Baton 部署] 请求退出 Baton ${label}（PID ${pid}）……`);
+          try { process.kill(pid, "SIGTERM"); }
+          catch (err) { if (err.code !== "ESRCH") throw err; }
+        }
+        const deadline = performance.now() + timeoutMs;
+        do {
+          active = running();
+          if (!active.some(p => p.main === main)) break;
+          if (performance.now() >= deadline) throw new Error(`Baton ${label}退出超时，保留旧版，不强制结束进程。`);
+          await delay(pollMs);
+        } while (true);
+      }
+      if (active.length) throw new Error("等待期间 Baton 已重新启动，已中止更新。");
+      console.log("[Baton 部署] 已确认目标程序和后台服务均已退出。");
+    }
+    quit().catch(err => { console.error(`[Baton 部署][错误] ${err.message}`); process.exitCode = 1; });
+  ' "$TOOL_PS" "$TOOL_LSOF" "$TARGET_APP" "$TARGET_APP_REAL" "$EXECUTABLE_NAME" "$phase" || exit 1
 }
 
 build_isolated_bundle() {
@@ -1093,10 +1136,6 @@ atomic_install_bundle() {
 }
 
 stage_and_install_bundle() {
-  # 安装前复核目标身份与运行状态，防止构建期间状态变化
-  verify_existing_target
-  ensure_app_not_running
-
   INSTALL_STAGING="${TARGET_DIR}/.${APP_NAME}.deploy-new.${RUN_TOKEN}"
   BACKUP_APP="${TARGET_DIR}/.${APP_NAME}.deploy-old.${RUN_TOKEN}"
 
@@ -1122,6 +1161,10 @@ stage_and_install_bundle() {
     fi
   fi
 
+  # 只在新包已准备好替换时退出旧版，构建、校验或暂存失败均不打扰在用的应用。
+  verify_existing_target
+  check_app_processes quit
+  verify_existing_target
   if ! atomic_install_bundle "$INSTALL_STAGING" "$TARGET_APP" "$BACKUP_APP" "$HAS_EXISTING_APP" "$LOCK_BUNDLE_ID"; then
     # atomic_install_bundle 内部已处理旧版回退；残留的 INSTALL_STAGING 交由 cleanup 移入废纸篓
     if [ -e "$TARGET_APP" ] && [ ! -e "$BACKUP_APP" ]; then
@@ -1193,7 +1236,7 @@ main() {
   check_prerequisites
   acquire_target_lock
   verify_existing_target
-  ensure_app_not_running
+  check_app_processes inspect
 
   build_isolated_bundle
   verify_built_bundle
