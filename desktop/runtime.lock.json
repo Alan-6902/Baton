@@ -38,7 +38,11 @@
       "app.icon.state",
       "app.icon.select",
       "app.icon.upload",
-      "app.icon.reset"
+      "app.icon.reset",
+      "workspace.add",
+      "workspace.remove",
+      "workspace.orca.preview",
+      "workspace.orca.import"
     ],
     "bridgeMethod": "main.Bridge.Call"
   },
@@ -62,7 +66,7 @@
   },
   "service": {
     "source": "src/workbench/service.ts",
-    "files": ["contracts.js", "ipc.js", "service.js", "storage.js"],
+    "files": ["contracts.js", "ipc.js", "service.js", "storage.js", "workspaces.js"],
     "bundlePath": "Resources/service/service.js"
   },
   "go": {

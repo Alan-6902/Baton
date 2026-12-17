@@ -79,29 +79,142 @@ export function renderSetup(container, state, handlers) {
   });
 
   if (stepIndex === 1) {
+    const busyWorkspaceAdd = state.isBusy('workspace.add');
+    const busyOrcaPreview = state.isBusy('workspace.orca.preview');
+    const busyOrcaImport = state.isBusy('workspace.orca.import');
+    const workspaceActionsDisabled = isOffline || isDemo || busyWorkspaceAdd || busyOrcaPreview || busyOrcaImport;
+    const capabilities = Array.isArray(snapshot.capabilities) ? snapshot.capabilities : null;
+    const checkCapabilityUnavailable = Boolean(!isDemo && capabilities && capabilities.length > 0 && !capabilities.includes('project.check'));
+
+    const workspaceEntryBar = el(doc, 'div', { className: 'action-row', role: 'group', 'aria-label': '工作区入口操作' }, [
+      el(doc, 'button', {
+        type: 'button',
+        className: 'btn btn-primary',
+        'data-action': 'workspace.add',
+        disabled: workspaceActionsDisabled,
+        'aria-busy': busyWorkspaceAdd ? 'true' : undefined,
+        onClick: () => handlers.addWorkspace(),
+      }, [busyWorkspaceAdd ? '正在选择目录…' : '添加工作区']),
+      el(doc, 'button', {
+        type: 'button',
+        className: 'btn btn-secondary',
+        'data-action': 'workspace.orca.preview',
+        disabled: workspaceActionsDisabled,
+        'aria-busy': busyOrcaPreview ? 'true' : undefined,
+        onClick: () => handlers.previewOrcaWorkspaces(),
+      }, [busyOrcaPreview ? '正在读取 Orca…' : '从 Orca 同步']),
+      snapshot.projects.length === 0
+        ? el(doc, 'p', {
+            className: 'action-hint',
+            text: isDemo
+              ? '隔离演练模式不读写真实工作区，请退出演练后添加或从 Orca 同步工作区。'
+              : '还没有工作区：点击「添加工作区」选择本机 Git 仓库，或点击「从 Orca 同步」导入。',
+          })
+        : null,
+    ]);
+
     const projectSelector = snapshot.projects.length > 0
       ? el(doc, 'div', { className: 'inline-group', role: 'group', 'aria-label': '选择已授权工作区' }, [
           el(doc, 'span', { className: 'field-label', text: '当前工作区：' }),
           ...snapshot.projects.map((/** @type {any} */ proj) => {
             const active = proj.projectId === snapshot.project.projectId
               && proj.rootBindingId === snapshot.project.rootBindingId;
-            return el(doc, 'button', {
-              type: 'button',
-              className: active ? 'chip chip-active' : 'chip',
-              'data-select-project': proj.projectId,
-              'data-root-binding': proj.rootBindingId,
-              'aria-pressed': active ? 'true' : 'false',
-              onClick: () => handlers.selectProject(proj),
-            }, [proj.label]);
+            const sourceText = proj.source === 'orca' ? 'Orca' : (proj.source === 'manual' ? '手动' : '');
+            const metaText = [sourceText, proj.location].filter(Boolean).join(' · ');
+            return el(doc, 'div', { className: 'inline-group', 'data-workspace-item': proj.projectId }, [
+              el(doc, 'button', {
+                type: 'button',
+                className: active ? 'chip chip-active' : 'chip',
+                'data-select-project': proj.projectId,
+                'data-root-binding': proj.rootBindingId,
+                'aria-pressed': active ? 'true' : 'false',
+                onClick: () => handlers.selectProject(proj),
+              }, [proj.label]),
+              metaText ? el(doc, 'span', { className: 'muted small mono', text: metaText }) : null,
+              !isDemo
+                ? el(doc, 'button', {
+                    type: 'button',
+                    className: 'btn btn-ghost',
+                    'data-action': 'workspace.remove',
+                    'data-remove-project': proj.projectId,
+                    'data-remove-binding': proj.rootBindingId,
+                    disabled: isOffline || busyWorkspaceAdd || busyOrcaImport,
+                    onClick: () => handlers.removeWorkspace(proj),
+                  }, ['移除'])
+                : null,
+            ]);
           }),
         ])
-      : el(doc, 'p', { className: 'muted', text: '尚未绑定已授权项目，当前仅展示通用准备说明（已阻止拿占位符向服务发起请求）。' });
+      : null;
+
+    const orcaPreview = !isDemo ? state.orcaSyncPreview : null;
+    const orcaPreviewBox = orcaPreview
+      ? el(doc, 'div', { className: 'confirm-box', 'data-orca-preview': 'true' }, [
+          el(doc, 'h3', { text: 'Orca 工作区同步预览' }),
+          el(doc, 'p', { className: 'muted', text: orcaPreview.notice }),
+          orcaPreview.orcaState === 'ready' && orcaPreview.candidates.length > 0
+            ? el(doc, 'div', { className: 'guide-list', 'data-orca-candidates': 'true' }, orcaPreview.candidates.map((/** @type {any} */ item) => {
+                if (item.status === 'new') {
+                  const checked = state.orcaSelectedAddIds.has(item.candidateId);
+                  return el(doc, 'label', { className: 'checkbox-row', 'data-orca-status': 'new' }, [
+                    el(doc, 'input', {
+                      type: 'checkbox',
+                      'data-orca-add': item.candidateId,
+                      checked,
+                      disabled: busyOrcaImport,
+                      onChange: () => handlers.toggleOrcaAddCandidate(item.candidateId),
+                    }),
+                    el(doc, 'span', { text: `[新增] ${item.label}（${item.location}）` }),
+                  ]);
+                }
+                if (item.status === 'missing') {
+                  const checked = state.orcaSelectedRemoveIds.has(item.candidateId);
+                  return el(doc, 'label', { className: 'checkbox-row', 'data-orca-status': 'missing' }, [
+                    el(doc, 'input', {
+                      type: 'checkbox',
+                      'data-orca-remove': item.candidateId,
+                      checked,
+                      disabled: busyOrcaImport,
+                      onChange: () => handlers.toggleOrcaRemoveCandidate(item.candidateId),
+                    }),
+                    el(doc, 'span', { text: `[已失效，勾选后从 Baton 移除] ${item.label}（${item.location}）` }),
+                  ]);
+                }
+                return el(doc, 'p', {
+                  className: 'muted small',
+                  'data-orca-status': 'existing',
+                  text: `[已存在] ${item.label}（${item.location}）`,
+                });
+              }))
+            : null,
+          el(doc, 'div', { className: 'action-row' }, [
+            orcaPreview.orcaState === 'ready'
+              ? el(doc, 'button', {
+                  type: 'button',
+                  className: 'btn btn-primary',
+                  'data-action': 'workspace.orca.import',
+                  disabled: busyOrcaImport || (state.orcaSelectedAddIds.size === 0 && state.orcaSelectedRemoveIds.size === 0),
+                  onClick: () => handlers.importOrcaWorkspaces(),
+                }, [busyOrcaImport ? '正在同步…' : '确认同步'])
+              : null,
+            el(doc, 'button', {
+              type: 'button',
+              className: 'btn btn-ghost',
+              'data-action': 'workspace.orca.dismiss',
+              disabled: busyOrcaImport,
+              onClick: () => handlers.dismissOrcaPreview(),
+            }, ['关闭预览']),
+          ]),
+        ])
+      : null;
 
     const checkReason = isOffline
       ? '本机任务服务未连接，已阻止环境检查；其他离线预览不受影响。'
       : (!isDemo && !hasAuth
-          ? '当前未绑定已授权工作区，已禁用环境检查，防止使用占位符越权请求。'
-          : (isDemo ? '演练模式仅刷新合成样例状态，绝不触碰真实项目或本机命令。' : '点击后按当前受控项目绑定只读核对工具与图谱状态，不自动安装。'));
+          ? '请先在上方添加或从 Orca 同步工作区后再执行环境检查。'
+          : (checkCapabilityUnavailable
+              ? '环境检查在当前版本尚未接入。'
+              : (isDemo ? '演练模式仅刷新合成样例状态，绝不触碰真实项目或本机命令。' : '点击后按当前受控项目绑定只读核对工具与图谱状态，不自动安装。')));
 
     const checkRow = el(doc, 'div', { className: 'action-row' }, [
       el(doc, 'button', {
@@ -146,7 +259,9 @@ export function renderSetup(container, state, handlers) {
       ]);
     }));
 
-    stepBody.appendChild(projectSelector);
+    stepBody.appendChild(workspaceEntryBar);
+    if (projectSelector) stepBody.appendChild(projectSelector);
+    if (orcaPreviewBox) stepBody.appendChild(orcaPreviewBox);
     stepBody.appendChild(checkRow);
     stepBody.appendChild(summaryMeta);
     stepBody.appendChild(toolList);

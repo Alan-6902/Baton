@@ -115,7 +115,7 @@ describe('separateApp', () => {
     expect((await fs.readdir(join(contents, 'Resources'))).sort()).toEqual(['AppIcon.icns', 'NOTICE.md', 'runtime.lock.json', 'service']);
     expect(await fs.readFile(join(contents, 'Resources', 'AppIcon.icns')))
       .toEqual(await fs.readFile(join(root, 'desktop', 'AppIcon.icns')));
-    expect((await fs.readdir(service)).sort()).toEqual(['contracts.js', 'ipc.js', 'node_modules', 'package.json', 'service.js', 'storage.js']);
+    expect((await fs.readdir(service)).sort()).toEqual(['contracts.js', 'ipc.js', 'node_modules', 'package.json', 'service.js', 'storage.js', 'workspaces.js']);
     expect(await fs.readdir(join(service, 'node_modules'))).toEqual(['zod']);
     expect((await fs.lstat(join(service, 'node_modules', 'zod'))).isDirectory()).toBe(true);
     const zod = JSON.parse(await fs.readFile(join(service, 'node_modules', 'zod', 'package.json'), 'utf8'));

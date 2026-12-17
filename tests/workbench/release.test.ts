@@ -199,13 +199,15 @@ async function createSyntheticReleaseBundle(opts: SyntheticFixtureOptions = {}) 
   const contractsJs = 'export const IPC_VERSION = 1;\n';
   const ipcJs = "import { z } from 'zod';\nexport const schema = z.object({});\n";
   const storageJs = "import { promises as fs } from 'node:fs';\nexport const hasFs = Boolean(fs);\n";
-  const serviceJs = opts.serviceContent ?? "import './contracts.js';\nimport './ipc.js';\nimport './storage.js';\nexport const ok = true;\n";
+  const workspacesJs = "import { z } from 'zod';\nexport const workspacesOk = Boolean(z);\n";
+  const serviceJs = opts.serviceContent ?? "import './contracts.js';\nimport './ipc.js';\nimport './storage.js';\nimport './workspaces.js';\nexport const ok = true;\n";
   const zodPkg = `${JSON.stringify({ name: 'zod', version: lock.npmPackages[0].version }, null, 2)}\n`;
 
   await fs.writeFile(join(service, 'package.json'), servicePkg, 'utf8');
   await fs.writeFile(join(service, 'contracts.js'), contractsJs, 'utf8');
   await fs.writeFile(join(service, 'ipc.js'), ipcJs, 'utf8');
   await fs.writeFile(join(service, 'storage.js'), storageJs, 'utf8');
+  await fs.writeFile(join(service, 'workspaces.js'), workspacesJs, 'utf8');
   await fs.writeFile(join(service, 'service.js'), serviceJs, 'utf8');
   await fs.writeFile(join(zodDir, 'package.json'), zodPkg, 'utf8');
   await fs.writeFile(join(zodDir, 'LICENSE'), zodLicense);
@@ -222,6 +224,7 @@ async function createSyntheticReleaseBundle(opts: SyntheticFixtureOptions = {}) 
     'Contents/Resources/service/ipc.js',
     'Contents/Resources/service/service.js',
     'Contents/Resources/service/storage.js',
+    'Contents/Resources/service/workspaces.js',
     'Contents/Resources/service/node_modules/zod/package.json',
     'Contents/Resources/service/node_modules/zod/LICENSE',
   ];

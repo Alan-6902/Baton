@@ -30,37 +30,44 @@ const (
 	keyBytes              = 32
 	bootstrapFD           = 3 // 首次启动时服务经这个专用管道交回凭据
 	bootstrapFlag         = "--bootstrap-fd3"
-	maxRequestBytes       = 4096
-	maxReplyBytes         = 65536
-	maxSocketBytes        = 103 // macOS sockaddr_un.sun_path 留出结尾 NUL
-	boundNameBytes        = 18  // 服务先绑定的同目录临时名：分隔符、点号与 16 位十六进制
-	actionHealth          = "health"
-	actionWorkbenchState  = "workbench.state"
-	actionProjectCheck    = "project.check"
-	actionPrepareGraph    = "project.prepare-graph"
-	actionTeamPreview     = "team.preview"
-	actionTeamApply       = "team.apply"
-	actionResourceApply   = "resource.apply"
-	actionReviewStart     = "review.start"
-	actionBoardFocus      = "board.focus"
-	actionSerenaPreview   = "serena.preview"
-	actionSerenaConfirm   = "serena.confirm"
-	actionTakeoverPreview = "serena.takeover.preview"
-	actionTakeoverConfirm = "serena.takeover.confirm"
-	actionSyncState       = "sync.state"
-	actionKnowledgePrev   = "knowledge.preview"
-	actionKnowledgeConf   = "knowledge.confirm"
-	actionSyncConnect     = "sync.connect"
-	actionSyncAction      = "sync.action"
-	actionDevicesAction   = "devices.action"
-	actionAppIconState    = "app.icon.state"
-	actionAppIconSelect   = "app.icon.select"
-	actionAppIconUpload   = "app.icon.upload"
-	actionAppIconReset    = "app.icon.reset"
-	privateDirMode        = 0o700
-	privateFileMode       = 0o600
-	ioTimeout             = 5 * time.Second
-	startTimeout          = 15 * time.Second
+	maxRequestBytes            = 4096
+	maxReplyBytes              = 512 * 1024
+	maxSocketBytes             = 103 // macOS sockaddr_un.sun_path 留出结尾 NUL
+	boundNameBytes             = 18  // 服务先绑定的同目录临时名：分隔符、点号与 16 位十六进制
+	unselectedProjectID        = "proj-unselected"
+	unselectedRootBindingID    = "root-unselected"
+	actionHealth               = "health"
+	actionWorkbenchState       = "workbench.state"
+	actionProjectCheck         = "project.check"
+	actionPrepareGraph         = "project.prepare-graph"
+	actionTeamPreview          = "team.preview"
+	actionTeamApply            = "team.apply"
+	actionResourceApply        = "resource.apply"
+	actionReviewStart          = "review.start"
+	actionBoardFocus           = "board.focus"
+	actionSerenaPreview        = "serena.preview"
+	actionSerenaConfirm        = "serena.confirm"
+	actionTakeoverPreview      = "serena.takeover.preview"
+	actionTakeoverConfirm      = "serena.takeover.confirm"
+	actionSyncState            = "sync.state"
+	actionKnowledgePrev        = "knowledge.preview"
+	actionKnowledgeConf        = "knowledge.confirm"
+	actionSyncConnect          = "sync.connect"
+	actionSyncAction           = "sync.action"
+	actionDevicesAction        = "devices.action"
+	actionAppIconState         = "app.icon.state"
+	actionAppIconSelect        = "app.icon.select"
+	actionAppIconUpload        = "app.icon.upload"
+	actionAppIconReset         = "app.icon.reset"
+	actionWorkspaceAdd         = "workspace.add"
+	actionWorkspaceRemove      = "workspace.remove"
+	actionWorkspaceOrcaPreview = "workspace.orca.preview"
+	actionWorkspaceOrcaImport  = "workspace.orca.import"
+	privateDirMode             = 0o700
+	privateFileMode            = 0o600
+	ioTimeout                  = 5 * time.Second
+	orcaPreviewIOTimeout       = 20 * time.Second
+	startTimeout               = 15 * time.Second
 )
 
 // 交给窗口的错误只用固定代码，不带路径、凭据或服务原文。
@@ -111,7 +118,18 @@ var (
 		actionAppIconSelect,
 		actionAppIconUpload,
 		actionAppIconReset,
+		actionWorkspaceAdd,
+		actionWorkspaceRemove,
+		actionWorkspaceOrcaPreview,
+		actionWorkspaceOrcaImport,
 	}
+
+	allowedWorkspaceSources     = map[string]bool{"manual": true, "orca": true}
+	allowedWorkspaceAddOut      = map[string]bool{"added": true, "existing": true, "cancelled": true}
+	allowedWorkspaceRemoveOut   = map[string]bool{"removed": true, "not-found": true}
+	allowedOrcaStates           = map[string]bool{"ready": true, "not-installed": true, "not-running": true, "failed": true}
+	allowedOrcaCandidateStatus  = map[string]bool{"new": true, "existing": true, "missing": true}
+	allowedWorkspaceOrcaImports = map[string]bool{"imported": true, "noop": true}
 
 	allowedModes         = map[string]bool{"real": true, "demo": true}
 	allowedSourceKinds   = map[string]bool{"package": true, "local": true}
@@ -276,12 +294,36 @@ func openShell(rt serviceRuntime) (*shell, error) {
 }
 
 // Bridge 是窗口唯一能调用的入口：只放行固定动作，再经逐连接鉴别的 socket 转给独立运行的服务。
+type workspaceDirPicker func() (path string, cancelled bool, err error)
+
 type Bridge struct {
-	runtime       serviceRuntime
-	mu            sync.Mutex
-	session       *session
-	serenaConfirm *ConfirmGate
-	iconManager   *appIconManager
+	runtime         serviceRuntime
+	mu              sync.Mutex
+	session         *session
+	serenaConfirm   *ConfirmGate
+	iconManager     *appIconManager
+	workspacePicker workspaceDirPicker
+}
+
+func (b *Bridge) setWorkspacePicker(picker workspaceDirPicker) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.workspacePicker = picker
+}
+
+func (b *Bridge) getWorkspacePicker() workspaceDirPicker {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.workspacePicker
+}
+
+func isWorkspaceAction(action string) bool {
+	switch action {
+	case actionWorkspaceAdd, actionWorkspaceRemove, actionWorkspaceOrcaPreview, actionWorkspaceOrcaImport:
+		return true
+	default:
+		return false
+	}
 }
 
 func (b *Bridge) confirmGate() *ConfirmGate {
@@ -357,6 +399,71 @@ func (b *Bridge) Call(request []byte) ([]byte, error) {
 	}
 	if isAppIconAction(parsed.action) && b.iconManager != nil {
 		return b.handleLocalAppIcon(parsed)
+	}
+	if parsed.action == actionWorkspaceAdd {
+		picker := b.getWorkspacePicker()
+		if picker == nil {
+			return json.Marshal(actionErrorReply{
+				Version:   ipcVersion,
+				RequestID: parsed.id,
+				OK:        false,
+				Code:      "action-unavailable",
+			})
+		}
+		chosenPath, cancelled, pickErr := picker()
+		if pickErr != nil {
+			return json.Marshal(actionErrorReply{
+				Version:   ipcVersion,
+				RequestID: parsed.id,
+				OK:        false,
+				Code:      "service-unavailable",
+			})
+		}
+		chosenPath = strings.TrimSpace(chosenPath)
+		if cancelled || chosenPath == "" {
+			cancelledData, marshalErr := json.Marshal(struct {
+				Outcome string `json:"outcome"`
+				Notice  string `json:"notice"`
+			}{
+				Outcome: "cancelled",
+				Notice:  "已取消选择工作区目录。",
+			})
+			if marshalErr != nil {
+				return nil, errServiceUnavailable
+			}
+			return json.Marshal(actionDataReply{
+				Version:   ipcVersion,
+				RequestID: parsed.id,
+				OK:        true,
+				Data:      cancelledData,
+			})
+		}
+		if !filepath.IsAbs(chosenPath) || strings.ContainsRune(chosenPath, '\x00') {
+			return json.Marshal(actionErrorReply{
+				Version:   ipcVersion,
+				RequestID: parsed.id,
+				OK:        false,
+				Code:      "invalid-root",
+			})
+		}
+		line, marshalErr := json.Marshal(serviceRequest{
+			Version:   ipcVersion,
+			RequestID: parsed.id,
+			Action:    actionWorkspaceAdd,
+			Params: struct {
+				Mode string `json:"mode"`
+				Path string `json:"path"`
+			}{Mode: "real", Path: chosenPath},
+		})
+		if marshalErr != nil || len(line) > maxRequestBytes {
+			return json.Marshal(actionErrorReply{
+				Version:   ipcVersion,
+				RequestID: parsed.id,
+				OK:        false,
+				Code:      "invalid-root",
+			})
+		}
+		parsed.line = line
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -576,7 +683,11 @@ func (s *session) exchange(req parsedWindowRequest) ([]byte, error) {
 	if err := s.writeLine(req.line); err != nil {
 		return nil, errServiceUnavailable
 	}
-	reply, err := s.readMessage()
+	timeout := ioTimeout
+	if req.action == actionWorkspaceOrcaPreview {
+		timeout = orcaPreviewIOTimeout
+	}
+	reply, err := s.readMessageWithTimeout(timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -618,7 +729,11 @@ func (s *session) writeLine(message []byte) error {
 
 // readMessage 读一行不超过上限的服务消息，版本必须一致。
 func (s *session) readMessage() (map[string]json.RawMessage, error) {
-	if err := s.conn.SetReadDeadline(time.Now().Add(ioTimeout)); err != nil {
+	return s.readMessageWithTimeout(ioTimeout)
+}
+
+func (s *session) readMessageWithTimeout(timeout time.Duration) (map[string]json.RawMessage, error) {
+	if err := s.conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
 		return nil, errServiceUnavailable
 	}
 	line, err := s.reader.ReadSlice('\n')
@@ -777,17 +892,136 @@ func verifyReadinessObject(raw json.RawMessage) bool {
 	return true
 }
 
+func verifyWorkspaceSummaryMap(item map[string]json.RawMessage) bool {
+	if !hasOnlyAllowedKeys(
+		item,
+		[]string{"projectId", "rootBindingId", "label"},
+		[]string{"location", "source", "repoName", "branch"},
+	) {
+		return false
+	}
+	if hasForbiddenSecretOrPath(item) {
+		return false
+	}
+	if !idPattern.MatchString(jsonString(item["projectId"])) ||
+		!idPattern.MatchString(jsonString(item["rootBindingId"])) ||
+		!isSafeDisplayString(item["label"]) {
+		return false
+	}
+	if rawLoc, ok := item["location"]; ok && !isSafeDisplayString(rawLoc) {
+		return false
+	}
+	if rawSrc, ok := item["source"]; ok && !allowedWorkspaceSources[jsonString(rawSrc)] {
+		return false
+	}
+	if rawRepo, ok := item["repoName"]; ok && !isSafeDisplayString(rawRepo) {
+		return false
+	}
+	if rawBranch, ok := item["branch"]; ok && !isSafeDisplayString(rawBranch) {
+		return false
+	}
+	return true
+}
+
+func verifyWorkspaceSummaryObject(raw json.RawMessage) bool {
+	var item map[string]json.RawMessage
+	if json.Unmarshal(raw, &item) != nil || item == nil {
+		return false
+	}
+	return verifyWorkspaceSummaryMap(item)
+}
+
 func verifyProjectsList(raw json.RawMessage) bool {
 	var items []map[string]json.RawMessage
 	if json.Unmarshal(raw, &items) != nil {
 		return false
 	}
 	for _, item := range items {
-		if !hasKeys(item, "projectId", "rootBindingId", "label") {
+		if !verifyWorkspaceSummaryMap(item) {
 			return false
 		}
 	}
 	return true
+}
+
+func projectsListContains(raw json.RawMessage, projectID, rootBindingID string) bool {
+	var items []map[string]json.RawMessage
+	if json.Unmarshal(raw, &items) != nil {
+		return false
+	}
+	for _, item := range items {
+		if jsonString(item["projectId"]) == projectID && jsonString(item["rootBindingId"]) == rootBindingID {
+			return true
+		}
+	}
+	return false
+}
+
+func isAllowedActionName(name string) bool {
+	for _, act := range allowedActions {
+		if act == name {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyCapabilitiesList(raw json.RawMessage) bool {
+	var items []string
+	if json.Unmarshal(raw, &items) != nil {
+		return false
+	}
+	for _, item := range items {
+		if !isAllowedActionName(item) {
+			return false
+		}
+	}
+	return true
+}
+
+func verifyOrcaCandidatesList(raw json.RawMessage) (int, bool) {
+	var items []map[string]json.RawMessage
+	if json.Unmarshal(raw, &items) != nil {
+		return 0, false
+	}
+	for _, item := range items {
+		if !hasOnlyAllowedKeys(
+			item,
+			[]string{"candidateId", "label", "location", "status"},
+			[]string{"repoName", "branch"},
+		) {
+			return 0, false
+		}
+		if hasForbiddenSecretOrPath(item) {
+			return 0, false
+		}
+		if !idPattern.MatchString(jsonString(item["candidateId"])) ||
+			!isSafeDisplayString(item["label"]) ||
+			!isSafeDisplayString(item["location"]) ||
+			!allowedOrcaCandidateStatus[jsonString(item["status"])] {
+			return 0, false
+		}
+		if rawRepo, ok := item["repoName"]; ok && !isSafeDisplayString(rawRepo) {
+			return 0, false
+		}
+		if rawBranch, ok := item["branch"]; ok && !isSafeDisplayString(rawBranch) {
+			return 0, false
+		}
+	}
+	return len(items), true
+}
+
+func verifyProjectRefRaw(raw json.RawMessage) (string, string, bool) {
+	var projFields map[string]json.RawMessage
+	if json.Unmarshal(raw, &projFields) != nil || !hasKeys(projFields, "projectId", "rootBindingId") {
+		return "", "", false
+	}
+	pid := jsonString(projFields["projectId"])
+	rb := jsonString(projFields["rootBindingId"])
+	if !idPattern.MatchString(pid) || !idPattern.MatchString(rb) {
+		return "", "", false
+	}
+	return pid, rb, true
 }
 
 func verifyRoleList(raw json.RawMessage) bool {
@@ -894,16 +1128,13 @@ func verifyAndProjectResponse(req parsedWindowRequest, raw json.RawMessage) (jso
 	if json.Unmarshal(raw, &data) != nil || data == nil {
 		return nil, false
 	}
-	if !isAppIconAction(req.action) {
+	if !isAppIconAction(req.action) && !isWorkspaceAction(req.action) && req.action != actionWorkbenchState {
 		projRaw, hasProj := data["project"]
 		if !hasProj {
 			return nil, false
 		}
-		var projFields map[string]json.RawMessage
-		if json.Unmarshal(projRaw, &projFields) != nil || !hasKeys(projFields, "projectId", "rootBindingId") {
-			return nil, false
-		}
-		if jsonString(projFields["projectId"]) != req.projectID || jsonString(projFields["rootBindingId"]) != req.rootBindingID {
+		pid, rb, okProj := verifyProjectRefRaw(projRaw)
+		if !okProj || pid != req.projectID || rb != req.rootBindingID {
 			return nil, false
 		}
 	}
@@ -912,10 +1143,36 @@ func verifyAndProjectResponse(req parsedWindowRequest, raw json.RawMessage) (jso
 	case actionWorkbenchState:
 		if !hasOnlyAllowedKeys(data,
 			[]string{"mode", "project", "projects", "configured", "workflow", "readiness", "templates", "inventory", "serena", "board"},
-			[]string{"activeTeam", "run"}) {
+			[]string{"capabilities", "activeTeam", "run"}) {
+			return nil, false
+		}
+		if hasForbiddenSecretOrPath(data) {
 			return nil, false
 		}
 		if jsonString(data["mode"]) != "real" || jsonString(data["mode"]) != req.mode {
+			return nil, false
+		}
+		respProjID, respBindingID, okProj := verifyProjectRefRaw(data["project"])
+		if !okProj {
+			return nil, false
+		}
+		if !verifyProjectsList(data["projects"]) {
+			return nil, false
+		}
+		configured, okCfg := jsonBoolExact(data["configured"])
+		if !okCfg {
+			return nil, false
+		}
+		if capRaw, ok := data["capabilities"]; ok {
+			if !verifyCapabilitiesList(capRaw) {
+				return nil, false
+			}
+		}
+		exactProj := respProjID == req.projectID && respBindingID == req.rootBindingID
+		fellBackUnselected := respProjID == unselectedProjectID && respBindingID == unselectedRootBindingID && !configured
+		autoSelectedFromUnselected := req.projectID == unselectedProjectID && req.rootBindingID == unselectedRootBindingID &&
+			projectsListContains(data["projects"], respProjID, respBindingID)
+		if !exactProj && !fellBackUnselected && !autoSelectedFromUnselected {
 			return nil, false
 		}
 		var wf map[string]json.RawMessage
@@ -924,9 +1181,12 @@ func verifyAndProjectResponse(req parsedWindowRequest, raw json.RawMessage) (jso
 			jsonString(wf["reasonCode"]) != "workflow-not-connected" {
 			return nil, false
 		}
-		if !verifyProjectsList(data["projects"]) || !verifyReadinessObject(data["readiness"]) ||
+		if !verifyReadinessObject(data["readiness"]) ||
 			!verifyTemplatesList(data["templates"]) || !verifyInventoryObject(data["inventory"]) ||
-			!verifySerenaObject(data["serena"]) || !verifyBoardRows(data["board"], req.projectID) {
+			!verifySerenaObject(data["serena"]) || !verifyBoardRows(data["board"], respProjID) {
+			return nil, false
+		}
+		if respProjID == unselectedProjectID && string(bytes.TrimSpace(data["board"])) != "[]" {
 			return nil, false
 		}
 		if activeTeamRaw, ok := data["activeTeam"]; ok && string(bytes.TrimSpace(activeTeamRaw)) != "null" {
@@ -935,7 +1195,13 @@ func verifyAndProjectResponse(req parsedWindowRequest, raw json.RawMessage) (jso
 			}
 		}
 		if runRaw, ok := data["run"]; ok && string(bytes.TrimSpace(runRaw)) != "null" {
-			if !verifyRunObject(runRaw, req, false) {
+			if respProjID == unselectedProjectID {
+				return nil, false
+			}
+			runReq := req
+			runReq.projectID = respProjID
+			runReq.rootBindingID = respBindingID
+			if !verifyRunObject(runRaw, runReq, false) {
 				return nil, false
 			}
 		}
@@ -1481,6 +1747,80 @@ func verifyAndProjectResponse(req parsedWindowRequest, raw json.RawMessage) (jso
 		if !verifyAppIconActionMap(data) {
 			return nil, false
 		}
+	case actionWorkspaceAdd:
+		if !hasOnlyAllowedKeys(data, []string{"outcome", "notice"}, []string{"workspace", "project", "projects"}) || hasForbiddenSecretOrPath(data) {
+			return nil, false
+		}
+		outcome := jsonString(data["outcome"])
+		if !allowedWorkspaceAddOut[outcome] || !isSafeDisplayString(data["notice"]) {
+			return nil, false
+		}
+		if outcome == "cancelled" {
+			if _, has := data["workspace"]; has {
+				return nil, false
+			}
+			if _, has := data["project"]; has {
+				return nil, false
+			}
+			if _, has := data["projects"]; has {
+				return nil, false
+			}
+		} else {
+			wsRaw, hasWS := data["workspace"]
+			projRaw, hasProj := data["project"]
+			listRaw, hasList := data["projects"]
+			if !hasWS || !hasProj || !hasList || !verifyWorkspaceSummaryObject(wsRaw) || !verifyProjectsList(listRaw) {
+				return nil, false
+			}
+			pid, rb, okProj := verifyProjectRefRaw(projRaw)
+			if !okProj || ((pid != unselectedProjectID || rb != unselectedRootBindingID) && !projectsListContains(listRaw, pid, rb)) {
+				return nil, false
+			}
+		}
+	case actionWorkspaceRemove:
+		if !hasKeys(data, "outcome", "project", "projects", "notice") || hasForbiddenSecretOrPath(data) {
+			return nil, false
+		}
+		if !allowedWorkspaceRemoveOut[jsonString(data["outcome"])] || !isSafeDisplayString(data["notice"]) || !verifyProjectsList(data["projects"]) {
+			return nil, false
+		}
+		pid, rb, okProj := verifyProjectRefRaw(data["project"])
+		if !okProj || ((pid != unselectedProjectID || rb != unselectedRootBindingID) && !projectsListContains(data["projects"], pid, rb)) {
+			return nil, false
+		}
+	case actionWorkspaceOrcaPreview:
+		if !hasOnlyAllowedKeys(data, []string{"orcaState", "truncated", "candidates", "notice"}, []string{"previewId"}) || hasForbiddenSecretOrPath(data) {
+			return nil, false
+		}
+		orcaState := jsonString(data["orcaState"])
+		_, okTrunc := jsonBoolExact(data["truncated"])
+		candCount, okCands := verifyOrcaCandidatesList(data["candidates"])
+		if !allowedOrcaStates[orcaState] || !okTrunc || !okCands || !isSafeDisplayString(data["notice"]) {
+			return nil, false
+		}
+		if orcaState == "ready" {
+			if rawPID, has := data["previewId"]; !has || !idPattern.MatchString(jsonString(rawPID)) {
+				return nil, false
+			}
+		} else {
+			if _, has := data["previewId"]; has || candCount != 0 {
+				return nil, false
+			}
+		}
+	case actionWorkspaceOrcaImport:
+		if !hasKeys(data, "outcome", "addedCount", "removedCount", "project", "projects", "notice") || hasForbiddenSecretOrPath(data) {
+			return nil, false
+		}
+		added, okAdd := jsonInt(data["addedCount"])
+		removed, okRem := jsonInt(data["removedCount"])
+		if !allowedWorkspaceOrcaImports[jsonString(data["outcome"])] || !okAdd || added < 0 || !okRem || removed < 0 ||
+			!isSafeDisplayString(data["notice"]) || !verifyProjectsList(data["projects"]) {
+			return nil, false
+		}
+		pid, rb, okProj := verifyProjectRefRaw(data["project"])
+		if !okProj || ((pid != unselectedProjectID || rb != unselectedRootBindingID) && !projectsListContains(data["projects"], pid, rb)) {
+			return nil, false
+		}
 	default:
 		return nil, false
 	}
@@ -1938,6 +2278,63 @@ func parseWindowRequest(raw []byte) (parsedWindowRequest, error) {
 		canonicalParams = struct {
 			IconID string `json:"iconId"`
 		}{reqIconID}
+	case actionWorkspaceAdd:
+		if !hasKeys(params, "mode") {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		reqMode = jsonString(params["mode"])
+		if reqMode != "real" {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		canonicalParams = struct {
+			Mode string `json:"mode"`
+		}{Mode: "real"}
+	case actionWorkspaceRemove:
+		if !hasKeys(params, "projectId", "rootBindingId") || !requireProject() {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		canonicalParams = struct {
+			ProjectID     string `json:"projectId"`
+			RootBindingID string `json:"rootBindingId"`
+		}{projectID, rootBindingID}
+	case actionWorkspaceOrcaPreview:
+		if len(params) != 0 {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		canonicalParams = struct{}{}
+	case actionWorkspaceOrcaImport:
+		if !hasOnlyAllowedKeys(params, []string{"previewId", "candidateIds"}, []string{"removeCandidateIds"}) {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		previewID := jsonString(params["previewId"])
+		if !idPattern.MatchString(previewID) {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		var candIDs []string
+		if json.Unmarshal(params["candidateIds"], &candIDs) != nil || candIDs == nil || len(candIDs) > 500 {
+			return parsedWindowRequest{}, errBridgeRejected
+		}
+		for _, cid := range candIDs {
+			if !idPattern.MatchString(cid) {
+				return parsedWindowRequest{}, errBridgeRejected
+			}
+		}
+		var removeIDs []string
+		if rawRem, has := params["removeCandidateIds"]; has {
+			if json.Unmarshal(rawRem, &removeIDs) != nil || removeIDs == nil || len(removeIDs) > 500 {
+				return parsedWindowRequest{}, errBridgeRejected
+			}
+			for _, rid := range removeIDs {
+				if !idPattern.MatchString(rid) {
+					return parsedWindowRequest{}, errBridgeRejected
+				}
+			}
+		}
+		canonicalParams = struct {
+			PreviewID          string   `json:"previewId"`
+			CandidateIDs       []string `json:"candidateIds"`
+			RemoveCandidateIDs []string `json:"removeCandidateIds,omitempty"`
+		}{previewID, candIDs, removeIDs}
 	default:
 		return parsedWindowRequest{}, errBridgeRejected
 	}

@@ -340,6 +340,9 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     appIcon: createDefaultAppIconState(false),
     demoAppIcon: createDefaultAppIconState(true),
     appIconFilter: 'all',
+    orcaSyncPreview: /** @type {any} */ (null),
+    orcaSelectedAddIds: new Set(),
+    orcaSelectedRemoveIds: new Set(),
     privateSyncState: /** @type {any} */ (createDefaultPrivateSyncState(createOfflineRealSnapshot(initialProjects).project)),
     knowledgePreview: /** @type {any} */ (null),
     devicePreview: /** @type {any} */ (null),
@@ -437,6 +440,71 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
   }
 
   /**
+   * 对未接入的受控动作按普通提示呈现，不显示成系统故障。
+   * @param {{ code?: string, message: string }} result
+   */
+  function setActionErrorBanner(result) {
+    if (result.code === 'action-unavailable') {
+      setBanner('info', messageForCode('action-unavailable'));
+      return;
+    }
+    setBanner('warn', result.message);
+  }
+
+  /**
+   * 更新真实工作区列表与当前选中项，并保留最近一次核实的 capabilities 列表。
+   * @param {{ projectId: string, rootBindingId: string }} nextProject
+   * @param {Array<any>} nextProjects
+   * @param {Array<string> | undefined} nextCapabilities
+   */
+  function applyWorkspaceUpdate(nextProject, nextProjects, nextCapabilities = state.realSnapshot.capabilities) {
+    const prev = state.realSnapshot.project;
+    const projectChanged = prev.projectId !== nextProject.projectId || prev.rootBindingId !== nextProject.rootBindingId;
+    if (projectChanged) {
+      state.viewToken += 1;
+      state.teamPreviewToken += 1;
+      state.serenaPreviewToken += 1;
+      state.takeoverPreviewToken += 1;
+      resetTransientSelection();
+      state.selectedTemplateId = undefined;
+      state.projectSyncState = 'unverified';
+      state.syncedProjects.delete(projectScopeKey(nextProject.projectId, nextProject.rootBindingId));
+      const fresh = createUnverifiedProjectSnapshot(nextProject, nextProjects);
+      if (Array.isArray(nextCapabilities)) {
+        fresh.capabilities = [...nextCapabilities];
+      }
+      state.realSnapshot = fresh;
+    } else {
+      state.realSnapshot = {
+        ...state.realSnapshot,
+        project: { projectId: nextProject.projectId, rootBindingId: nextProject.rootBindingId },
+        projects: nextProjects.map((/** @type {any} */ p) => ({ ...p })),
+        ...(Array.isArray(nextCapabilities) ? { capabilities: [...nextCapabilities] } : {}),
+      };
+    }
+  }
+
+  async function loadInitialWorkspaces() {
+    if (state.mode !== 'real' || state.connection !== 'connected') return;
+    const reqProj = currentProjectRef();
+    const token = state.viewToken;
+    const result = await dispatchAction(
+      'workbench.state',
+      { projectId: reqProj.projectId, rootBindingId: reqProj.rootBindingId, mode: 'real' },
+      { bridge, inflight: state.inflight, lockKey: scopedLockKey('workbench.state', 'init') },
+    );
+    if (state.mode !== 'real' || state.viewToken !== token) return;
+    if (result.ok && result.data) {
+      state.realSnapshot = result.data;
+      state.projectSyncState = 'synced';
+      if (state.hasAuthorizedProject) {
+        state.syncedProjects.add(projectScopeKey(result.data.project.projectId, result.data.project.rootBindingId));
+      }
+      renderApp();
+    }
+  }
+
+  /**
    * 仅在视图代次、运行模式、项目 ID 与根绑定 ID 四者全部匹配时才允许落地异步结果。
    * @param {number} token
    * @param {string} mode
@@ -523,7 +591,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       state.takeoverPreviewToken += 1;
       state.syncedProjects.delete(projectScopeKey(proj.projectId, proj.rootBindingId));
       state.realSnapshot = createUnverifiedProjectSnapshot(proj, state.realSnapshot.projects ?? []);
-      setBanner('warn', result.message);
+      setActionErrorBanner(result);
     }
     renderApp();
   }
@@ -554,7 +622,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     if (result.ok && result.data) {
       state.privateSyncState = result.data;
     } else if (!result.ok && result.code !== 'duplicate-request' && result.code !== 'action-unavailable') {
-      setBanner('warn', result.message);
+      setActionErrorBanner(result);
     }
     renderApp();
   }
@@ -584,7 +652,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       state.appIcon = { ...result.data, loaded: true };
       syncDocumentFavicon(result.data.previewPath);
     } else if (!result.ok && result.code !== 'duplicate-request' && result.code !== 'action-unavailable') {
-      setBanner('warn', result.message);
+      setActionErrorBanner(result);
     }
     renderApp();
   }
@@ -644,7 +712,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         syncDocumentFavicon(result.data.state.previewPath);
         setBanner(result.data.state.finderIcon === 'failed' ? 'warn' : 'ok', result.data.notice);
       } else if (!result.ok) {
-        setBanner('warn', result.message);
+        setActionErrorBanner(result);
       }
       renderApp();
     },
@@ -671,7 +739,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
           : (result.data.state.finderIcon === 'failed' ? 'warn' : 'ok');
         setBanner(level, result.data.notice);
       } else if (!result.ok) {
-        setBanner('warn', result.message);
+        setActionErrorBanner(result);
       }
       renderApp();
     },
@@ -702,7 +770,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         syncDocumentFavicon(result.data.state.previewPath);
         setBanner(result.data.state.finderIcon === 'failed' ? 'warn' : 'ok', result.data.notice);
       } else if (!result.ok) {
-        setBanner('warn', result.message);
+        setActionErrorBanner(result);
       }
       renderApp();
     },
@@ -710,6 +778,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       if (state.mode === 'demo') return;
       const cur = state.realSnapshot.project;
       if (proj.projectId === cur.projectId && proj.rootBindingId === cur.rootBindingId) return;
+      const prevCaps = state.realSnapshot.capabilities;
       state.viewToken += 1;
       state.teamPreviewToken += 1;
       state.serenaPreviewToken += 1;
@@ -717,15 +786,190 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       state.selectedTemplateId = undefined;
       state.projectSyncState = 'unverified';
       state.syncedProjects.delete(projectScopeKey(proj.projectId, proj.rootBindingId));
-      state.realSnapshot = createUnverifiedProjectSnapshot(
+      const fresh = createUnverifiedProjectSnapshot(
         { projectId: proj.projectId, rootBindingId: proj.rootBindingId },
         state.realSnapshot.projects ?? [],
       );
+      if (Array.isArray(prevCaps)) {
+        fresh.capabilities = [...prevCaps];
+      }
+      state.realSnapshot = fresh;
       setBanner('info', `已切换受控工作区：${proj.label}（旧项目快照已清空，正在核实当前绑定）`);
       renderApp();
       if (state.connection === 'connected' && state.hasAuthorizedProject) {
         await refreshState();
       }
+    },
+    async addWorkspace() {
+      if (state.mode === 'demo') {
+        setBanner('info', '隔离演练模式不会读取本机目录，请退出隔离演练后再添加工作区。');
+        renderApp();
+        return;
+      }
+      if (state.connection !== 'connected') {
+        setBanner('warn', messageForCode('service-unavailable'));
+        renderApp();
+        return;
+      }
+      const token = state.viewToken;
+      const promise = dispatchAction(
+        'workspace.add',
+        { mode: 'real' },
+        { bridge, inflight: state.inflight, lockKey: scopedLockKey('workspace.add') },
+      );
+      renderApp();
+      const result = await promise;
+      if (state.mode !== 'real' || state.viewToken !== token) return;
+      if (result.ok && result.data) {
+        if (result.data.outcome === 'cancelled') {
+          setBanner('info', result.data.notice);
+        } else {
+          state.orcaSyncPreview = null;
+          state.orcaSelectedAddIds.clear();
+          state.orcaSelectedRemoveIds.clear();
+          applyWorkspaceUpdate(result.data.project, result.data.projects);
+          setBanner('ok', result.data.notice);
+        }
+      } else if (!result.ok) {
+        setActionErrorBanner(result);
+      }
+      renderApp();
+    },
+    async removeWorkspace(/** @type {{ projectId: string, rootBindingId: string, label?: string }} */ proj) {
+      if (state.mode === 'demo') {
+        setBanner('info', '隔离演练模式不会修改真实工作区列表。');
+        renderApp();
+        return;
+      }
+      if (state.connection !== 'connected') {
+        setBanner('warn', messageForCode('service-unavailable'));
+        renderApp();
+        return;
+      }
+      const token = state.viewToken;
+      const lockExtra = projectScopeKey(proj.projectId, proj.rootBindingId);
+      const promise = dispatchAction(
+        'workspace.remove',
+        { projectId: proj.projectId, rootBindingId: proj.rootBindingId },
+        { bridge, inflight: state.inflight, lockKey: scopedLockKey('workspace.remove', lockExtra) },
+      );
+      renderApp();
+      const result = await promise;
+      if (state.mode !== 'real' || state.viewToken !== token) return;
+      if (result.ok && result.data) {
+        state.orcaSyncPreview = null;
+        state.orcaSelectedAddIds.clear();
+        state.orcaSelectedRemoveIds.clear();
+        applyWorkspaceUpdate(result.data.project, result.data.projects);
+        setBanner(result.data.outcome === 'removed' ? 'ok' : 'info', result.data.notice);
+      } else if (!result.ok) {
+        setActionErrorBanner(result);
+      }
+      renderApp();
+    },
+    async previewOrcaWorkspaces() {
+      if (state.mode === 'demo') {
+        setBanner('info', '隔离演练模式不会读取本机 Orca 工作区，请退出隔离演练后再同步。');
+        renderApp();
+        return;
+      }
+      if (state.connection !== 'connected') {
+        setBanner('warn', messageForCode('service-unavailable'));
+        renderApp();
+        return;
+      }
+      const token = state.viewToken;
+      const promise = dispatchAction(
+        'workspace.orca.preview',
+        {},
+        { bridge, inflight: state.inflight, lockKey: scopedLockKey('workspace.orca.preview') },
+      );
+      renderApp();
+      const result = await promise;
+      if (state.mode !== 'real' || state.viewToken !== token) return;
+      if (result.ok && result.data) {
+        state.orcaSyncPreview = result.data;
+        state.orcaSelectedAddIds.clear();
+        state.orcaSelectedRemoveIds.clear();
+        if (result.data.orcaState === 'ready') {
+          for (const item of result.data.candidates) {
+            if (item.status === 'new') {
+              state.orcaSelectedAddIds.add(item.candidateId);
+            }
+          }
+          setBanner('info', result.data.notice);
+        } else {
+          setBanner('warn', result.data.notice);
+        }
+      } else if (!result.ok) {
+        setActionErrorBanner(result);
+      }
+      renderApp();
+    },
+    toggleOrcaAddCandidate(/** @type {string} */ candidateId) {
+      if (state.orcaSelectedAddIds.has(candidateId)) {
+        state.orcaSelectedAddIds.delete(candidateId);
+      } else {
+        state.orcaSelectedAddIds.add(candidateId);
+      }
+      renderApp();
+    },
+    toggleOrcaRemoveCandidate(/** @type {string} */ candidateId) {
+      if (state.orcaSelectedRemoveIds.has(candidateId)) {
+        state.orcaSelectedRemoveIds.delete(candidateId);
+      } else {
+        state.orcaSelectedRemoveIds.add(candidateId);
+      }
+      renderApp();
+    },
+    dismissOrcaPreview() {
+      state.orcaSyncPreview = null;
+      state.orcaSelectedAddIds.clear();
+      state.orcaSelectedRemoveIds.clear();
+      renderApp();
+    },
+    async importOrcaWorkspaces() {
+      if (state.mode === 'demo') return;
+      if (state.connection !== 'connected') {
+        setBanner('warn', messageForCode('service-unavailable'));
+        renderApp();
+        return;
+      }
+      const preview = state.orcaSyncPreview;
+      if (!preview || preview.orcaState !== 'ready' || !preview.previewId) {
+        setBanner('warn', messageForCode('stale-preview'));
+        renderApp();
+        return;
+      }
+      const candidateIds = [...state.orcaSelectedAddIds];
+      const removeCandidateIds = [...state.orcaSelectedRemoveIds];
+      const token = state.viewToken;
+      const params = removeCandidateIds.length > 0
+        ? { previewId: preview.previewId, candidateIds, removeCandidateIds }
+        : { previewId: preview.previewId, candidateIds };
+      const promise = dispatchAction(
+        'workspace.orca.import',
+        params,
+        { bridge, inflight: state.inflight, lockKey: scopedLockKey('workspace.orca.import') },
+      );
+      renderApp();
+      const result = await promise;
+      if (state.mode !== 'real' || state.viewToken !== token) return;
+      if (result.ok && result.data) {
+        state.orcaSyncPreview = null;
+        state.orcaSelectedAddIds.clear();
+        state.orcaSelectedRemoveIds.clear();
+        applyWorkspaceUpdate(result.data.project, result.data.projects);
+        setBanner(result.data.outcome === 'imported' ? 'ok' : 'info', result.data.notice);
+      } else if (!result.ok) {
+        if (result.code === 'stale-preview') {
+          state.orcaSyncPreview = null;
+          state.orcaSelectedAddIds.clear();
+          state.orcaSelectedRemoveIds.clear();
+        }
+        setActionErrorBanner(result);
+      }
+      renderApp();
     },
     toggleDemoMode() {
       state.viewToken += 1;
@@ -779,7 +1023,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         };
         setBanner('ok', '已完成当前项目只读环境检查。');
       } else if (!result.ok) {
-        setBanner('warn', result.message);
+        setActionErrorBanner(result);
       }
       renderApp();
     },
@@ -846,7 +1090,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
           setBanner('warn', '图谱未通过同根查询校验，当前不可查询。');
         }
       } else if (!result.ok) {
-        setBanner('warn', result.message);
+        setActionErrorBanner(result);
       }
       renderApp();
     },
@@ -903,7 +1147,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         setBanner(result.data.blocked ? 'warn' : 'info', result.data.blocked ? '预览存在阻塞项，已禁止保存。' : '已生成团队预览，请逐项勾选确认后保存。');
       } else if (!result.ok) {
         state.teamPreview = null;
-        setBanner('warn', result.message);
+        setActionErrorBanner(result);
       }
       renderApp();
     },
@@ -964,7 +1208,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         state.teamConfirmedTokens.clear();
         setBanner('ok', `已保存当前项目团队模板 ${result.data.team.id}（v${result.data.team.version}）。`);
       } else if (!result.ok) {
-        setBanner('warn', result.message);
+        setActionErrorBanner(result);
       }
       renderApp();
     },
@@ -1017,7 +1261,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         state.realSnapshot = { ...state.realSnapshot, inventory: result.data.inventory };
         setBanner('ok', `已完成资源 ${ref.id} 的受控操作并复核最新状态。`);
       } else if (!result.ok) {
-        setBanner('warn', result.message);
+        setActionErrorBanner(result);
       }
       renderApp();
     },
@@ -1050,7 +1294,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         };
         setBanner('ok', `已发起隔离受控评审 ${result.data.run.runId}（独立隔离运行，不代表流程已接入）。`);
       } else if (!result.ok) {
-        setBanner('warn', result.message);
+        setActionErrorBanner(result);
       }
       renderApp();
     },
@@ -1132,7 +1376,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
           runId: row.ref.runId,
           attemptId: row.ref.attemptId,
         };
-        setBanner('warn', result.message);
+        setActionErrorBanner(result);
       }
       renderApp();
     },
@@ -1184,7 +1428,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         );
       } else if (!result.ok) {
         state.serenaPreview = null;
-        setBanner('warn', result.message);
+        setActionErrorBanner(result);
       }
       renderApp();
     },
@@ -1264,7 +1508,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
           reasonCode: result.code,
           notice: result.message,
         };
-        setBanner('warn', result.message);
+        setActionErrorBanner(result);
       }
       renderApp();
     },
@@ -1316,7 +1560,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         );
       } else if (!result.ok) {
         state.takeoverPreview = null;
-        setBanner('warn', result.message);
+        setActionErrorBanner(result);
       }
       renderApp();
     },
@@ -1407,7 +1651,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
           reasonCode: result.code,
           notice: result.message,
         };
-        setBanner('warn', result.message);
+        setActionErrorBanner(result);
       }
       renderApp();
     },
@@ -1425,7 +1669,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         state.knowledgePreview = result.data;
         setBanner('info', result.data.warningNotice);
       } else if (!result.ok) {
-        setBanner('warn', result.message);
+        setActionErrorBanner(result);
       }
       renderApp();
     },
@@ -1451,7 +1695,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         setBanner(result.data.outcome === 'applied' ? 'ok' : 'info', result.data.notice);
         await refreshSyncState();
       } else if (!result.ok) {
-        setBanner('warn', result.message);
+        setActionErrorBanner(result);
         renderApp();
       }
     },
@@ -1479,7 +1723,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         setBanner('ok', result.data.notice);
         await refreshSyncState();
       } else if (!result.ok) {
-        setBanner('warn', result.message);
+        setActionErrorBanner(result);
         renderApp();
       }
     },
@@ -1508,7 +1752,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         setBanner(result.data.outcome === 'conflict' ? 'warn' : 'ok', result.data.notice);
         await refreshSyncState();
       } else if (!result.ok) {
-        setBanner('warn', result.message);
+        setActionErrorBanner(result);
         renderApp();
       }
     },
@@ -1542,7 +1786,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         setBanner('info', result.data.notice);
         await refreshSyncState();
       } else if (!result.ok) {
-        setBanner('warn', result.message);
+        setActionErrorBanner(result);
         renderApp();
       }
     },
@@ -1759,9 +2003,12 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     setBanner('warn', messageForCode('service-unavailable'));
   }
   renderApp();
+  if (health.ok && opts.autoLoadWorkspaces === true && state.mode === 'real') {
+    await loadInitialWorkspaces();
+  }
 }
 
 if (globalThis.document) {
   const root = document.getElementById('app');
-  if (root) void mount(root);
+  if (root) void mount(root, callWailsBridge, { autoLoadWorkspaces: true });
 }

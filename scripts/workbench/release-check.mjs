@@ -412,7 +412,7 @@ export async function verifyRelease(app, evidence, { exec = defaultExec, authorP
         serviceValid = false;
       }
       if (serviceValid) {
-        checks.serviceLock = { passed: true, detail: `服务四文件锁与 ${expectedNm.join(',')} 完好` };
+        checks.serviceLock = { passed: true, detail: `服务 ${lock.service.files.length} 文件锁与 ${expectedNm.join(',')} 完好` };
       }
     }
   }

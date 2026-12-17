@@ -931,6 +931,179 @@ func TestActionScope(t *testing.T) {
 		}
 	})
 
+	t.Run("工作区增删与Orca同步遵循窗口零路径边界、回落与响应校验", func(t *testing.T) {
+		var lastReq map[string]any
+		var leakPathInResp bool
+		rt := startMockActionServer(t, func(req map[string]any) map[string]any {
+			lastReq = req
+			id := req["requestId"]
+			action, _ := req["action"].(string)
+			loc := "~/work/demo-repo"
+			if leakPathInResp {
+				loc = "/Users/secret/work/demo-repo"
+			}
+			ws := map[string]any{
+				"projectId":     "proj-0123456789abcdef",
+				"rootBindingId": "ws-0123456789abcdef",
+				"label":         "demo-repo",
+				"location":      loc,
+				"source":        "manual",
+			}
+			switch action {
+			case actionWorkspaceAdd:
+				return map[string]any{
+					"version": 1, "requestId": id, "ok": true,
+					"data": map[string]any{
+						"outcome":   "added",
+						"workspace": ws,
+						"project":   map[string]any{"projectId": ws["projectId"], "rootBindingId": ws["rootBindingId"]},
+						"projects":  []any{ws},
+						"notice":    "已添加工作区并设为当前项目。",
+					},
+				}
+			case actionWorkspaceRemove:
+				return map[string]any{
+					"version": 1, "requestId": id, "ok": true,
+					"data": map[string]any{
+						"outcome":  "removed",
+						"project":  map[string]any{"projectId": unselectedProjectID, "rootBindingId": unselectedRootBindingID},
+						"projects": []any{},
+						"notice":   "已从 Baton 移除该工作区（未改动磁盘目录）。",
+					},
+				}
+			case actionWorkspaceOrcaPreview:
+				return map[string]any{
+					"version": 1, "requestId": id, "ok": true,
+					"data": map[string]any{
+						"orcaState": "ready",
+						"previewId": "orca-0123456789abcdef",
+						"truncated": false,
+						"candidates": []any{
+							map[string]any{
+								"candidateId": "c-abcdef012345",
+								"label":       "Baton · feature/v1.0",
+								"location":    loc,
+								"status":      "new",
+								"repoName":    "Baton",
+								"branch":      "feature/v1.0",
+							},
+						},
+						"notice": "已读取 Orca 本地工作区：可新增 1 项，已失效 0 项。",
+					},
+				}
+			case actionWorkspaceOrcaImport:
+				return map[string]any{
+					"version": 1, "requestId": id, "ok": true,
+					"data": map[string]any{
+						"outcome":      "imported",
+						"addedCount":   1,
+						"removedCount": 0,
+						"project":      map[string]any{"projectId": ws["projectId"], "rootBindingId": ws["rootBindingId"]},
+						"projects":     []any{ws},
+						"notice":       "已从 Orca 同步工作区：新增 1 项，移除 0 项。",
+					},
+				}
+			case actionWorkbenchState:
+				params, _ := req["params"].(map[string]any)
+				respProj := map[string]any{"projectId": unselectedProjectID, "rootBindingId": unselectedRootBindingID}
+				if params["projectId"] == unselectedProjectID {
+					respProj = map[string]any{"projectId": ws["projectId"], "rootBindingId": ws["rootBindingId"]}
+				}
+				return map[string]any{
+					"version": 1, "requestId": id, "ok": true,
+					"data": map[string]any{
+						"mode":         "real",
+						"project":      respProj,
+						"projects":     []any{ws},
+						"capabilities": []any{"health", "workbench.state", "workspace.add", "workspace.remove", "workspace.orca.preview", "workspace.orca.import"},
+						"configured":   false,
+						"workflow":     map[string]any{"state": "not-integrated", "actionable": false, "reasonCode": "workflow-not-connected"},
+						"readiness":    map[string]any{"state": "unverified", "graph": "unverified", "workflow": "unverified", "tools": []any{}, "blockers": []any{}},
+						"templates":    []any{},
+						"inventory":    map[string]any{"state": "disconnected", "guidance": "install-or-open-magpie"},
+						"serena":       map[string]any{"managedBy": "independent", "state": "unverified"},
+						"board":        []any{},
+					},
+				}
+			default:
+				return map[string]any{"version": 1, "requestId": id, "ok": false, "code": "action-unavailable"}
+			}
+		})
+
+		bridge := &Bridge{runtime: rt}
+		t.Cleanup(func() { _ = bridge.ServiceShutdown() })
+
+		// 1. 窗口直接传 path 给 workspace.add 必须被 Bridge 拒绝
+		badAdd := []byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"workspace.add","params":{"mode":"real","path":"/tmp/demo"}}`)
+		if _, err := bridge.Call(badAdd); !errors.Is(err, errBridgeRejected) {
+			t.Fatalf("窗口提交 path 应被拒绝为 errBridgeRejected，实际 %v", err)
+		}
+
+		// 2. 未注入 picker 时返回 action-unavailable
+		noPickerReply, err := bridge.Call([]byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"workspace.add","params":{"mode":"real"}}`))
+		if err != nil {
+			t.Fatalf("无 picker 应返回受控错误而非断连: %v", err)
+		}
+		var noPickerDecoded map[string]any
+		if json.Unmarshal(noPickerReply, &noPickerDecoded) != nil || noPickerDecoded["code"] != "action-unavailable" {
+			t.Fatalf("无 picker 应返回 action-unavailable: %s", noPickerReply)
+		}
+
+		// 3. 取消目录选择返回 outcome=cancelled 且不访问服务
+		bridge.setWorkspacePicker(func() (string, bool, error) { return "", true, nil })
+		cancelReply, err := bridge.Call([]byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"workspace.add","params":{"mode":"real"}}`))
+		if err != nil {
+			t.Fatalf("取消选择失败: %v", err)
+		}
+		if !strings.Contains(string(cancelReply), `"outcome":"cancelled"`) || lastReq != nil {
+			t.Fatalf("取消选择应直接返回 cancelled 且不发给服务: reply=%s lastReq=%+v", cancelReply, lastReq)
+		}
+
+		// 4. 选中目录由 Go 桥组装 path 发给服务，窗口拿到的响应无路径泄露
+		pickedDir := filepath.Join(t.TempDir(), "demo-repo")
+		bridge.setWorkspacePicker(func() (string, bool, error) { return pickedDir, false, nil })
+		addReply, err := bridge.Call([]byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"workspace.add","params":{"mode":"real"}}`))
+		if err != nil || !strings.Contains(string(addReply), `"outcome":"added"`) {
+			t.Fatalf("workspace.add 应成功: reply=%s err=%v", addReply, err)
+		}
+		if lastReq["params"].(map[string]any)["path"] != pickedDir {
+			t.Fatalf("Go 桥应将选中的目录组装到发给服务的 path 字段: %+v", lastReq)
+		}
+		if strings.Contains(string(addReply), "/Users/") {
+			t.Fatalf("响应不得泄露 /Users/ 路径: %s", addReply)
+		}
+
+		// 5. workbench.state 支持未选自动选中与缺失项目回落未选
+		autoReply, err := bridge.Call([]byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"workbench.state","params":{"projectId":"proj-unselected","rootBindingId":"root-unselected","mode":"real"}}`))
+		if err != nil || !strings.Contains(string(autoReply), `"proj-0123456789abcdef"`) || !strings.Contains(string(autoReply), `"capabilities"`) {
+			t.Fatalf("未选请求应自动选中列表首项并带 capabilities: reply=%s err=%v", autoReply, err)
+		}
+		fallbackReply, err := bridge.Call([]byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"workbench.state","params":{"projectId":"proj-missing","rootBindingId":"ws-missing","mode":"real"}}`))
+		if err != nil || !strings.Contains(string(fallbackReply), `"proj-unselected"`) {
+			t.Fatalf("不在列表中的项目应回落未选状态: reply=%s err=%v", fallbackReply, err)
+		}
+
+		// 6. workspace.orca.preview / import / remove 均通过严格校验
+		prevReply, err := bridge.Call([]byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"workspace.orca.preview","params":{}}`))
+		if err != nil || !strings.Contains(string(prevReply), `"orcaState":"ready"`) {
+			t.Fatalf("workspace.orca.preview 失败: reply=%s err=%v", prevReply, err)
+		}
+		impReply, err := bridge.Call([]byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"workspace.orca.import","params":{"previewId":"orca-0123456789abcdef","candidateIds":["c-abcdef012345"]}}`))
+		if err != nil || !strings.Contains(string(impReply), `"outcome":"imported"`) {
+			t.Fatalf("workspace.orca.import 失败: reply=%s err=%v", impReply, err)
+		}
+		remReply, err := bridge.Call([]byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"workspace.remove","params":{"projectId":"proj-0123456789abcdef","rootBindingId":"ws-0123456789abcdef"}}`))
+		if err != nil || !strings.Contains(string(remReply), `"outcome":"removed"`) {
+			t.Fatalf("workspace.remove 失败: reply=%s err=%v", remReply, err)
+		}
+
+		// 7. 响应里若夹带 /Users/ 路径必须被 Go 桥拦截
+		leakPathInResp = true
+		if _, err := bridge.Call([]byte(`{"version":1,"requestId":"` + newRequestID() + `","action":"workspace.orca.preview","params":{}}`)); !errors.Is(err, errServiceUnavailable) {
+			t.Fatalf("含 /Users/ 路径泄露的预览响应应被拦截，实际 %v", err)
+		}
+	})
+
 	t.Run("拒绝缺少data或project的伪成功及动作引用错配与多余私密字段", func(t *testing.T) {
 		scenario := "missing-data"
 		rt := startMockActionServer(t, func(req map[string]any) map[string]any {

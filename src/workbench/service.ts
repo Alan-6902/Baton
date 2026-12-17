@@ -11,6 +11,7 @@ import {
   BUILTIN_APP_ICON_IDS,
   conflictKeySchema,
   createDispatcher,
+  DESKTOP_ACTIONS,
   DESKTOP_ERROR_CODES,
   DEVICE_HANDOFF_OPERATIONS,
   IPC_VERSION,
@@ -28,6 +29,15 @@ import {
   type DesktopErrorCode,
   type Request,
 } from './ipc.js';
+import {
+  createWorkspaceService,
+  orcaCandidateSchema,
+  orcaStateSchema,
+  UNSELECTED_PROJECT_ID,
+  UNSELECTED_ROOT_BINDING_ID,
+  workspaceSummarySchema,
+  type WorkspaceService,
+} from './workspaces.js';
 import { ensurePrivateDirectory, PRIVATE_FILE_MODE, readPrivateFile } from './storage.js';
 
 const SOCKET_NAME = 'workbench.sock';
@@ -265,7 +275,8 @@ const desktopDataSchemas = {
   'workbench.state': z.strictObject({
     mode: z.literal('real'),
     project: projectRefSchema,
-    projects: z.array(z.strictObject({ projectId: runIdSchema, rootBindingId: runIdSchema, label: safeLabel })),
+    projects: z.array(workspaceSummarySchema),
+    capabilities: z.array(z.enum(DESKTOP_ACTIONS)).optional(),
     configured: z.boolean(),
     workflow: workflowProjectionSchema,
     readiness: readinessProjectionSchema,
@@ -523,6 +534,46 @@ const desktopDataSchemas = {
   'app.icon.select': APP_ICON_ACTION_SCHEMA,
   'app.icon.upload': APP_ICON_ACTION_SCHEMA,
   'app.icon.reset': APP_ICON_ACTION_SCHEMA,
+  'workspace.add': z
+    .strictObject({
+      outcome: z.enum(['added', 'existing', 'cancelled']),
+      workspace: workspaceSummarySchema.optional(),
+      project: projectRefSchema.optional(),
+      projects: z.array(workspaceSummarySchema).optional(),
+      notice: safeLabel,
+    })
+    .refine(data => (
+      data.outcome === 'cancelled'
+        ? data.workspace === undefined && data.project === undefined && data.projects === undefined
+        : data.workspace !== undefined && data.project !== undefined && data.projects !== undefined
+    )),
+  'workspace.remove': z.strictObject({
+    outcome: z.enum(['removed', 'not-found']),
+    project: projectRefSchema,
+    projects: z.array(workspaceSummarySchema),
+    notice: safeLabel,
+  }),
+  'workspace.orca.preview': z
+    .strictObject({
+      orcaState: orcaStateSchema,
+      previewId: runIdSchema.optional(),
+      truncated: z.boolean(),
+      candidates: z.array(orcaCandidateSchema),
+      notice: safeLabel,
+    })
+    .refine(data => (
+      data.orcaState === 'ready'
+        ? data.previewId !== undefined
+        : data.previewId === undefined && data.candidates.length === 0
+    )),
+  'workspace.orca.import': z.strictObject({
+    outcome: z.enum(['imported', 'noop']),
+    addedCount: nonNegInt,
+    removedCount: nonNegInt,
+    project: projectRefSchema,
+    projects: z.array(workspaceSummarySchema),
+    notice: safeLabel,
+  }),
 } as const;
 
 export type DesktopActionName = keyof typeof desktopDataSchemas;
@@ -600,6 +651,18 @@ export interface DesktopActionHandlers {
   readonly appIconReset?: (
     params: Extract<Request, { action: 'app.icon.reset' }>['params'],
   ) => Promise<DesktopActionOutcome<'app.icon.reset'>>;
+  readonly workspaceAdd?: (
+    params: Extract<Request, { action: 'workspace.add' }>['params'],
+  ) => Promise<DesktopActionOutcome<'workspace.add'>>;
+  readonly workspaceRemove?: (
+    params: Extract<Request, { action: 'workspace.remove' }>['params'],
+  ) => Promise<DesktopActionOutcome<'workspace.remove'>>;
+  readonly workspaceOrcaPreview?: (
+    params: Extract<Request, { action: 'workspace.orca.preview' }>['params'],
+  ) => Promise<DesktopActionOutcome<'workspace.orca.preview'>>;
+  readonly workspaceOrcaImport?: (
+    params: Extract<Request, { action: 'workspace.orca.import' }>['params'],
+  ) => Promise<DesktopActionOutcome<'workspace.orca.import'>>;
 }
 
 export interface ServeWorkbenchOptions {
@@ -785,6 +848,151 @@ function isConsistentConfirmableSerenaPreview(data: DesktopActionDataMap['serena
   return seenHosts.size === 6;
 }
 
+function isUnselectedRef(ref: { projectId: string; rootBindingId: string }): boolean {
+  return ref.projectId === UNSELECTED_PROJECT_ID && ref.rootBindingId === UNSELECTED_ROOT_BINDING_ID;
+}
+
+function projectListed(
+  projects: readonly { projectId: string; rootBindingId: string }[],
+  ref: { projectId: string; rootBindingId: string },
+): boolean {
+  return projects.some(item => item.projectId === ref.projectId && item.rootBindingId === ref.rootBindingId);
+}
+
+function collectEnabledCapabilities(desktop?: DesktopActionHandlers): Array<(typeof DESKTOP_ACTIONS)[number]> {
+  const caps: Array<(typeof DESKTOP_ACTIONS)[number]> = ['health', 'workbench.state'];
+  const entries: ReadonlyArray<readonly [boolean, (typeof DESKTOP_ACTIONS)[number]]> = [
+    [Boolean(desktop?.checkProject), 'project.check'],
+    [Boolean(desktop?.prepareGraph), 'project.prepare-graph'],
+    [Boolean(desktop?.previewTeam), 'team.preview'],
+    [Boolean(desktop?.applyTeam), 'team.apply'],
+    [Boolean(desktop?.applyResource), 'resource.apply'],
+    [Boolean(desktop?.startReview), 'review.start'],
+    [Boolean(desktop?.focusOrigin), 'board.focus'],
+    [Boolean(desktop?.previewSerena), 'serena.preview'],
+    [Boolean(desktop?.confirmSerena), 'serena.confirm'],
+    [Boolean(desktop?.previewTakeover), 'serena.takeover.preview'],
+    [Boolean(desktop?.confirmTakeover), 'serena.takeover.confirm'],
+    [Boolean(desktop?.syncState), 'sync.state'],
+    [Boolean(desktop?.previewKnowledge), 'knowledge.preview'],
+    [Boolean(desktop?.confirmKnowledge), 'knowledge.confirm'],
+    [Boolean(desktop?.connectSync), 'sync.connect'],
+    [Boolean(desktop?.syncAction), 'sync.action'],
+    [Boolean(desktop?.devicesAction), 'devices.action'],
+    [Boolean(desktop?.appIconState), 'app.icon.state'],
+    [Boolean(desktop?.appIconSelect), 'app.icon.select'],
+    [Boolean(desktop?.appIconUpload), 'app.icon.upload'],
+    [Boolean(desktop?.appIconReset), 'app.icon.reset'],
+    [Boolean(desktop?.workspaceAdd), 'workspace.add'],
+    [Boolean(desktop?.workspaceRemove), 'workspace.remove'],
+    [Boolean(desktop?.workspaceOrcaPreview), 'workspace.orca.preview'],
+    [Boolean(desktop?.workspaceOrcaImport), 'workspace.orca.import'],
+  ];
+  for (const [enabled, action] of entries) {
+    if (enabled) caps.push(action);
+  }
+  return caps;
+}
+
+export function createWorkspaceDesktopHandlers(
+  workspaces: WorkspaceService,
+  extraDesktop?: DesktopActionHandlers,
+): DesktopActionHandlers {
+  const handlers: DesktopActionHandlers = {
+    ...extraDesktop,
+    async workbenchState(params) {
+      if (params.mode !== 'real') {
+        return { ok: false, code: 'action-unavailable' };
+      }
+      const { project, projects } = await workspaces.resolveWorkbenchSelection(
+        params.projectId,
+        params.rootBindingId,
+      );
+      return {
+        ok: true,
+        data: {
+          mode: 'real',
+          project,
+          projects,
+          capabilities: collectEnabledCapabilities(handlers),
+          configured: false,
+          workflow: { state: 'not-integrated', actionable: false, reasonCode: 'workflow-not-connected' },
+          readiness: {
+            state: 'unverified',
+            graph: 'unverified',
+            workflow: 'unverified',
+            tools: [
+              { id: 'graphifyy', state: 'unverified', required: true },
+              { id: 'serena', state: 'unverified', required: false },
+              { id: 'magpie', state: 'disconnected', required: false },
+            ],
+            blockers: [],
+          },
+          templates: [],
+          inventory: { state: 'disconnected', guidance: 'install-or-open-magpie' },
+          serena: { managedBy: 'independent', state: 'unverified' },
+          board: [],
+        },
+      };
+    },
+    async workspaceAdd(params) {
+      const result = await workspaces.addWorkspace(params.path);
+      if (!result.ok) return result;
+      return {
+        ok: true,
+        data: {
+          outcome: result.outcome,
+          workspace: result.workspace,
+          project: result.project,
+          projects: result.projects,
+          notice: result.notice,
+        },
+      };
+    },
+    async workspaceRemove(params) {
+      const result = await workspaces.removeWorkspace(params.projectId, params.rootBindingId);
+      return {
+        ok: true,
+        data: {
+          outcome: result.outcome,
+          project: result.project,
+          projects: result.projects,
+          notice: result.notice,
+        },
+      };
+    },
+    async workspaceOrcaPreview() {
+      const result = await workspaces.previewOrcaWorkspaces();
+      return {
+        ok: true,
+        data: {
+          orcaState: result.orcaState,
+          ...(result.previewId ? { previewId: result.previewId } : {}),
+          truncated: result.truncated,
+          candidates: result.candidates,
+          notice: result.notice,
+        },
+      };
+    },
+    async workspaceOrcaImport(params) {
+      const result = await workspaces.importOrcaWorkspaces(params);
+      if (!result.ok) return result;
+      return {
+        ok: true,
+        data: {
+          outcome: result.outcome,
+          addedCount: result.addedCount,
+          removedCount: result.removedCount,
+          project: result.project,
+          projects: result.projects,
+          notice: result.notice,
+        },
+      };
+    },
+  };
+  return handlers;
+}
+
 function buildDesktopActionMap(
   handlers: ActionMap,
   options?: ServeWorkbenchOptions,
@@ -806,9 +1014,53 @@ function buildDesktopActionMap(
       return { ok: false, code: 'invalid-response' };
     }
     const parsed = dataParsed.data as DesktopActionDataMap[K];
-    if ('project' in parsed && 'projectId' in params && 'rootBindingId' in params) {
+    const isWorkspaceMgmt =
+      action === 'workspace.add'
+      || action === 'workspace.remove'
+      || action === 'workspace.orca.preview'
+      || action === 'workspace.orca.import';
+    if (!isWorkspaceMgmt && action !== 'workbench.state' && 'project' in parsed && parsed.project && 'projectId' in params && 'rootBindingId' in params) {
       if (parsed.project.projectId !== params.projectId || parsed.project.rootBindingId !== params.rootBindingId) {
         return { ok: false, code: 'project-mismatch' };
+      }
+    }
+    if (action === 'workbench.state') {
+      const stateParams = params as Extract<Request, { action: 'workbench.state' }>['params'];
+      const stateData = parsed as DesktopActionDataMap['workbench.state'];
+      const exactMatch =
+        stateData.project.projectId === stateParams.projectId
+        && stateData.project.rootBindingId === stateParams.rootBindingId;
+      const fellBackUnselected =
+        isUnselectedRef(stateData.project)
+        && !stateData.configured
+        && stateData.board.length === 0
+        && !stateData.run;
+      const autoSelectedFromUnselected =
+        isUnselectedRef(stateParams)
+        && projectListed(stateData.projects, stateData.project);
+      if (!exactMatch && !fellBackUnselected && !autoSelectedFromUnselected) {
+        return { ok: false, code: 'project-mismatch' };
+      }
+      if (stateData.board.some(row => row.ref.projectId !== stateData.project.projectId)) {
+        return { ok: false, code: 'project-mismatch' };
+      }
+      if (stateData.run && (
+        stateData.run.projectId !== stateData.project.projectId
+        || stateData.run.rootBindingId !== stateData.project.rootBindingId
+      )) {
+        return { ok: false, code: 'project-mismatch' };
+      }
+    }
+    if (action === 'workspace.add') {
+      const addData = parsed as DesktopActionDataMap['workspace.add'];
+      if (addData.project && addData.projects && !isUnselectedRef(addData.project) && !projectListed(addData.projects, addData.project)) {
+        return { ok: false, code: 'invalid-response' };
+      }
+    }
+    if (action === 'workspace.remove' || action === 'workspace.orca.import') {
+      const wsData = parsed as DesktopActionDataMap['workspace.remove'] | DesktopActionDataMap['workspace.orca.import'];
+      if (!isUnselectedRef(wsData.project) && !projectListed(wsData.projects, wsData.project)) {
+        return { ok: false, code: 'invalid-response' };
       }
     }
     if ('ref' in parsed && 'projectId' in params) {
@@ -825,7 +1077,7 @@ function buildDesktopActionMap(
         return { ok: false, code: 'invalid-response' };
       }
     }
-    if ('run' in parsed && parsed.run && 'projectId' in params && 'rootBindingId' in params) {
+    if (action !== 'workbench.state' && 'run' in parsed && parsed.run && 'projectId' in params && 'rootBindingId' in params) {
       if (parsed.run.projectId !== params.projectId || parsed.run.rootBindingId !== params.rootBindingId) {
         return { ok: false, code: 'project-mismatch' };
       }
@@ -836,7 +1088,7 @@ function buildDesktopActionMap(
         }
       }
     }
-    if ('board' in parsed && 'projectId' in params && parsed.board.some(row => row.ref.projectId !== params.projectId)) {
+    if (action !== 'workbench.state' && 'board' in parsed && 'projectId' in params && parsed.board.some(row => row.ref.projectId !== params.projectId)) {
       return { ok: false, code: 'project-mismatch' };
     }
     if (action === 'workbench.state') {
@@ -981,6 +1233,7 @@ function buildDesktopActionMap(
           mode: 'real',
           project: { projectId: params.projectId, rootBindingId: params.rootBindingId },
           projects: [],
+          capabilities: collectEnabledCapabilities(desktop),
           configured: false,
           workflow: { state: 'not-integrated', actionable: false, reasonCode: 'workflow-not-connected' },
           readiness: {
@@ -1022,6 +1275,10 @@ function buildDesktopActionMap(
     'app.icon.select': params => runDesktop('app.icon.select', params, desktop?.appIconSelect ? () => desktop.appIconSelect!(params) : undefined),
     'app.icon.upload': params => runDesktop('app.icon.upload', params, desktop?.appIconUpload ? () => desktop.appIconUpload!(params) : undefined),
     'app.icon.reset': params => runDesktop('app.icon.reset', params, desktop?.appIconReset ? () => desktop.appIconReset!(params) : undefined),
+    'workspace.add': params => runDesktop('workspace.add', params, desktop?.workspaceAdd ? () => desktop.workspaceAdd!(params) : undefined),
+    'workspace.remove': params => runDesktop('workspace.remove', params, desktop?.workspaceRemove ? () => desktop.workspaceRemove!(params) : undefined),
+    'workspace.orca.preview': params => runDesktop('workspace.orca.preview', params, desktop?.workspaceOrcaPreview ? () => desktop.workspaceOrcaPreview!(params) : undefined),
+    'workspace.orca.import': params => runDesktop('workspace.orca.import', params, desktop?.workspaceOrcaImport ? () => desktop.workspaceOrcaImport!(params) : undefined),
   };
 }
 
@@ -1228,7 +1485,10 @@ export async function serveWorkbench(
 async function main(): Promise<void> {
   const [, , home, bootstrap] = process.argv;
   if (!home || (bootstrap && bootstrap !== '--bootstrap-fd3')) throw new Error('invalid-launch');
-  const service = await serveWorkbench(home, {});
+  const workspaces = createWorkspaceService(home);
+  const service = await serveWorkbench(home, {}, {
+    desktop: createWorkspaceDesktopHandlers(workspaces),
+  });
   try {
     if (bootstrap) {
       const pipe = fstatSync(BOOTSTRAP_FD);

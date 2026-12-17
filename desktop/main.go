@@ -254,6 +254,25 @@ func main() {
 		log.Fatalf("baton: %v", err)
 	}
 	shell.bridge.iconManager = iconMgr
+	shell.bridge.setWorkspacePicker(func() (string, bool, error) {
+		dialog := app.Dialog.OpenFile().
+			SetTitle("选择 Git 工作区目录").
+			SetMessage("请选择包含 .git 的本机项目目录（支持普通仓库与 Git worktree）").
+			SetButtonText("添加工作区").
+			CanChooseFiles(false).
+			CanChooseDirectories(true)
+		if win, ok := app.Window.GetByName(mainWindowName); ok {
+			dialog.AttachToWindow(win)
+		}
+		path, pickErr := dialog.PromptForSingleSelection()
+		if pickErr != nil {
+			return "", false, pickErr
+		}
+		if strings.TrimSpace(path) == "" {
+			return "", true, nil
+		}
+		return path, false, nil
+	})
 	app.RegisterService(application.NewService(shell.bridge))
 	app.Menu.Set(appMenu(app))
 	app.Event.OnApplicationEvent(events.Mac.ApplicationDidFinishLaunching, func(*application.ApplicationEvent) {

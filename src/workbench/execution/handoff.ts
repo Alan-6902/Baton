@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { lstatSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
@@ -10,6 +9,7 @@ import {
   readPrivateFile,
   writePrivateFileAtomic,
 } from '../storage.js';
+import { workspaceKeyForRealRoot } from '../workspaces.js';
 
 export const HANDOFF_ERROR_CODES = Object.freeze([
   'invalid-ref',
@@ -99,7 +99,6 @@ interface AuthorizedAttemptEntry {
 
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:/;
-const WORKSPACE_HASH_LENGTH = 16;
 const HANDOFF_FILE_NAME = 'local-handoff-artifacts.json';
 const HANDOFF_SCHEMA_VERSION = 1;
 
@@ -171,11 +170,6 @@ function sameRef(a: Readonly<Ref>, b: Readonly<Ref>): boolean {
     a.taskId === b.taskId &&
     a.attemptId === b.attemptId
   );
-}
-
-function workspaceKeyForRealRoot(realRoot: string): string {
-  const digest = createHash('sha256').update(realRoot).digest('hex').slice(0, WORKSPACE_HASH_LENGTH);
-  return `ws-${digest}`;
 }
 
 function isWithinRoot(realRoot: string, candidatePath: string): boolean {

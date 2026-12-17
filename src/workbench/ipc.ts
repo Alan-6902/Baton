@@ -33,6 +33,10 @@ export const DESKTOP_ACTIONS = Object.freeze([
   'app.icon.select',
   'app.icon.upload',
   'app.icon.reset',
+  'workspace.add',
+  'workspace.remove',
+  'workspace.orca.preview',
+  'workspace.orca.import',
 ] as const);
 
 export const BUILTIN_APP_ICON_IDS = Object.freeze([
@@ -361,6 +365,33 @@ const request = z.discriminatedUnion('action', [
     ...envelope,
     action: z.literal('app.icon.reset'),
     params: z.strictObject({}),
+  }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('workspace.add'),
+    params: z.strictObject({
+      mode: z.literal('real'),
+      path: z.string().min(1).max(2048).refine(value => value.startsWith('/') && !value.includes('\0')),
+    }),
+  }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('workspace.remove'),
+    params: z.strictObject({ ...projectParams }),
+  }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('workspace.orca.preview'),
+    params: z.strictObject({}),
+  }),
+  z.strictObject({
+    ...envelope,
+    action: z.literal('workspace.orca.import'),
+    params: z.strictObject({
+      previewId: runIdSchema,
+      candidateIds: z.array(runIdSchema).max(500),
+      removeCandidateIds: z.array(runIdSchema).max(500).optional(),
+    }),
   }),
 ]);
 

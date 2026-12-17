@@ -1,9 +1,10 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, sep } from 'node:path';
 import { z } from 'zod';
 import type { ProjectRef } from '../contracts.js';
+import { workspaceKeyForRealRoot } from '../workspaces.js';
 import {
   BACKENDS,
   CLI_IDS,
@@ -36,7 +37,6 @@ const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 const VERSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const WINDOWS_DRIVE_PATTERN = /^[A-Za-z]:/;
 const GLOB_META_PATTERN = /[*?[\]]/;
-const WORKSPACE_HASH_LENGTH = 16;
 
 const idSchema = z.string().regex(ID_PATTERN);
 const versionSchema = z.string().regex(VERSION_PATTERN);
@@ -234,11 +234,6 @@ function verifyScopeWithinRealRoot(scope: string, realRoot: string): void {
       throw new ScheduleCompileError('invalid-scope');
     }
   }
-}
-
-function workspaceKeyForRealRoot(realRoot: string): string {
-  const digest = createHash('sha256').update(realRoot).digest('hex').slice(0, WORKSPACE_HASH_LENGTH);
-  return `ws-${digest}`;
 }
 
 interface NormalizedRole {

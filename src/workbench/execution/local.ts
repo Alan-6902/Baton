@@ -1,5 +1,5 @@
 import { type ChildProcess, spawn } from 'node:child_process';
-import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { accessSync, constants as fsConstants, realpathSync, statSync } from 'node:fs';
 import { basename, isAbsolute, join, relative } from 'node:path';
 import { z } from 'zod';
@@ -18,6 +18,7 @@ import {
   readPrivateFile,
   writePrivateFileAtomic,
 } from '../storage.js';
+import { workspaceKeyForRealRoot } from '../workspaces.js';
 import { isOpaqueHandle } from './handoff.js';
 import {
   bindAttempt,
@@ -46,7 +47,6 @@ import {
   type TmuxServerIdentity,
 } from './tmux.js';
 
-const WORKSPACE_HASH_LENGTH = 16;
 const SAFE_EXEC_PATH = '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin';
 const DEFAULT_CANCEL_TIMEOUT_MS = 1500;
 const POLL_INTERVAL_MS = 40;
@@ -308,14 +308,6 @@ interface AttemptRecord {
 
 function attemptKeyOf(ref: Ref): string {
   return `${ref.projectId}/${ref.runId}/${ref.taskId}/${ref.attemptId}`;
-}
-
-function workspaceKeyForRealRoot(realRoot: string): string {
-  const digest = createHash('sha256')
-    .update(realRoot)
-    .digest('hex')
-    .slice(0, WORKSPACE_HASH_LENGTH);
-  return `ws-${digest}`;
 }
 
 function isWithinRoot(realRoot: string, candidatePath: string): boolean {

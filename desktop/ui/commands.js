@@ -27,7 +27,26 @@ export const ALLOWED_ACTIONS = Object.freeze([
   'app.icon.select',
   'app.icon.upload',
   'app.icon.reset',
+  'workspace.add',
+  'workspace.remove',
+  'workspace.orca.preview',
+  'workspace.orca.import',
 ]);
+
+const WORKSPACE_ACTION_SET = new Set([
+  'workspace.add',
+  'workspace.remove',
+  'workspace.orca.preview',
+  'workspace.orca.import',
+]);
+const UNSELECTED_PROJECT_ID = 'proj-unselected';
+const UNSELECTED_ROOT_BINDING_ID = 'root-unselected';
+const ALLOWED_WORKSPACE_SOURCES = new Set(['manual', 'orca']);
+const ALLOWED_WORKSPACE_ADD_OUTCOMES = new Set(['added', 'existing', 'cancelled']);
+const ALLOWED_WORKSPACE_REMOVE_OUTCOMES = new Set(['removed', 'not-found']);
+const ALLOWED_ORCA_STATES = new Set(['ready', 'not-installed', 'not-running', 'failed']);
+const ALLOWED_ORCA_CANDIDATE_STATUSES = new Set(['new', 'existing', 'missing']);
+const ALLOWED_ORCA_IMPORT_OUTCOMES = new Set(['imported', 'noop']);
 
 const APP_ICON_ACTION_SET = new Set([
   'app.icon.state',
@@ -166,7 +185,7 @@ export const ERROR_MESSAGES = Object.freeze({
   'bridge-rejected': '请求不符合安全白名单要求，已被本地桥接拦截。',
   'service-unavailable': '暂时无法连接本机任务服务，当前仅可离线预览。',
   'service-rejected': '本机任务服务拒绝了此次请求。',
-  'action-unavailable': '当前服务或模式尚未接入该受控能力。',
+  'action-unavailable': '该功能在当前版本尚未接入',
   'workflow-not-connected': 'Super-X 流程入口尚未接入（任务 4 与任务 17 暂缓），不可执行。',
   'project-mismatch': '请求引用的项目绑定与当前受控工作区不一致，已阻止操作。',
   'dependency-missing': '存在未满足的必要前置条件或缺失模型，已阻止操作。',
@@ -229,6 +248,7 @@ export const STATUS_META = Object.freeze({
   applied: Object.freeze({ label: '已挂载', icon: 'ring', tone: 'info' }),
   verified: Object.freeze({ label: '已核验', icon: 'check', tone: 'ok' }),
   new: Object.freeze({ label: '新增', icon: 'play', tone: 'info' }),
+  existing: Object.freeze({ label: '已存在', icon: 'check', tone: 'neutral' }),
   unchanged: Object.freeze({ label: '无变化', icon: 'check', tone: 'neutral' }),
   conflict: Object.freeze({ label: '有冲突', icon: 'cross', tone: 'danger' }),
   nonportable: Object.freeze({ label: '仅本机不可迁移', icon: 'lock', tone: 'warn' }),
@@ -420,6 +440,45 @@ export function validateActionRef(action, ref) {
       return { ok: true, params: { iconId: input.iconId } };
     }
     return Object.keys(input).length === 0 ? { ok: true, params: {} } : { ok: false, code: 'bridge-rejected' };
+  }
+
+  if (WORKSPACE_ACTION_SET.has(action)) {
+    if (action === 'workspace.add') {
+      if (!hasOnlyKeys(input, ['mode']) || input.mode !== 'real') {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      return { ok: true, params: { mode: 'real' } };
+    }
+    if (action === 'workspace.remove') {
+      if (!hasOnlyKeys(input, ['projectId', 'rootBindingId']) || !validId(input.projectId) || !validId(input.rootBindingId)) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      return { ok: true, params: { projectId: input.projectId, rootBindingId: input.rootBindingId } };
+    }
+    if (action === 'workspace.orca.preview') {
+      return Object.keys(input).length === 0 ? { ok: true, params: {} } : { ok: false, code: 'bridge-rejected' };
+    }
+    if (action === 'workspace.orca.import') {
+      if (!hasOnlyKeys(input, ['previewId', 'candidateIds'], ['removeCandidateIds'])
+        || !validId(input.previewId)
+        || !Array.isArray(input.candidateIds)
+        || input.candidateIds.length > 500
+        || !input.candidateIds.every(item => validId(item))) {
+        return { ok: false, code: 'bridge-rejected' };
+      }
+      if (input.removeCandidateIds !== undefined) {
+        if (!Array.isArray(input.removeCandidateIds)
+          || input.removeCandidateIds.length > 500
+          || !input.removeCandidateIds.every(item => validId(item))) {
+          return { ok: false, code: 'bridge-rejected' };
+        }
+      }
+      const params = Object.assign(
+        { previewId: input.previewId, candidateIds: [...input.candidateIds] },
+        input.removeCandidateIds !== undefined ? { removeCandidateIds: [...input.removeCandidateIds] } : {},
+      );
+      return { ok: true, params };
+    }
   }
 
   const projectId = input.projectId;
@@ -767,6 +826,62 @@ function verifyAppIconStateData(st) {
 }
 
 /**
+ * @param {any} text
+ * @returns {boolean}
+ */
+function isSafeUiText(text) {
+  return typeof text === 'string' && text.length > 0 && text.length <= 160 && !/[\r\n\0]/.test(text) && !text.includes('/Users/');
+}
+
+/**
+ * @param {any} item
+ * @returns {boolean}
+ */
+function isValidWorkspaceSummary(item) {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+  if (!hasOnlyKeys(item, ['projectId', 'rootBindingId', 'label'], ['location', 'source', 'repoName', 'branch'])) {
+    return false;
+  }
+  if (!validId(item.projectId) || !validId(item.rootBindingId) || !isSafeUiText(item.label)) {
+    return false;
+  }
+  if (item.location !== undefined && !isSafeUiText(item.location)) return false;
+  if (item.source !== undefined && !ALLOWED_WORKSPACE_SOURCES.has(item.source)) return false;
+  if (item.repoName !== undefined && !isSafeUiText(item.repoName)) return false;
+  if (item.branch !== undefined && !isSafeUiText(item.branch)) return false;
+  return true;
+}
+
+/**
+ * @param {any} proj
+ * @returns {boolean}
+ */
+function isValidProjectRef(proj) {
+  return Boolean(
+    proj && typeof proj === 'object' && !Array.isArray(proj)
+    && hasOnlyKeys(proj, ['projectId', 'rootBindingId'])
+    && validId(proj.projectId) && validId(proj.rootBindingId),
+  );
+}
+
+/**
+ * @param {any} proj
+ * @returns {boolean}
+ */
+function isUnselectedProject(proj) {
+  return Boolean(proj && proj.projectId === UNSELECTED_PROJECT_ID && proj.rootBindingId === UNSELECTED_ROOT_BINDING_ID);
+}
+
+/**
+ * @param {readonly any[]} list
+ * @param {{ projectId: string, rootBindingId: string }} proj
+ * @returns {boolean}
+ */
+function projectListContains(list, proj) {
+  return list.some(item => item.projectId === proj.projectId && item.rootBindingId === proj.rootBindingId);
+}
+
+/**
  * 按动作校验返回投影结构、必需字段与引用一致性，拒绝缺 data、缺 project、引用错配或伪流程成功。
  * @param {string} action
  * @param {Record<string, any>} params
@@ -785,26 +900,90 @@ function verifyActionReplyData(action, params, data) {
       && typeof data.notice === 'string' && data.notice.length > 0 && data.notice.length <= 160
       && verifyAppIconStateData(data.state);
   }
-  const proj = data.project;
-  if (!proj || typeof proj !== 'object' || Array.isArray(proj)
-    || !hasOnlyKeys(proj, ['projectId', 'rootBindingId'])
-    || proj.projectId !== params.projectId
-    || proj.rootBindingId !== params.rootBindingId) {
+  if (WORKSPACE_ACTION_SET.has(action)) {
+    if (containsForbiddenSecretOrPath(data, 0)) return false;
+    if (action === 'workspace.add') {
+      if (!hasOnlyKeys(data, ['outcome', 'notice'], ['workspace', 'project', 'projects'])
+        || !ALLOWED_WORKSPACE_ADD_OUTCOMES.has(data.outcome)
+        || !isSafeUiText(data.notice)) {
+        return false;
+      }
+      if (data.outcome === 'cancelled') {
+        return data.workspace === undefined && data.project === undefined && data.projects === undefined;
+      }
+      return isValidWorkspaceSummary(data.workspace)
+        && isValidProjectRef(data.project)
+        && Array.isArray(data.projects)
+        && data.projects.every(isValidWorkspaceSummary)
+        && (isUnselectedProject(data.project) || projectListContains(data.projects, data.project));
+    }
+    if (action === 'workspace.remove') {
+      return hasOnlyKeys(data, ['outcome', 'project', 'projects', 'notice'])
+        && ALLOWED_WORKSPACE_REMOVE_OUTCOMES.has(data.outcome)
+        && isSafeUiText(data.notice)
+        && isValidProjectRef(data.project)
+        && Array.isArray(data.projects)
+        && data.projects.every(isValidWorkspaceSummary)
+        && (isUnselectedProject(data.project) || projectListContains(data.projects, data.project));
+    }
+    if (action === 'workspace.orca.preview') {
+      if (!hasOnlyKeys(data, ['orcaState', 'truncated', 'candidates', 'notice'], ['previewId'])
+        || !ALLOWED_ORCA_STATES.has(data.orcaState)
+        || typeof data.truncated !== 'boolean'
+        || !Array.isArray(data.candidates)
+        || !isSafeUiText(data.notice)) {
+        return false;
+      }
+      const validCandidates = data.candidates.every((/** @type {any} */ c) => (
+        c && typeof c === 'object' && !Array.isArray(c)
+        && hasOnlyKeys(c, ['candidateId', 'label', 'location', 'status'], ['repoName', 'branch'])
+        && validId(c.candidateId)
+        && isSafeUiText(c.label)
+        && isSafeUiText(c.location)
+        && ALLOWED_ORCA_CANDIDATE_STATUSES.has(c.status)
+        && (c.repoName === undefined || isSafeUiText(c.repoName))
+        && (c.branch === undefined || isSafeUiText(c.branch))
+      ));
+      if (!validCandidates) return false;
+      if (data.orcaState === 'ready') {
+        return validId(data.previewId);
+      }
+      return data.previewId === undefined && data.candidates.length === 0;
+    }
+    if (action === 'workspace.orca.import') {
+      return hasOnlyKeys(data, ['outcome', 'addedCount', 'removedCount', 'project', 'projects', 'notice'])
+        && ALLOWED_ORCA_IMPORT_OUTCOMES.has(data.outcome)
+        && Number.isSafeInteger(data.addedCount) && data.addedCount >= 0
+        && Number.isSafeInteger(data.removedCount) && data.removedCount >= 0
+        && isSafeUiText(data.notice)
+        && isValidProjectRef(data.project)
+        && Array.isArray(data.projects)
+        && data.projects.every(isValidWorkspaceSummary)
+        && (isUnselectedProject(data.project) || projectListContains(data.projects, data.project));
+    }
     return false;
   }
 
-  const checkBoard = (/** @type {any} */ rows) => Array.isArray(rows) && rows.every((/** @type {any} */ row) => (
-    row && typeof row === 'object' && !Array.isArray(row)
-    && hasOnlyKeys(row, ['ref', 'source', 'roleId', 'phase', 'ownerEpoch', 'state', 'observedAt'], ['instance', 'jumpRef', 'reasonCode'])
-    && row.ref && typeof row.ref === 'object' && hasOnlyKeys(row.ref, ['projectId', 'runId', 'taskId', 'attemptId'])
-    && row.ref.projectId === params.projectId
-  ));
+  const proj = data.project;
+  if (!isValidProjectRef(proj)) return false;
+  if (action !== 'workbench.state' && (proj.projectId !== params.projectId || proj.rootBindingId !== params.rootBindingId)) {
+    return false;
+  }
 
-  const checkRun = (/** @type {any} */ run, /** @type {boolean} */ strictMatch) => (
+  const checkBoard = (/** @type {any} */ rows, /** @type {string} */ expectedProjectId = params.projectId) => (
+    Array.isArray(rows) && rows.every((/** @type {any} */ row) => (
+      row && typeof row === 'object' && !Array.isArray(row)
+      && hasOnlyKeys(row, ['ref', 'source', 'roleId', 'phase', 'ownerEpoch', 'state', 'observedAt'], ['instance', 'jumpRef', 'reasonCode'])
+      && row.ref && typeof row.ref === 'object' && hasOnlyKeys(row.ref, ['projectId', 'runId', 'taskId', 'attemptId'])
+      && row.ref.projectId === expectedProjectId
+    ))
+  );
+
+  const checkRun = (/** @type {any} */ run, /** @type {boolean} */ strictMatch, /** @type {{ projectId: string, rootBindingId: string }} */ expectedRef = { projectId: params.projectId, rootBindingId: params.rootBindingId }) => (
     run && typeof run === 'object' && !Array.isArray(run)
     && hasOnlyKeys(run, ['runId', 'projectId', 'rootBindingId', 'teamId', 'teamVersion', 'backend', 'isolated', 'tasks'])
-    && run.projectId === params.projectId
-    && run.rootBindingId === params.rootBindingId
+    && run.projectId === expectedRef.projectId
+    && run.rootBindingId === expectedRef.rootBindingId
     && run.isolated === true
     && Array.isArray(run.tasks)
     && (!strictMatch || (run.teamId === params.templateId && run.backend === params.backend))
@@ -820,9 +999,10 @@ function verifyActionReplyData(action, params, data) {
 
   switch (action) {
     case 'workbench.state': {
+      if (containsForbiddenSecretOrPath(data, 0)) return false;
       if (!hasOnlyKeys(data,
         ['mode', 'project', 'projects', 'configured', 'workflow', 'readiness', 'templates', 'inventory', 'serena', 'board'],
-        ['activeTeam', 'run'])) {
+        ['capabilities', 'activeTeam', 'run'])) {
         return false;
       }
       const wf = data.workflow;
@@ -831,11 +1011,26 @@ function verifyActionReplyData(action, params, data) {
         || wf.state !== 'not-integrated' || wf.actionable !== false || wf.reasonCode !== 'workflow-not-connected') {
         return false;
       }
-      if (!checkReadiness(data.readiness) || !Array.isArray(data.projects) || !Array.isArray(data.templates)
-        || !data.inventory || typeof data.inventory !== 'object' || !checkBoard(data.board)) {
+      if (!Array.isArray(data.projects) || !data.projects.every(isValidWorkspaceSummary)) {
         return false;
       }
-      if (data.run !== undefined && !checkRun(data.run, false)) return false;
+      if (data.capabilities !== undefined) {
+        if (!Array.isArray(data.capabilities) || !data.capabilities.every((/** @type {any} */ cap) => typeof cap === 'string' && ALLOWED_ACTION_SET.has(cap))) {
+          return false;
+        }
+      }
+      const exactProj = proj.projectId === params.projectId && proj.rootBindingId === params.rootBindingId;
+      const fellBackUnselected = isUnselectedProject(proj) && !data.configured && Array.isArray(data.board) && data.board.length === 0 && data.run === undefined;
+      const autoSelected = isUnselectedProject(params) && projectListContains(data.projects, proj);
+      if (!exactProj && !fellBackUnselected && !autoSelected) {
+        return false;
+      }
+      if (!checkReadiness(data.readiness) || !Array.isArray(data.templates)
+        || !data.inventory || typeof data.inventory !== 'object' || !checkBoard(data.board, proj.projectId)) {
+        return false;
+      }
+      if (isUnselectedProject(proj) && data.board.length > 0) return false;
+      if (data.run !== undefined && !checkRun(data.run, false, proj)) return false;
       return true;
     }
     case 'project.check':
@@ -1207,7 +1402,7 @@ export async function dispatchAction(id, ref, options) {
       }
       if (!verifyActionReplyData(id, checked.params, reply.data)) {
         const proj = reply.data && typeof reply.data === 'object' ? reply.data.project : undefined;
-        const mismatch = proj && (proj.projectId !== checked.projectId || proj.rootBindingId !== checked.rootBindingId);
+        const mismatch = Boolean(proj && checked.projectId && (proj.projectId !== checked.projectId || proj.rootBindingId !== checked.rootBindingId));
         const code = mismatch ? 'project-mismatch' : 'invalid-response';
         return { ok: false, code, message: messageForCode(code), requestId: reqId };
       }
