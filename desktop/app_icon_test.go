@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func makeTestPNG(t *testing.T, w, h int, fill func(x, y int) color.NRGBA) []byte {
@@ -718,5 +719,131 @@ func TestVerifyAppIconStateMapContract(t *testing.T) {
 	badRO["bundleIconReadOnly"] = json.RawMessage(`"false"`)
 	if verifyAppIconStateMap(badRO) {
 		t.Fatal("非布尔 bundleIconReadOnly 应被拒绝")
+	}
+}
+
+func TestAppIconFinderSyncNoDeadlockWhenReenteringManager(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "baton-home")
+	mgr := newAppIconManager(home, windowFiles, func([]byte) error { return nil }, nil)
+
+	reenterCount := 0
+	mgr.setFinderApplier(func(_ []byte) (bool, bool) {
+		reenterCount++
+		if _, err := mgr.State(); err != nil {
+			t.Errorf("finderApplier 内调用 State 失败: %v", err)
+		}
+		if _, _, err := mgr.ReadCurrentPNG(); err != nil {
+			t.Errorf("finderApplier 内调用 ReadCurrentPNG 失败: %v", err)
+		}
+		return true, true
+	})
+
+	customSrc := filepath.Join(t.TempDir(), "reenter.png")
+	if err := os.WriteFile(customSrc, makeTestPNG(t, 64, 64, func(_, _ int) color.NRGBA {
+		return color.NRGBA{R: 100, G: 200, B: 80, A: 255}
+	}), 0o644); err != nil {
+		t.Fatalf("write png: %v", err)
+	}
+
+	runBounded := func(label string, fn func() error) {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() {
+			done <- fn()
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("%s 失败: %v", label, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s 在 finderApplier 重入 manager 锁时发生死锁超时", label)
+		}
+	}
+
+	runBounded("Select", func() error {
+		res, err := mgr.Select("tech-04")
+		if err != nil {
+			return err
+		}
+		if res.State.FinderIcon != finderIconApplied {
+			t.Errorf("Select 返回 finderIcon 应为 applied，实际 %q", res.State.FinderIcon)
+		}
+		return nil
+	})
+	runBounded("ImportCustomFile", func() error {
+		res, err := mgr.ImportCustomFile(customSrc)
+		if err != nil {
+			return err
+		}
+		if res.State.FinderIcon != finderIconApplied {
+			t.Errorf("ImportCustomFile 返回 finderIcon 应为 applied，实际 %q", res.State.FinderIcon)
+		}
+		return nil
+	})
+	runBounded("Reset", func() error {
+		res, err := mgr.Reset()
+		if err != nil {
+			return err
+		}
+		if res.State.FinderIcon != finderIconDefault {
+			t.Errorf("Reset 返回 finderIcon 应为 default，实际 %q", res.State.FinderIcon)
+		}
+		return nil
+	})
+	runBounded("ApplyCurrentIcon", func() error {
+		return mgr.ApplyCurrentIcon()
+	})
+	if reenterCount != 4 {
+		t.Fatalf("4 条路径均应触发无锁重入校验，实际 %d 次", reenterCount)
+	}
+
+	// 验证解锁窗口期间若有并发新选择，旧同步不会覆盖新选择的 finderIcon，同时旧调用自身仍返回旧同步结果。
+	enteredFirst := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	mgr.setFinderApplier(func(pngBytes []byte) (bool, bool) {
+		select {
+		case <-enteredFirst:
+			return true, true
+		default:
+			close(enteredFirst)
+			<-releaseFirst
+			return false, true
+		}
+	})
+
+	type selectOut struct {
+		res appIconActionPayload
+		err error
+	}
+	firstCh := make(chan selectOut, 1)
+	go func() {
+		res, err := mgr.Select("pixel-02")
+		firstCh <- selectOut{res: res, err: err}
+	}()
+	select {
+	case <-enteredFirst:
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待首次 Select 进入 finderApplier 超时")
+	}
+
+	secondRes, err := mgr.Select("pixel-03")
+	if err != nil || secondRes.State.FinderIcon != finderIconApplied {
+		t.Fatalf("并发第二次 Select 应成功且 finderIcon=applied: res=%+v err=%v", secondRes, err)
+	}
+	close(releaseFirst)
+
+	var first selectOut
+	select {
+	case first = <-firstCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待首次 Select 返回超时")
+	}
+	if first.err != nil || first.res.State.FinderIcon != finderIconFailed {
+		t.Fatalf("首次 Select 返回载荷应反映本次同步结果 failed: res=%+v err=%v", first.res, first.err)
+	}
+	finalState, err := mgr.State()
+	if err != nil || finalState.IconID != "pixel-03" || finalState.FinderIcon != finderIconApplied {
+		t.Fatalf("旧同步不得覆盖新选择的 finderIcon: finalState=%+v err=%v", finalState, err)
 	}
 }

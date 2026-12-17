@@ -573,119 +573,168 @@ func (m *appIconManager) saveSelectionLocked(sel storedAppIconSelection) error {
 	return writePrivateFileAtomic(m.home, m.iconDir(), m.stateFilePath(), encoded)
 }
 
-// Select 切换到指定内置图标或已保存的自定义图标。
-func (m *appIconManager) Select(iconID string) (appIconActionPayload, error) {
+func (m *appIconManager) finishFinderSync(
+	applier appIconFinderApplier,
+	nextSel storedAppIconSelection,
+	targetPNG []byte,
+	rev string,
+	customRev string,
+	outcome string,
+	notice string,
+	failedNotice string,
+) appIconActionPayload {
+	finderStatus := syncFinderIcon(applier, isDefaultAppIconSelection(nextSel), targetPNG)
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	_, customBytes, customRev := m.loadPersistedLocked()
-	var nextSel storedAppIconSelection
-	var targetPNG []byte
-	var notice string
-	var failedFinderNotice string
-
-	if iconID == appIconCustomID {
-		if len(customBytes) == 0 {
-			return appIconActionPayload{}, &appIconError{code: errCodeIconDecodeFailed}
-		}
-		nextSel = storedAppIconSelection{
-			Version:        appIconStateVersion,
-			Mode:           appIconModeCustom,
-			IconID:         appIconCustomID,
-			CustomRevision: customRev,
-		}
-		targetPNG = customBytes
-		notice = "已切换为本机自定义应用图标，重启后仍会保留。"
-		failedFinderNotice = "已切换为本机自定义应用图标，但访达图标写入失败，重启后会自动重试。"
-	} else {
-		meta, ok := builtinAppIconIndex[iconID]
-		if !ok {
-			return appIconActionPayload{}, errBridgeRejected
-		}
-		raw, err := m.readBuiltinPNG(iconID)
-		if err != nil {
-			return appIconActionPayload{}, err
-		}
-		nextSel = storedAppIconSelection{
-			Version:        appIconStateVersion,
-			Mode:           appIconModeBuiltin,
-			IconID:         iconID,
-			CustomRevision: customRev,
-		}
-		targetPNG = raw
-		notice = "已切换为内置图标「" + meta.Label + "」，重启后仍会保留。"
-		failedFinderNotice = "已切换为内置图标「" + meta.Label + "」，但访达图标写入失败，重启后会自动重试。"
+	if m.selected == nextSel && m.lastRev == rev {
+		m.finderIcon = finderStatus
 	}
-
-	// 先在平台应用，再原子落盘；若落盘失败则回滚平台图标，确保任何失败都保留原选择。
-	prevSel, prevCustomBytes, _ := m.loadPersistedLocked()
-	prevPNG, _, _ := m.activePNGForSelectionLocked(prevSel, prevCustomBytes)
-	if m.applier != nil {
-		if err := m.applier(append([]byte(nil), targetPNG...)); err != nil {
-			return appIconActionPayload{}, &appIconError{code: errCodeIconApplyFailed}
-		}
-	}
-	if err := m.saveSelectionLocked(nextSel); err != nil {
-		if m.applier != nil && len(prevPNG) > 0 {
-			_ = m.applier(append([]byte(nil), prevPNG...))
-		}
-		return appIconActionPayload{}, &appIconError{code: errCodeIconApplyFailed}
-	}
-	m.selected = nextSel
-	m.lastPNG = targetPNG
-	m.lastRev = revisionOf(targetPNG)
-	m.finderIcon = syncFinderIcon(m.finderApplier, isDefaultAppIconSelection(nextSel), targetPNG)
-	if m.finderIcon == finderIconFailed {
-		notice = failedFinderNotice
+	state := m.buildStatePayloadLocked(nextSel, targetPNG, customRev)
+	m.mu.Unlock()
+	state.FinderIcon = finderStatus
+	if finderStatus == finderIconFailed {
+		notice = failedNotice
 	}
 	return appIconActionPayload{
-		Outcome: "applied",
+		Outcome: outcome,
 		Notice:  notice,
-		State:   m.buildStatePayloadLocked(nextSel, targetPNG, customRev),
-	}, nil
+		State:   state,
+	}
+}
+
+// Select 切换到指定内置图标或已保存的自定义图标。
+func (m *appIconManager) Select(iconID string) (appIconActionPayload, error) {
+	var (
+		nextSel            storedAppIconSelection
+		targetPNG          []byte
+		rev                string
+		customRev          string
+		notice             string
+		failedFinderNotice string
+		finderApplier      appIconFinderApplier
+	)
+	if err := func() error {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+
+		_, customBytes, curCustomRev := m.loadPersistedLocked()
+		customRev = curCustomRev
+
+		if iconID == appIconCustomID {
+			if len(customBytes) == 0 {
+				return &appIconError{code: errCodeIconDecodeFailed}
+			}
+			nextSel = storedAppIconSelection{
+				Version:        appIconStateVersion,
+				Mode:           appIconModeCustom,
+				IconID:         appIconCustomID,
+				CustomRevision: customRev,
+			}
+			targetPNG = customBytes
+			notice = "已切换为本机自定义应用图标，重启后仍会保留。"
+			failedFinderNotice = "已切换为本机自定义应用图标，但访达图标写入失败，重启后会自动重试。"
+		} else {
+			meta, ok := builtinAppIconIndex[iconID]
+			if !ok {
+				return errBridgeRejected
+			}
+			raw, err := m.readBuiltinPNG(iconID)
+			if err != nil {
+				return err
+			}
+			nextSel = storedAppIconSelection{
+				Version:        appIconStateVersion,
+				Mode:           appIconModeBuiltin,
+				IconID:         iconID,
+				CustomRevision: customRev,
+			}
+			targetPNG = raw
+			notice = "已切换为内置图标「" + meta.Label + "」，重启后仍会保留。"
+			failedFinderNotice = "已切换为内置图标「" + meta.Label + "」，但访达图标写入失败，重启后会自动重试。"
+		}
+
+		// 先在平台应用，再原子落盘；若落盘失败则回滚平台图标，确保任何失败都保留原选择。
+		prevSel, prevCustomBytes, _ := m.loadPersistedLocked()
+		prevPNG, _, _ := m.activePNGForSelectionLocked(prevSel, prevCustomBytes)
+		if m.applier != nil {
+			if err := m.applier(append([]byte(nil), targetPNG...)); err != nil {
+				return &appIconError{code: errCodeIconApplyFailed}
+			}
+		}
+		if err := m.saveSelectionLocked(nextSel); err != nil {
+			if m.applier != nil && len(prevPNG) > 0 {
+				_ = m.applier(append([]byte(nil), prevPNG...))
+			}
+			return &appIconError{code: errCodeIconApplyFailed}
+		}
+		rev = revisionOf(targetPNG)
+		m.selected = nextSel
+		m.lastPNG = targetPNG
+		m.lastRev = rev
+		finderApplier = m.finderApplier
+		return nil
+	}(); err != nil {
+		return appIconActionPayload{}, err
+	}
+	return m.finishFinderSync(finderApplier, nextSel, targetPNG, rev, customRev, "applied", notice, failedFinderNotice), nil
 }
 
 // Reset 恢复默认内置原图（pixel-01），同时保留已上传的自定义图以便需要时切回。
 func (m *appIconManager) Reset() (appIconActionPayload, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	var (
+		nextSel       storedAppIconSelection
+		raw           []byte
+		rev           string
+		customRev     string
+		finderApplier appIconFinderApplier
+	)
+	if err := func() error {
+		m.mu.Lock()
+		defer m.mu.Unlock()
 
-	prevSel, prevCustomBytes, customRev := m.loadPersistedLocked()
-	prevPNG, _, _ := m.activePNGForSelectionLocked(prevSel, prevCustomBytes)
-	raw, err := m.readBuiltinPNG(defaultAppIconID)
-	if err != nil {
+		prevSel, prevCustomBytes, curCustomRev := m.loadPersistedLocked()
+		customRev = curCustomRev
+		prevPNG, _, _ := m.activePNGForSelectionLocked(prevSel, prevCustomBytes)
+		loadedRaw, err := m.readBuiltinPNG(defaultAppIconID)
+		if err != nil {
+			return err
+		}
+		raw = loadedRaw
+		nextSel = storedAppIconSelection{
+			Version:        appIconStateVersion,
+			Mode:           appIconModeBuiltin,
+			IconID:         defaultAppIconID,
+			CustomRevision: customRev,
+		}
+		if m.applier != nil {
+			if err := m.applier(append([]byte(nil), raw...)); err != nil {
+				return &appIconError{code: errCodeIconApplyFailed}
+			}
+		}
+		if err := m.saveSelectionLocked(nextSel); err != nil {
+			if m.applier != nil && len(prevPNG) > 0 {
+				_ = m.applier(append([]byte(nil), prevPNG...))
+			}
+			return &appIconError{code: errCodeIconApplyFailed}
+		}
+		rev = revisionOf(raw)
+		m.selected = nextSel
+		m.lastPNG = raw
+		m.lastRev = rev
+		finderApplier = m.finderApplier
+		return nil
+	}(); err != nil {
 		return appIconActionPayload{}, err
 	}
-	nextSel := storedAppIconSelection{
-		Version:        appIconStateVersion,
-		Mode:           appIconModeBuiltin,
-		IconID:         defaultAppIconID,
-		CustomRevision: customRev,
-	}
-	if m.applier != nil {
-		if err := m.applier(append([]byte(nil), raw...)); err != nil {
-			return appIconActionPayload{}, &appIconError{code: errCodeIconApplyFailed}
-		}
-	}
-	if err := m.saveSelectionLocked(nextSel); err != nil {
-		if m.applier != nil && len(prevPNG) > 0 {
-			_ = m.applier(append([]byte(nil), prevPNG...))
-		}
-		return appIconActionPayload{}, &appIconError{code: errCodeIconApplyFailed}
-	}
-	m.selected = nextSel
-	m.lastPNG = raw
-	m.lastRev = revisionOf(raw)
-	m.finderIcon = syncFinderIcon(m.finderApplier, true, nil)
-	notice := "已恢复默认原图（像素指挥官 01），重启后仍会保留。"
-	if m.finderIcon == finderIconFailed {
-		notice = "已恢复默认原图（像素指挥官 01），但访达图标写入失败，重启后会自动重试。"
-	}
-	return appIconActionPayload{
-		Outcome: "reset",
-		Notice:  notice,
-		State:   m.buildStatePayloadLocked(nextSel, raw, customRev),
-	}, nil
+	return m.finishFinderSync(
+		finderApplier,
+		nextSel,
+		raw,
+		rev,
+		customRev,
+		"reset",
+		"已恢复默认原图（像素指挥官 01），重启后仍会保留。",
+		"已恢复默认原图（像素指挥官 01），但访达图标写入失败，重启后会自动重试。",
+	), nil
 }
 
 // Upload 调用系统文件选择器选择本地图片，只读导入、校验并保存为私有副本；取消或失败保留原选择。
@@ -725,55 +774,66 @@ func (m *appIconManager) ImportCustomFile(srcPath string) (appIconActionPayload,
 		return appIconActionPayload{}, &appIconError{code: errCode}
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	var (
+		nextSel       storedAppIconSelection
+		customRev     string
+		finderApplier appIconFinderApplier
+	)
+	if err := func() error {
+		m.mu.Lock()
+		defer m.mu.Unlock()
 
-	prevSel, prevCustomBytes, _ := m.loadPersistedLocked()
-	prevPNG, _, _ := m.activePNGForSelectionLocked(prevSel, prevCustomBytes)
+		prevSel, prevCustomBytes, _ := m.loadPersistedLocked()
+		prevPNG, _, _ := m.activePNGForSelectionLocked(prevSel, prevCustomBytes)
 
-	if m.applier != nil {
-		if err := m.applier(append([]byte(nil), normalizedPNG...)); err != nil {
-			return appIconActionPayload{}, &appIconError{code: errCodeIconApplyFailed}
+		if m.applier != nil {
+			if err := m.applier(append([]byte(nil), normalizedPNG...)); err != nil {
+				return &appIconError{code: errCodeIconApplyFailed}
+			}
 		}
-	}
-	if err := writePrivateFileAtomic(m.home, m.iconDir(), m.customFilePath(), normalizedPNG); err != nil {
-		if m.applier != nil && len(prevPNG) > 0 {
-			_ = m.applier(append([]byte(nil), prevPNG...))
+		if err := writePrivateFileAtomic(m.home, m.iconDir(), m.customFilePath(), normalizedPNG); err != nil {
+			if m.applier != nil && len(prevPNG) > 0 {
+				_ = m.applier(append([]byte(nil), prevPNG...))
+			}
+			return &appIconError{code: errCodeIconApplyFailed}
 		}
-		return appIconActionPayload{}, &appIconError{code: errCodeIconApplyFailed}
-	}
-	customRev := revisionOf(normalizedPNG)
-	nextSel := storedAppIconSelection{
-		Version:        appIconStateVersion,
-		Mode:           appIconModeCustom,
-		IconID:         appIconCustomID,
-		CustomRevision: customRev,
-	}
-	if err := m.saveSelectionLocked(nextSel); err != nil {
-		// 回滚 custom.png 或移除新写入的 custom.png，并恢复平台图标。
-		if len(prevCustomBytes) > 0 {
-			_ = writePrivateFileAtomic(m.home, m.iconDir(), m.customFilePath(), prevCustomBytes)
-		} else {
-			_ = os.Remove(m.customFilePath())
+		customRev = revisionOf(normalizedPNG)
+		nextSel = storedAppIconSelection{
+			Version:        appIconStateVersion,
+			Mode:           appIconModeCustom,
+			IconID:         appIconCustomID,
+			CustomRevision: customRev,
 		}
-		if m.applier != nil && len(prevPNG) > 0 {
-			_ = m.applier(append([]byte(nil), prevPNG...))
+		if err := m.saveSelectionLocked(nextSel); err != nil {
+			// 回滚 custom.png 或移除新写入的 custom.png，并恢复平台图标。
+			if len(prevCustomBytes) > 0 {
+				_ = writePrivateFileAtomic(m.home, m.iconDir(), m.customFilePath(), prevCustomBytes)
+			} else {
+				_ = os.Remove(m.customFilePath())
+			}
+			if m.applier != nil && len(prevPNG) > 0 {
+				_ = m.applier(append([]byte(nil), prevPNG...))
+			}
+			return &appIconError{code: errCodeIconApplyFailed}
 		}
-		return appIconActionPayload{}, &appIconError{code: errCodeIconApplyFailed}
+		m.selected = nextSel
+		m.lastPNG = normalizedPNG
+		m.lastRev = customRev
+		finderApplier = m.finderApplier
+		return nil
+	}(); err != nil {
+		return appIconActionPayload{}, err
 	}
-	m.selected = nextSel
-	m.lastPNG = normalizedPNG
-	m.lastRev = customRev
-	m.finderIcon = syncFinderIcon(m.finderApplier, false, normalizedPNG)
-	notice := "已保存并应用自定义图标（本机私有副本，不依赖原文件，重启保留）。"
-	if m.finderIcon == finderIconFailed {
-		notice = "已保存并应用自定义图标，但访达图标写入失败，重启后会自动重试。"
-	}
-	return appIconActionPayload{
-		Outcome: "applied",
-		Notice:  notice,
-		State:   m.buildStatePayloadLocked(nextSel, normalizedPNG, customRev),
-	}, nil
+	return m.finishFinderSync(
+		finderApplier,
+		nextSel,
+		normalizedPNG,
+		customRev,
+		customRev,
+		"applied",
+		"已保存并应用自定义图标（本机私有副本，不依赖原文件，重启保留）。",
+		"已保存并应用自定义图标，但访达图标写入失败，重启后会自动重试。",
+	), nil
 }
 
 func readUploadSourceBytes(srcPath string) ([]byte, string) {
