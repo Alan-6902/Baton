@@ -11,9 +11,14 @@ export const WORKSPACE_HASH_LENGTH = 16;
 export const UNSELECTED_PROJECT_ID = 'proj-unselected';
 export const UNSELECTED_ROOT_BINDING_ID = 'root-unselected';
 
+export const ORCA_WORKTREE_LIST_TIMEOUT_MS = 12_000;
+export const ORCA_REPO_LIST_TIMEOUT_MS = 4_000;
+export const ORCA_PREVIEW_MAX_TOTAL_TIMEOUT_MS =
+  ORCA_WORKTREE_LIST_TIMEOUT_MS + ORCA_REPO_LIST_TIMEOUT_MS;
+
 const WORKSPACE_STORE_FILE = 'workspaces.json';
 const WORKSPACE_STORE_VERSION = 1;
-const ORCA_CLI_TIMEOUT_MS = 15_000;
+const ORCA_MIN_REMAINING_TIMEOUT_MS = 500;
 const ORCA_CLI_MAX_BUFFER_BYTES = 8 * 1024 * 1024;
 const ORCA_PREVIEW_TTL_MS = 10 * 60 * 1000;
 const ORCA_MAX_PREVIEWS = 32;
@@ -758,22 +763,23 @@ export function createWorkspaceService(
         };
       }
 
-      const cliOptions: OrcaCliExecOptions = {
-        env: {
-          HOME: currentHome,
-          PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
-          TMPDIR: process.env.TMPDIR || tmpdir(),
-        },
-        timeout: ORCA_CLI_TIMEOUT_MS,
-        maxBuffer: ORCA_CLI_MAX_BUFFER_BYTES,
+      const cliBaseEnv: NodeJS.ProcessEnv = {
+        HOME: currentHome,
+        PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+        TMPDIR: process.env.TMPDIR || tmpdir(),
       };
+      const startedAt = now();
 
       let wtStdout: string;
       try {
         const res = await execCli(
           binary,
           ['worktree', 'list', '--environment', 'local', '--limit', '10000', '--json'],
-          cliOptions,
+          {
+            env: cliBaseEnv,
+            timeout: ORCA_WORKTREE_LIST_TIMEOUT_MS,
+            maxBuffer: ORCA_CLI_MAX_BUFFER_BYTES,
+          },
         );
         wtStdout = res.stdout;
       } catch (error) {
@@ -812,20 +818,31 @@ export function createWorkspaceService(
       }
 
       const repoNameById = new Map<string, string>();
-      try {
-        const repoRes = await execCli(binary, ['repo', 'list', '--json'], cliOptions);
-        const parsedRepos = orcaRepoListSchema.safeParse(JSON.parse(repoRes.stdout));
-        if (parsedRepos.success) {
-          for (const repo of parsedRepos.data.result.repos) {
-            const name = sanitizeOptionalSafeText(repo.displayName)
-              ?? (repo.path ? sanitizeOptionalSafeText(basename(repo.path)) : undefined);
-            if (name) {
-              repoNameById.set(repo.id, name);
+      const elapsedMs = Math.max(0, now() - startedAt);
+      const repoTimeoutMs = Math.min(
+        ORCA_REPO_LIST_TIMEOUT_MS,
+        ORCA_PREVIEW_MAX_TOTAL_TIMEOUT_MS - elapsedMs,
+      );
+      if (repoTimeoutMs >= ORCA_MIN_REMAINING_TIMEOUT_MS) {
+        try {
+          const repoRes = await execCli(binary, ['repo', 'list', '--json'], {
+            env: cliBaseEnv,
+            timeout: repoTimeoutMs,
+            maxBuffer: ORCA_CLI_MAX_BUFFER_BYTES,
+          });
+          const parsedRepos = orcaRepoListSchema.safeParse(JSON.parse(repoRes.stdout));
+          if (parsedRepos.success) {
+            for (const repo of parsedRepos.data.result.repos) {
+              const name = sanitizeOptionalSafeText(repo.displayName)
+                ?? (repo.path ? sanitizeOptionalSafeText(basename(repo.path)) : undefined);
+              if (name) {
+                repoNameById.set(repo.id, name);
+              }
             }
           }
+        } catch {
+          // 仓库名只读增强失败时优雅回退到 worktree 目录名
         }
-      } catch {
-        // 仓库名只读增强失败时优雅回退到 worktree 目录名
       }
 
       const store = await readStore();

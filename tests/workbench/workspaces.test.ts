@@ -3,6 +3,7 @@ import { promises as fs } from 'node:fs';
 import { connect, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { mount } from '../../desktop/ui/app.js';
 import { dispatchAction } from '../../desktop/ui/commands.js';
@@ -11,6 +12,9 @@ import { createWorkspaceDesktopHandlers, serveWorkbench, type ServiceHandle } fr
 import {
   createWorkspaceService,
   formatSafeWorkspaceLocation,
+  ORCA_PREVIEW_MAX_TOTAL_TIMEOUT_MS,
+  ORCA_REPO_LIST_TIMEOUT_MS,
+  ORCA_WORKTREE_LIST_TIMEOUT_MS,
   projectIdForRealRoot,
   UNSELECTED_PROJECT_ID,
   UNSELECTED_ROOT_BINDING_ID,
@@ -19,6 +23,8 @@ import {
   type OrcaCliExecOptions,
 } from '../../src/workbench/workspaces.js';
 import { createTestTempSandbox } from '../helpers/temp-sandbox.js';
+
+const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 
 const temp = createTestTempSandbox();
 afterAll(() => temp.cleanupRoot());
@@ -452,11 +458,18 @@ describe('workspaces and orca sync', () => {
       if (notRunning.ok) {
         expect(notRunning.data.orcaState).toBe('not-running');
       }
-      // 校验最小环境变量与超时
+      // 校验最小环境变量与超时预算（worktree list 为 12s，且最坏总耗时严格小于 Go 桥接 20s）
       expect(seenExecOpts.at(-1)?.env.HOME).toBe(fakeHome);
       expect(seenExecOpts.at(-1)?.env.PATH).toBe('/usr/bin:/bin:/usr/sbin:/sbin');
-      expect(seenExecOpts.at(-1)?.timeout).toBe(15_000);
+      expect(seenExecOpts.at(-1)?.timeout).toBe(ORCA_WORKTREE_LIST_TIMEOUT_MS);
       expect(seenExecOpts.at(-1)?.maxBuffer).toBe(8 * 1024 * 1024);
+
+      const bridgeSrc = await fs.readFile(join(ROOT, 'desktop', 'bridge.go'), 'utf8');
+      const timeoutMatch = /orcaPreviewIOTimeout\s*=\s*(\d+)\s*\*\s*time\.Second/.exec(bridgeSrc);
+      expect(timeoutMatch).not.toBeNull();
+      const bridgeTimeoutMs = Number(timeoutMatch![1]) * 1000;
+      expect(ORCA_WORKTREE_LIST_TIMEOUT_MS + ORCA_REPO_LIST_TIMEOUT_MS).toBe(ORCA_PREVIEW_MAX_TOTAL_TIMEOUT_MS);
+      expect(ORCA_PREVIEW_MAX_TOTAL_TIMEOUT_MS).toBeLessThan(bridgeTimeoutMs);
 
       // 3. 超时 → failed
       execImpl = async () => {
@@ -513,6 +526,9 @@ describe('workspaces and orca sync', () => {
       const preview1 = await dispatchAction('workspace.orca.preview', {}, { bridge: stack.bridge });
       expect(preview1.ok).toBe(true);
       if (!preview1.ok) throw new Error('expected ok');
+      // 校验两次 CLI 分别使用 12s 和 <=4s 预算，且总和严格小于 Go 桥接 20s
+      expect(seenExecOpts.at(-2)?.timeout).toBe(ORCA_WORKTREE_LIST_TIMEOUT_MS);
+      expect(seenExecOpts.at(-1)?.timeout).toBeLessThanOrEqual(ORCA_REPO_LIST_TIMEOUT_MS);
       expect(preview1.data.orcaState).toBe('ready');
       expect(preview1.data.candidates).toHaveLength(2);
       expect(preview1.data.candidates.every((c: any) => c.status === 'new')).toBe(true);
