@@ -47,6 +47,11 @@ const (
 	errCodeIconInvalidDimensions = "icon-invalid-dimensions"
 	errCodeIconDecodeFailed      = "icon-decode-failed"
 	errCodeIconApplyFailed       = "icon-apply-failed"
+
+	finderIconApplied     = "applied"
+	finderIconDefault     = "default"
+	finderIconFailed      = "failed"
+	finderIconUnsupported = "unsupported"
 )
 
 var (
@@ -137,6 +142,7 @@ type appIconStatePayload struct {
 	Platform                string `json:"platform"`
 	SupportsRuntimeDockIcon bool   `json:"supportsRuntimeDockIcon"`
 	BundleIconReadOnly      bool   `json:"bundleIconReadOnly"`
+	FinderIcon              string `json:"finderIcon"`
 	PlatformNotice          string `json:"platformNotice"`
 }
 
@@ -155,18 +161,21 @@ func (e *appIconError) Error() string {
 }
 
 type appIconApplier func(pngBytes []byte) error
+type appIconFinderApplier func(pngBytes []byte) (ok bool, supported bool)
 type appIconFilePicker func() (path string, cancelled bool, err error)
 
 type appIconManager struct {
-	mu       sync.Mutex
-	home     string
-	assets   fs.FS
-	applier  appIconApplier
-	picker   appIconFilePicker
-	caps     appIconCapabilities
-	lastPNG  []byte
-	lastRev  string
-	selected storedAppIconSelection
+	mu            sync.Mutex
+	home          string
+	assets        fs.FS
+	applier       appIconApplier
+	finderApplier appIconFinderApplier
+	picker        appIconFilePicker
+	caps          appIconCapabilities
+	lastPNG       []byte
+	lastRev       string
+	finderIcon    string
+	selected      storedAppIconSelection
 }
 
 func newAppIconManager(home string, assets fs.FS, applier appIconApplier, picker appIconFilePicker) *appIconManager {
@@ -174,11 +183,12 @@ func newAppIconManager(home string, assets fs.FS, applier appIconApplier, picker
 		applier = applyPlatformAppIcon
 	}
 	return &appIconManager{
-		home:    home,
-		assets:  assets,
-		applier: applier,
-		picker:  picker,
-		caps:    platformIconCapabilities(),
+		home:          home,
+		assets:        assets,
+		applier:       applier,
+		finderApplier: applyPlatformFinderIcon,
+		picker:        picker,
+		caps:          platformIconCapabilities(),
 		selected: storedAppIconSelection{
 			Version: appIconStateVersion,
 			Mode:    appIconModeBuiltin,
@@ -199,6 +209,48 @@ func (m *appIconManager) setApplier(applier appIconApplier) {
 	if applier != nil {
 		m.applier = applier
 	}
+}
+
+func (m *appIconManager) setFinderApplier(applier appIconFinderApplier) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if applier != nil {
+		m.finderApplier = applier
+	}
+}
+
+func isValidFinderIconStatus(status string) bool {
+	switch status {
+	case finderIconApplied, finderIconDefault, finderIconFailed, finderIconUnsupported:
+		return true
+	default:
+		return false
+	}
+}
+
+func isDefaultAppIconSelection(sel storedAppIconSelection) bool {
+	return sel.Mode == appIconModeBuiltin && sel.IconID == defaultAppIconID
+}
+
+func syncFinderIcon(applier appIconFinderApplier, isDefault bool, pngBytes []byte) string {
+	if applier == nil {
+		return finderIconUnsupported
+	}
+	var target []byte
+	if !isDefault {
+		target = append([]byte(nil), pngBytes...)
+	}
+	ok, supported := applier(target)
+	if !supported {
+		return finderIconUnsupported
+	}
+	if !ok {
+		return finderIconFailed
+	}
+	if isDefault {
+		return finderIconDefault
+	}
+	return finderIconApplied
 }
 
 func (m *appIconManager) iconDir() string {
@@ -391,17 +443,26 @@ func (m *appIconManager) buildStatePayloadLocked(sel storedAppIconSelection, act
 	if sel.Mode == appIconModeCustom {
 		previewPath = appIconCustomEndpoint + "?v=" + customRev
 	}
+	finderIcon := m.finderIcon
+	if !isValidFinderIconStatus(finderIcon) {
+		if m.caps.BundleIconReadOnly {
+			finderIcon = finderIconUnsupported
+		} else {
+			finderIcon = finderIconDefault
+		}
+	}
 	payload := appIconStatePayload{
 		Mode:                    sel.Mode,
 		IconID:                  sel.IconID,
 		DefaultIconID:           defaultAppIconID,
-		IsDefault:               sel.Mode == appIconModeBuiltin && sel.IconID == defaultAppIconID,
+		IsDefault:               isDefaultAppIconSelection(sel),
 		HasCustom:               hasCustom,
 		Revision:                rev,
 		PreviewPath:             previewPath,
 		Platform:                m.caps.Platform,
 		SupportsRuntimeDockIcon: m.caps.SupportsRuntimeDockIcon,
 		BundleIconReadOnly:      m.caps.BundleIconReadOnly,
+		FinderIcon:              finderIcon,
 		PlatformNotice:          m.caps.PlatformNotice,
 	}
 	if hasCustom {
@@ -426,7 +487,7 @@ func (m *appIconManager) InitialIconBytes() []byte {
 	return append([]byte(nil), pngBytes...)
 }
 
-// ApplyCurrentIcon 将当前生效图标应用到运行期系统图标（如 macOS Dock / 切换器）。
+// ApplyCurrentIcon 将当前生效图标应用到运行期系统图标（如 macOS Dock / 切换器）并同步应用包访达图标。
 func (m *appIconManager) ApplyCurrentIcon() error {
 	m.mu.Lock()
 	sel, customBytes, _ := m.loadPersistedLocked()
@@ -435,15 +496,27 @@ func (m *appIconManager) ApplyCurrentIcon() error {
 		m.mu.Unlock()
 		return err
 	}
+	rev := revisionOf(pngBytes)
 	m.selected = normalizedSel
 	m.lastPNG = pngBytes
-	m.lastRev = revisionOf(pngBytes)
+	m.lastRev = rev
 	applier := m.applier
+	finderApplier := m.finderApplier
+	isDefault := isDefaultAppIconSelection(normalizedSel)
 	copyBytes := append([]byte(nil), pngBytes...)
 	m.mu.Unlock()
+
 	if applier != nil {
-		return applier(copyBytes)
+		if dockErr := applier(copyBytes); dockErr != nil {
+			return dockErr
+		}
 	}
+	finderStatus := syncFinderIcon(finderApplier, isDefault, copyBytes)
+	m.mu.Lock()
+	if m.selected == normalizedSel && m.lastRev == rev {
+		m.finderIcon = finderStatus
+	}
+	m.mu.Unlock()
 	return nil
 }
 
@@ -509,6 +582,7 @@ func (m *appIconManager) Select(iconID string) (appIconActionPayload, error) {
 	var nextSel storedAppIconSelection
 	var targetPNG []byte
 	var notice string
+	var failedFinderNotice string
 
 	if iconID == appIconCustomID {
 		if len(customBytes) == 0 {
@@ -522,6 +596,7 @@ func (m *appIconManager) Select(iconID string) (appIconActionPayload, error) {
 		}
 		targetPNG = customBytes
 		notice = "已切换为本机自定义应用图标，重启后仍会保留。"
+		failedFinderNotice = "已切换为本机自定义应用图标，但访达图标写入失败，重启后会自动重试。"
 	} else {
 		meta, ok := builtinAppIconIndex[iconID]
 		if !ok {
@@ -539,6 +614,7 @@ func (m *appIconManager) Select(iconID string) (appIconActionPayload, error) {
 		}
 		targetPNG = raw
 		notice = "已切换为内置图标「" + meta.Label + "」，重启后仍会保留。"
+		failedFinderNotice = "已切换为内置图标「" + meta.Label + "」，但访达图标写入失败，重启后会自动重试。"
 	}
 
 	// 先在平台应用，再原子落盘；若落盘失败则回滚平台图标，确保任何失败都保留原选择。
@@ -558,6 +634,10 @@ func (m *appIconManager) Select(iconID string) (appIconActionPayload, error) {
 	m.selected = nextSel
 	m.lastPNG = targetPNG
 	m.lastRev = revisionOf(targetPNG)
+	m.finderIcon = syncFinderIcon(m.finderApplier, isDefaultAppIconSelection(nextSel), targetPNG)
+	if m.finderIcon == finderIconFailed {
+		notice = failedFinderNotice
+	}
 	return appIconActionPayload{
 		Outcome: "applied",
 		Notice:  notice,
@@ -596,9 +676,14 @@ func (m *appIconManager) Reset() (appIconActionPayload, error) {
 	m.selected = nextSel
 	m.lastPNG = raw
 	m.lastRev = revisionOf(raw)
+	m.finderIcon = syncFinderIcon(m.finderApplier, true, nil)
+	notice := "已恢复默认原图（像素指挥官 01），重启后仍会保留。"
+	if m.finderIcon == finderIconFailed {
+		notice = "已恢复默认原图（像素指挥官 01），但访达图标写入失败，重启后会自动重试。"
+	}
 	return appIconActionPayload{
 		Outcome: "reset",
-		Notice:  "已恢复默认原图（像素指挥官 01），重启后仍会保留。",
+		Notice:  notice,
 		State:   m.buildStatePayloadLocked(nextSel, raw, customRev),
 	}, nil
 }
@@ -679,9 +764,14 @@ func (m *appIconManager) ImportCustomFile(srcPath string) (appIconActionPayload,
 	m.selected = nextSel
 	m.lastPNG = normalizedPNG
 	m.lastRev = customRev
+	m.finderIcon = syncFinderIcon(m.finderApplier, false, normalizedPNG)
+	notice := "已保存并应用自定义图标（本机私有副本，不依赖原文件，重启保留）。"
+	if m.finderIcon == finderIconFailed {
+		notice = "已保存并应用自定义图标，但访达图标写入失败，重启后会自动重试。"
+	}
 	return appIconActionPayload{
 		Outcome: "applied",
-		Notice:  "已保存并应用自定义图标（本机私有副本，不依赖原文件，重启保留）。",
+		Notice:  notice,
 		State:   m.buildStatePayloadLocked(nextSel, normalizedPNG, customRev),
 	}, nil
 }
@@ -1058,7 +1148,7 @@ func verifyAppIconStateMap(data map[string]json.RawMessage) bool {
 		[]string{
 			"mode", "iconId", "defaultIconId", "isDefault", "hasCustom",
 			"revision", "previewPath", "platform",
-			"supportsRuntimeDockIcon", "bundleIconReadOnly", "platformNotice",
+			"supportsRuntimeDockIcon", "bundleIconReadOnly", "finderIcon", "platformNotice",
 		},
 		[]string{"customRevision", "customPreviewPath"},
 	) {
@@ -1073,11 +1163,15 @@ func verifyAppIconStateMap(data map[string]json.RawMessage) bool {
 	isDefault, okDef := jsonBoolExact(data["isDefault"])
 	hasCustom, okHas := jsonBoolExact(data["hasCustom"])
 	_, okDock := jsonBoolExact(data["supportsRuntimeDockIcon"])
-	readOnly, okRO := jsonBoolExact(data["bundleIconReadOnly"])
+	_, okRO := jsonBoolExact(data["bundleIconReadOnly"])
+	finderIcon := jsonString(data["finderIcon"])
 	rev := jsonString(data["revision"])
 	preview := jsonString(data["previewPath"])
 	platform := jsonString(data["platform"])
-	if !okDef || !okHas || !okDock || !okRO || !readOnly {
+	if !okDef || !okHas || !okDock || !okRO {
+		return false
+	}
+	if !isValidFinderIconStatus(finderIcon) {
 		return false
 	}
 	if defaultID != defaultAppIconID || !iconRevisionPattern.MatchString(rev) || !isValidIconPreviewPath(preview) {

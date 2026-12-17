@@ -48,6 +48,82 @@ static int batonSetApplicationIcon(const void *bytes, size_t length) {
     }
 }
 
+static int batonIsValidAppBundlePath(NSString *bundlePath) {
+    if (bundlePath == nil || [bundlePath length] == 0 || ![bundlePath isAbsolutePath]) {
+        return 0;
+    }
+    NSString *base = [bundlePath lastPathComponent];
+    if (base == nil || [base length] <= 4 || ![base hasSuffix:@".app"]) {
+        return 0;
+    }
+    NSFileManager *fm = [[NSFileManager alloc] init];
+    BOOL isDir = NO;
+    BOOL exists = [fm fileExistsAtPath:bundlePath isDirectory:&isDir];
+    [fm release];
+    return (exists && isDir) ? 1 : 0;
+}
+
+static char *batonCopyMainBundlePath(void) {
+    @autoreleasepool {
+        NSBundle *bundle = [NSBundle mainBundle];
+        NSString *bundlePath = (bundle != nil) ? [bundle bundlePath] : nil;
+        if (bundlePath == nil || [bundlePath length] == 0) {
+            return NULL;
+        }
+        const char *utf8 = [bundlePath UTF8String];
+        if (utf8 == NULL) {
+            return NULL;
+        }
+        return strdup(utf8);
+    }
+}
+
+// 返回值: 1 成功, 0 失败, -1 不支持（当前进程非 .app 包目录）
+// 仅针对当前进程自身 mainBundle 写入或清除访达自定义图标，绝不接受外部路径，也不触碰受签名封存资源。
+static int batonSetBundleFinderIcon(const void *bytes, size_t length, int clearIcon) {
+    @autoreleasepool {
+        NSBundle *bundle = [NSBundle mainBundle];
+        NSString *bundlePath = (bundle != nil) ? [bundle bundlePath] : nil;
+        if (!batonIsValidAppBundlePath(bundlePath)) {
+            return -1;
+        }
+        NSImage *image = nil;
+        if (!clearIcon) {
+            if (bytes == NULL || length == 0) {
+                return 0;
+            }
+            NSData *data = [NSData dataWithBytes:bytes length:length];
+            if (data == nil) {
+                return 0;
+            }
+            image = [[NSImage alloc] initWithData:data];
+            if (image == nil) {
+                return 0;
+            }
+        }
+        NSString *pathCopy = [bundlePath copy];
+        __block BOOL ok = NO;
+        void (^applyBlock)(void) = ^{
+            @autoreleasepool {
+                NSWorkspace *ws = [NSWorkspace sharedWorkspace];
+                if (ws != nil) {
+                    ok = [ws setIcon:image forFile:pathCopy options:0];
+                }
+            }
+        };
+        if ([NSThread isMainThread]) {
+            applyBlock();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), applyBlock);
+        }
+        [pathCopy release];
+        if (image != nil) {
+            [image release];
+        }
+        return ok ? 1 : 0;
+    }
+}
+
 static void batonShowStandardAboutPanel(void) {
     void (^showBlock)(void) = ^{
         @autoreleasepool {
@@ -171,15 +247,24 @@ import "C"
 import (
 	"errors"
 	"image"
+	"os"
+	"path/filepath"
+	"strings"
 	"unsafe"
+)
+
+var (
+	// 单测可通过这两个钩子注入替身，避免真实改动任何 .app；生产环境固定指向当前进程原生查询与写入。
+	darwinBundlePathProvider = nativeMainBundlePath
+	darwinFinderIconSetter   = nativeSetCurrentBundleFinderIcon
 )
 
 func platformIconCapabilities() appIconCapabilities {
 	return appIconCapabilities{
 		Platform:                "darwin",
 		SupportsRuntimeDockIcon: true,
-		BundleIconReadOnly:      true,
-		PlatformNotice:          "已应用至程序坞、切换器、关于窗口与顶栏并重启保留；不改动应用包，未运行时访达显示默认原图。",
+		BundleIconReadOnly:      false,
+		PlatformNotice:          "已应用到程序坞、切换器、关于窗口和访达，重启后保留；重新安装后首次启动会自动恢复。",
 	}
 }
 
@@ -192,6 +277,55 @@ func applyPlatformAppIcon(pngBytes []byte) error {
 		return errors.New("apply-icon-failed")
 	}
 	return nil
+}
+
+func isValidAppBundleDir(bundlePath string) bool {
+	if bundlePath == "" || !filepath.IsAbs(bundlePath) {
+		return false
+	}
+	cleaned := filepath.Clean(bundlePath)
+	base := filepath.Base(cleaned)
+	if !strings.HasSuffix(base, ".app") || len(base) <= len(".app") {
+		return false
+	}
+	info, err := os.Stat(cleaned)
+	return err == nil && info.IsDir()
+}
+
+func nativeMainBundlePath() string {
+	cPath := C.batonCopyMainBundlePath()
+	if cPath == nil {
+		return ""
+	}
+	defer C.free(unsafe.Pointer(cPath))
+	return C.GoString(cPath)
+}
+
+func nativeSetCurrentBundleFinderIcon(pngBytes []byte) (ok bool, supported bool) {
+	var rc C.int
+	if pngBytes == nil {
+		rc = C.batonSetBundleFinderIcon(nil, 0, 1)
+	} else {
+		if len(pngBytes) == 0 {
+			return false, true
+		}
+		rc = C.batonSetBundleFinderIcon(unsafe.Pointer(&pngBytes[0]), C.size_t(len(pngBytes)), 0)
+	}
+	switch rc {
+	case 1:
+		return true, true
+	case -1:
+		return false, false
+	default:
+		return false, true
+	}
+}
+
+func applyPlatformFinderIcon(pngBytes []byte) (ok bool, supported bool) {
+	if !isValidAppBundleDir(darwinBundlePathProvider()) {
+		return false, false
+	}
+	return darwinFinderIconSetter(pngBytes)
 }
 
 func showStandardAboutPanel() {

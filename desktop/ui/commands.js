@@ -44,6 +44,7 @@ const BUILTIN_APP_ICON_ID_SET = new Set([
 const APP_ICON_REVISION_PATTERN = /^[0-9a-f]{16}$/;
 const ALLOWED_APP_ICON_OUTCOMES = new Set(['applied', 'reset', 'cancelled']);
 const ALLOWED_APP_ICON_PLATFORMS = new Set(['darwin', 'linux', 'windows']);
+const ALLOWED_APP_ICON_FINDER_STATUSES = new Set(['applied', 'default', 'failed', 'unsupported']);
 
 const ALLOWED_ACTION_SET = new Set(ALLOWED_ACTIONS);
 const FLOW_DISABLED_PREFIX = /^(?:flow|stage)\./;
@@ -731,13 +732,14 @@ function verifyAppIconStateData(st) {
   if (!st || typeof st !== 'object' || Array.isArray(st) || containsForbiddenSecretOrPath(st, 0)) return false;
   if (!hasOnlyKeys(
     st,
-    ['mode', 'iconId', 'defaultIconId', 'isDefault', 'hasCustom', 'revision', 'previewPath', 'platform', 'supportsRuntimeDockIcon', 'bundleIconReadOnly', 'platformNotice'],
+    ['mode', 'iconId', 'defaultIconId', 'isDefault', 'hasCustom', 'revision', 'previewPath', 'platform', 'supportsRuntimeDockIcon', 'bundleIconReadOnly', 'finderIcon', 'platformNotice'],
     ['customRevision', 'customPreviewPath'],
   )) {
     return false;
   }
   if (st.defaultIconId !== 'pixel-01' || typeof st.isDefault !== 'boolean' || typeof st.hasCustom !== 'boolean'
-    || typeof st.supportsRuntimeDockIcon !== 'boolean' || st.bundleIconReadOnly !== true
+    || typeof st.supportsRuntimeDockIcon !== 'boolean' || typeof st.bundleIconReadOnly !== 'boolean'
+    || !ALLOWED_APP_ICON_FINDER_STATUSES.has(st.finderIcon)
     || typeof st.revision !== 'string' || !APP_ICON_REVISION_PATTERN.test(st.revision)
     || !isValidAppIconPreviewPath(st.previewPath)
     || !ALLOWED_APP_ICON_PLATFORMS.has(st.platform)

@@ -172,22 +172,25 @@ type AppIconState = DesktopActionDataMap['app.icon.state'];
 function makeIconState(overrides: Partial<AppIconState> = {}): AppIconState {
   const mode = overrides.mode ?? 'builtin';
   const iconId = overrides.iconId ?? (mode === 'custom' ? 'custom' : DEFAULT_APP_ICON_ID);
+  const isDefault = mode === 'builtin' && iconId === 'pixel-01';
   const hasCustom = overrides.hasCustom ?? (mode === 'custom');
   const customRevision = hasCustom ? (overrides.customRevision ?? 'abcdef0123456789') : undefined;
   const revision = overrides.revision ?? createHash('sha256').update(`${mode}:${iconId}:${customRevision ?? ''}`).digest('hex').slice(0, 16);
+  const platform = overrides.platform ?? 'darwin';
   return {
     mode,
     iconId,
     defaultIconId: 'pixel-01',
-    isDefault: mode === 'builtin' && iconId === 'pixel-01',
+    isDefault,
     hasCustom,
     revision,
     ...(hasCustom && customRevision ? { customRevision, customPreviewPath: `/app-icon/custom.png?v=${customRevision}` } : {}),
     previewPath: mode === 'custom' ? `/app-icon/custom.png?v=${customRevision}` : `/icons/${iconId}.png`,
-    platform: overrides.platform ?? 'darwin',
-    supportsRuntimeDockIcon: overrides.supportsRuntimeDockIcon ?? true,
-    bundleIconReadOnly: true,
-    platformNotice: overrides.platformNotice ?? '已应用至程序坞、切换器、关于窗口与顶栏并重启保留；不改动应用包，未运行时访达显示默认原图。',
+    platform,
+    supportsRuntimeDockIcon: overrides.supportsRuntimeDockIcon ?? (platform === 'darwin'),
+    bundleIconReadOnly: overrides.bundleIconReadOnly ?? (platform !== 'darwin'),
+    finderIcon: overrides.finderIcon ?? (platform !== 'darwin' ? 'unsupported' : (isDefault ? 'default' : 'applied')),
+    platformNotice: overrides.platformNotice ?? '已应用到程序坞、切换器、关于窗口和访达，重启后保留；重新安装后首次启动会自动恢复。',
   };
 }
 
@@ -478,23 +481,111 @@ describe('appIconFeature', () => {
     expect(leaked.ok).toBe(false);
     if (!leaked.ok) expect(leaked.code).toBe('invalid-response');
 
-    // 验证随机请求号与合法选择通过
-    const okRes = await dispatchAction('app.icon.select', { iconId: 'pixel-02' }, {
+    // 验证随机请求号、bundleIconReadOnly 布尔值、四类 finderIcon 状态合法通过，非法 finderIcon 被拒
+    for (const [bundleIconReadOnly, finderIcon] of [
+      [false, 'applied'],
+      [false, 'default'],
+      [false, 'failed'],
+      [true, 'unsupported'],
+    ] as const) {
+      const okRes = await dispatchAction('app.icon.select', { iconId: 'pixel-02' }, {
+        bridge: async (payload: string) => {
+          const req = JSON.parse(Buffer.from(payload, 'base64').toString('utf8')) as { requestId: string };
+          return Buffer.from(JSON.stringify({
+            version: 1,
+            requestId: req.requestId,
+            ok: true,
+            data: {
+              outcome: 'applied',
+              notice: finderIcon === 'failed' ? '已切换为像素旗手 02，但访达图标写入失败。' : '已切换为像素旗手 02。',
+              state: makeIconState({
+                iconId: 'pixel-02',
+                platform: bundleIconReadOnly ? 'linux' : 'darwin',
+                bundleIconReadOnly,
+                finderIcon,
+              }),
+            },
+          }), 'utf8').toString('base64');
+        },
+      });
+      expect(okRes.ok).toBe(true);
+    }
+
+    const badFinderStatus = await dispatchAction('app.icon.state', {}, {
       bridge: async (payload: string) => {
         const req = JSON.parse(Buffer.from(payload, 'base64').toString('utf8')) as { requestId: string };
         return Buffer.from(JSON.stringify({
           version: 1,
           requestId: req.requestId,
           ok: true,
-          data: {
-            outcome: 'applied',
-            notice: '已切换为像素旗手 02。',
-            state: makeIconState({ iconId: 'pixel-02' }),
-          },
+          data: { ...makeIconState(), finderIcon: 'unknown' },
         }), 'utf8').toString('base64');
       },
     });
-    expect(okRes.ok).toBe(true);
+    expect(badFinderStatus.ok).toBe(false);
+    if (!badFinderStatus.ok) expect(badFinderStatus.code).toBe('invalid-response');
+
     expect(randomUUID()).toBeTruthy();
+  });
+
+  it('访达图标写入失败时前端仍应用选中图标并展示失败提示，文案不再含旧只读说法', async () => {
+    const failedState = makeIconState({ iconId: 'tech-02', finderIcon: 'failed' });
+    const home = await temp.makeDir('icon-finder-fail-');
+    let current = makeIconState();
+    const service = await serveWorkbench(home, {}, {
+      desktop: {
+        async appIconState() {
+          return { ok: true, data: current };
+        },
+        async appIconSelect() {
+          current = failedState;
+          return {
+            ok: true,
+            data: {
+              outcome: 'applied',
+              notice: '已切换为内置图标「科技脉冲 02」，但访达图标写入失败，重启后会自动重试。',
+              state: current,
+            },
+          };
+        },
+      },
+    });
+    const key = await fs.readFile(join(home, 'workbench.key'));
+    const bridge = async (encodedPayload: string): Promise<string> => {
+      const socket: Socket = connect(service.socketPath);
+      const lines = createInterface({ input: socket })[Symbol.asyncIterator]();
+      try {
+        const challengeMsg = JSON.parse((await lines.next()).value as string) as { challenge: string };
+        const proof = createHmac('sha256', key).update(`baton:${IPC_VERSION}:${challengeMsg.challenge}`).digest('hex');
+        socket.write(`${JSON.stringify({ version: IPC_VERSION, action: 'hello', proof })}\n`);
+        await lines.next();
+        socket.write(`${Buffer.from(encodedPayload, 'base64').toString('utf8')}\n`);
+        const replyLine = (await lines.next()).value as string;
+        return Buffer.from(replyLine, 'utf8').toString('base64');
+      } finally {
+        socket.destroy();
+      }
+    };
+    try {
+      const doc = new LightDocument();
+      const root = doc.createElement('div');
+      await mount(root as never, bridge);
+      root.querySelector('button[data-open-appearance="true"]')?.click();
+      await vi.waitFor(() => {
+        expect(root.querySelector('button[data-icon-id="tech-02"]')?.disabled).toBe(false);
+      });
+      expect(root.textContent).toContain('访达');
+      expect(root.textContent).not.toContain('不改动应用包');
+      expect(root.textContent).not.toContain('访达显示默认原图');
+
+      root.querySelector('button[data-icon-id="tech-02"]')?.click();
+      await vi.waitFor(() => {
+        expect(root.querySelector('button[data-icon-id="tech-02"]')?.getAttribute('aria-pressed')).toBe('true');
+      });
+      expect(root.querySelector('img.brand-icon-img')?.getAttribute('src')).toBe('/icons/tech-02.png');
+      expect(root.textContent).toContain('访达图标写入失败');
+    } finally {
+      await service.close();
+    }
   });
 });

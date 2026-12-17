@@ -17,6 +17,10 @@ func applyPlatformAppIcon(_ []byte) error {
 	return nil
 }
 
+func applyPlatformFinderIcon(_ []byte) (bool, bool) {
+	return false, false
+}
+
 func showStandardAboutPanel() {}
 
 func decodeImagePlatform(_ []byte) (*image.NRGBA, string) {

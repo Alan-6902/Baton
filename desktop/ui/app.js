@@ -642,7 +642,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       if (result.ok && result.data) {
         state.appIcon = { ...result.data.state, loaded: true };
         syncDocumentFavicon(result.data.state.previewPath);
-        setBanner('ok', result.data.notice);
+        setBanner(result.data.state.finderIcon === 'failed' ? 'warn' : 'ok', result.data.notice);
       } else if (!result.ok) {
         setBanner('warn', result.message);
       }
@@ -666,7 +666,10 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       if (result.ok && result.data) {
         state.appIcon = { ...result.data.state, loaded: true };
         syncDocumentFavicon(result.data.state.previewPath);
-        setBanner(result.data.outcome === 'cancelled' ? 'info' : 'ok', result.data.notice);
+        const level = result.data.outcome === 'cancelled'
+          ? 'info'
+          : (result.data.state.finderIcon === 'failed' ? 'warn' : 'ok');
+        setBanner(level, result.data.notice);
       } else if (!result.ok) {
         setBanner('warn', result.message);
       }
@@ -697,7 +700,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       if (result.ok && result.data) {
         state.appIcon = { ...result.data.state, loaded: true };
         syncDocumentFavicon(result.data.state.previewPath);
-        setBanner('ok', result.data.notice);
+        setBanner(result.data.state.finderIcon === 'failed' ? 'warn' : 'ok', result.data.notice);
       } else if (!result.ok) {
         setBanner('warn', result.message);
       }

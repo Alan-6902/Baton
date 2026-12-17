@@ -98,8 +98,9 @@ export function createDefaultAppIconState(isDemo = false) {
     customPreviewPath: undefined,
     platform: 'darwin',
     supportsRuntimeDockIcon: true,
-    bundleIconReadOnly: true,
-    platformNotice: '已应用至程序坞、切换器、关于窗口与顶栏并重启保留；不改动应用包，未运行时访达显示默认原图。',
+    bundleIconReadOnly: false,
+    finderIcon: 'default',
+    platformNotice: '已应用到程序坞、切换器、关于窗口和访达，重启后保留；重新安装后首次启动会自动恢复。',
     loaded: false,
   };
 }
@@ -205,7 +206,11 @@ export function renderAppearance(container, state, handlers) {
     ]),
     el(doc, 'div', { className: 'icon-platform-note', role: 'note' }, [
       el(doc, 'strong', { text: '生效范围与平台说明：' }),
-      el(doc, 'span', { text: iconState.platformNotice }),
+      el(doc, 'span', {
+        text: !isDemo && iconState.finderIcon === 'failed'
+          ? `${iconState.platformNotice}（当前访达图标写入失败，程序坞与窗口图标仍已生效，重启后会自动重试。）`
+          : iconState.platformNotice,
+      }),
     ]),
   ]);
 

@@ -238,6 +238,7 @@ const APP_ICON_PREVIEW_PATH = z
         && (BUILTIN_APP_ICON_IDS as readonly string[]).includes(value.slice('/icons/'.length, -'.png'.length)))
       || /^\/app-icon\/custom\.png\?v=[0-9a-f]{16}$/.test(value),
   );
+const APP_ICON_FINDER_STATUS = z.enum(['applied', 'default', 'failed', 'unsupported']);
 const APP_ICON_STATE_SCHEMA = z.strictObject({
   mode: z.enum(['builtin', 'custom']),
   iconId: z.enum(APP_ICON_SELECT_IDS),
@@ -250,7 +251,8 @@ const APP_ICON_STATE_SCHEMA = z.strictObject({
   customPreviewPath: z.string().regex(/^\/app-icon\/custom\.png\?v=[0-9a-f]{16}$/).optional(),
   platform: z.enum(['darwin', 'linux', 'windows']),
   supportsRuntimeDockIcon: z.boolean(),
-  bundleIconReadOnly: z.literal(true),
+  bundleIconReadOnly: z.boolean(),
+  finderIcon: APP_ICON_FINDER_STATUS,
   platformNotice: safeLabel,
 });
 const APP_ICON_ACTION_SCHEMA = z.strictObject({

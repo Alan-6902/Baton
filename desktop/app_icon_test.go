@@ -456,3 +456,267 @@ func TestAppIconCorruptPersistenceFallbackAndHTTPEndpoints(t *testing.T) {
 		t.Fatalf("非法 iconId 应返回 errBridgeRejected，实际 %v", err)
 	}
 }
+
+func TestAppIconFinderSyncBehavior(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "baton-home")
+
+	type finderCall struct {
+		cleared bool
+		bytes   []byte
+	}
+	var dockCalls [][]byte
+	var finderCalls []finderCall
+	failDock := false
+	finderOK := true
+	finderSupported := true
+
+	applier := func(pngBytes []byte) error {
+		if failDock {
+			return errors.New("mock-dock-error")
+		}
+		dockCalls = append(dockCalls, append([]byte(nil), pngBytes...))
+		return nil
+	}
+	finderApplier := func(pngBytes []byte) (bool, bool) {
+		if pngBytes == nil {
+			finderCalls = append(finderCalls, finderCall{cleared: true})
+		} else {
+			finderCalls = append(finderCalls, finderCall{cleared: false, bytes: append([]byte(nil), pngBytes...)})
+		}
+		return finderOK, finderSupported
+	}
+
+	var nextPickPath string
+	picker := func() (string, bool, error) {
+		return nextPickPath, false, nil
+	}
+
+	mgr := newAppIconManager(home, windowFiles, applier, picker)
+	mgr.setFinderApplier(finderApplier)
+	bridge := &Bridge{runtime: serviceRuntime{home: home}, iconManager: mgr}
+
+	// 1. 启动时默认图标 pixel-01：程序坞收到默认 PNG，访达收到 nil（清除）并标记为 default
+	if err := mgr.ApplyCurrentIcon(); err != nil {
+		t.Fatalf("默认图标 ApplyCurrentIcon 失败: %v", err)
+	}
+	if len(dockCalls) != 1 || len(finderCalls) != 1 || !finderCalls[0].cleared {
+		t.Fatalf("默认图标启动同步应清除访达图标: dock=%d finder=%+v", len(dockCalls), finderCalls)
+	}
+	st, err := mgr.State()
+	if err != nil || st.FinderIcon != finderIconDefault {
+		t.Fatalf("默认图标启动同步后 finderIcon 应为 default: st=%+v err=%v", st, err)
+	}
+
+	// 2. 切换其它内置图标 tech-04：访达收到对应 PNG 字节，状态为 applied
+	selReply := callIconBridge(t, bridge, actionAppIconSelect, map[string]any{"iconId": "tech-04"})
+	if selReply["ok"] != true {
+		t.Fatalf("切换 tech-04 失败: %+v", selReply)
+	}
+	selData := selReply["data"].(map[string]any)
+	selState := selData["state"].(map[string]any)
+	tech04PNG, _ := windowFiles.ReadFile(builtinIconEmbedPath("tech-04"))
+	lastFinder := finderCalls[len(finderCalls)-1]
+	if lastFinder.cleared || !bytes.Equal(lastFinder.bytes, tech04PNG) {
+		t.Fatalf("切换 tech-04 应向访达写入对应 PNG: cleared=%v len=%d", lastFinder.cleared, len(lastFinder.bytes))
+	}
+	if selState["finderIcon"] != finderIconApplied {
+		t.Fatalf("切换 tech-04 后 finderIcon 应为 applied: %+v", selState)
+	}
+
+	// 3. 选择默认图标 pixel-01（经 Select）：访达清除自定义图标，状态为 default
+	selDefaultReply := callIconBridge(t, bridge, actionAppIconSelect, map[string]any{"iconId": defaultAppIconID})
+	if selDefaultReply["ok"] != true {
+		t.Fatalf("Select 默认图标失败: %+v", selDefaultReply)
+	}
+	lastFinder = finderCalls[len(finderCalls)-1]
+	if !lastFinder.cleared {
+		t.Fatalf("Select 默认图标应清除访达图标，实际收到 %d 字节", len(lastFinder.bytes))
+	}
+	if selDefaultReply["data"].(map[string]any)["state"].(map[string]any)["finderIcon"] != finderIconDefault {
+		t.Fatalf("Select 默认图标后 finderIcon 应为 default: %+v", selDefaultReply)
+	}
+
+	// 4. 上传自定义图标：访达写入归一化 PNG，模拟重装首次启动 ApplyCurrentIcon 自动补写
+	srcPNGPath := filepath.Join(t.TempDir(), "custom.png")
+	if err := os.WriteFile(srcPNGPath, makeTestPNG(t, 128, 128, func(_, _ int) color.NRGBA {
+		return color.NRGBA{R: 50, G: 180, B: 240, A: 255}
+	}), 0o644); err != nil {
+		t.Fatalf("write custom png: %v", err)
+	}
+	nextPickPath = srcPNGPath
+	uploadReply := callIconBridge(t, bridge, actionAppIconUpload, nil)
+	if uploadReply["ok"] != true {
+		t.Fatalf("上传自定义图标失败: %+v", uploadReply)
+	}
+	savedCustom, err := os.ReadFile(mgr.customFilePath())
+	if err != nil {
+		t.Fatalf("read saved custom.png: %v", err)
+	}
+	lastFinder = finderCalls[len(finderCalls)-1]
+	if lastFinder.cleared || !bytes.Equal(lastFinder.bytes, savedCustom) {
+		t.Fatalf("上传自定义图标应写入访达自定义 PNG: cleared=%v", lastFinder.cleared)
+	}
+	if uploadReply["data"].(map[string]any)["state"].(map[string]any)["finderIcon"] != finderIconApplied {
+		t.Fatalf("上传自定义图标后 finderIcon 应为 applied: %+v", uploadReply)
+	}
+
+	// 模拟重新安装后的首次启动 ApplyCurrentIcon 自动补写自定义图标
+	restarted := newAppIconManager(home, windowFiles, applier, picker)
+	restarted.setFinderApplier(finderApplier)
+	if err := restarted.ApplyCurrentIcon(); err != nil {
+		t.Fatalf("重启后 ApplyCurrentIcon 失败: %v", err)
+	}
+	lastFinder = finderCalls[len(finderCalls)-1]
+	if lastFinder.cleared || !bytes.Equal(lastFinder.bytes, savedCustom) {
+		t.Fatalf("重启后 ApplyCurrentIcon 应自动补写自定义图标到访达: cleared=%v", lastFinder.cleared)
+	}
+	if restartedState, stateErr := restarted.State(); stateErr != nil || restartedState.FinderIcon != finderIconApplied {
+		t.Fatalf("重启补写后 finderIcon 应为 applied: st=%+v err=%v", restartedState, stateErr)
+	}
+
+	// 5. Reset 恢复默认原图：访达清除自定义图标，状态为 default
+	resetReply := callIconBridge(t, bridge, actionAppIconReset, nil)
+	if resetReply["ok"] != true {
+		t.Fatalf("Reset 失败: %+v", resetReply)
+	}
+	lastFinder = finderCalls[len(finderCalls)-1]
+	if !lastFinder.cleared {
+		t.Fatalf("Reset 应清除访达图标，实际收到 %d 字节", len(lastFinder.bytes))
+	}
+	if resetReply["data"].(map[string]any)["state"].(map[string]any)["finderIcon"] != finderIconDefault {
+		t.Fatalf("Reset 后 finderIcon 应为 default: %+v", resetReply)
+	}
+
+	// 6. 程序坞应用失败时不调用访达同步
+	finderCountBeforeFail := len(finderCalls)
+	failDock = true
+	dockFailReply := callIconBridge(t, bridge, actionAppIconSelect, map[string]any{"iconId": "pixel-02"})
+	failDock = false
+	if dockFailReply["ok"] != false || dockFailReply["code"] != errCodeIconApplyFailed {
+		t.Fatalf("程序坞失败应返回 %s: %+v", errCodeIconApplyFailed, dockFailReply)
+	}
+	if len(finderCalls) != finderCountBeforeFail {
+		t.Fatalf("程序坞失败后不应调用访达同步: before=%d after=%d", finderCountBeforeFail, len(finderCalls))
+	}
+
+	// 7. 访达写入失败不影响程序坞、选择保存与返回成功，状态为 failed 且文案说明访达图标写入失败
+	finderOK = false
+	finderSupported = true
+
+	dockCountBefore := len(dockCalls)
+	failSelReply := callIconBridge(t, bridge, actionAppIconSelect, map[string]any{"iconId": "pixel-03"})
+	if failSelReply["ok"] != true {
+		t.Fatalf("访达失败时 Select 仍应成功: %+v", failSelReply)
+	}
+	if len(dockCalls) != dockCountBefore+1 {
+		t.Fatalf("访达失败时程序坞图标仍应应用: before=%d after=%d", dockCountBefore, len(dockCalls))
+	}
+	failSelData := failSelReply["data"].(map[string]any)
+	failSelState := failSelData["state"].(map[string]any)
+	if failSelData["outcome"] != "applied" || failSelState["iconId"] != "pixel-03" || failSelState["finderIcon"] != finderIconFailed {
+		t.Fatalf("访达失败时 Select 状态异常: %+v", failSelData)
+	}
+	if !strings.Contains(failSelData["notice"].(string), "访达图标写入失败") {
+		t.Fatalf("访达失败时 Select 提示应说明访达图标写入失败，实际: %q", failSelData["notice"])
+	}
+	// 验证选择已持久化落盘
+	persistedAfterFail := newAppIconManager(home, windowFiles, applier, picker)
+	if ps, pErr := persistedAfterFail.State(); pErr != nil || ps.IconID != "pixel-03" {
+		t.Fatalf("访达失败时选择仍应持久化保存: st=%+v err=%v", ps, pErr)
+	}
+
+	// 访达失败时 Upload 同样成功且保存自定义图
+	failUploadReply := callIconBridge(t, bridge, actionAppIconUpload, nil)
+	if failUploadReply["ok"] != true {
+		t.Fatalf("访达失败时 Upload 仍应成功: %+v", failUploadReply)
+	}
+	failUploadData := failUploadReply["data"].(map[string]any)
+	if failUploadData["state"].(map[string]any)["finderIcon"] != finderIconFailed || !strings.Contains(failUploadData["notice"].(string), "访达图标写入失败") {
+		t.Fatalf("访达失败时 Upload 应标记 failed 并提示失败: %+v", failUploadData)
+	}
+
+	// 访达失败时 Reset 同样成功恢复默认并提示失败
+	failResetReply := callIconBridge(t, bridge, actionAppIconReset, nil)
+	if failResetReply["ok"] != true {
+		t.Fatalf("访达失败时 Reset 仍应成功: %+v", failResetReply)
+	}
+	failResetData := failResetReply["data"].(map[string]any)
+	if failResetData["outcome"] != "reset" || failResetData["state"].(map[string]any)["isDefault"] != true ||
+		failResetData["state"].(map[string]any)["finderIcon"] != finderIconFailed ||
+		!strings.Contains(failResetData["notice"].(string), "访达图标写入失败") {
+		t.Fatalf("访达失败时 Reset 状态或文案异常: %+v", failResetData)
+	}
+
+	// 访达失败时 ApplyCurrentIcon 不报错且状态记录 failed
+	if err := mgr.ApplyCurrentIcon(); err != nil {
+		t.Fatalf("访达失败时 ApplyCurrentIcon 不应返回错误: %v", err)
+	}
+	if stAfterApply, err := mgr.State(); err != nil || stAfterApply.FinderIcon != finderIconFailed {
+		t.Fatalf("访达失败时 ApplyCurrentIcon 应记录 failed: st=%+v err=%v", stAfterApply, err)
+	}
+
+	// 8. 非 .app / 平台不支持时跳过并记录 unsupported，不误报写入失败
+	finderOK = false
+	finderSupported = false
+	unsupReply := callIconBridge(t, bridge, actionAppIconSelect, map[string]any{"iconId": "pixel-05"})
+	if unsupReply["ok"] != true {
+		t.Fatalf("unsupported 场景 Select 应成功: %+v", unsupReply)
+	}
+	unsupData := unsupReply["data"].(map[string]any)
+	if unsupData["state"].(map[string]any)["finderIcon"] != finderIconUnsupported {
+		t.Fatalf("unsupported 场景 finderIcon 应为 unsupported: %+v", unsupData)
+	}
+	if strings.Contains(unsupData["notice"].(string), "访达图标写入失败") {
+		t.Fatalf("unsupported 场景不应误报写入失败: %q", unsupData["notice"])
+	}
+}
+
+func TestVerifyAppIconStateMapContract(t *testing.T) {
+	basePayload := func(readOnly bool, finderStatus string) map[string]json.RawMessage {
+		t.Helper()
+		raw, err := json.Marshal(appIconStatePayload{
+			Mode:                    appIconModeBuiltin,
+			IconID:                  defaultAppIconID,
+			DefaultIconID:           defaultAppIconID,
+			IsDefault:               true,
+			HasCustom:               false,
+			Revision:                "0123456789abcdef",
+			PreviewPath:             builtinIconAssetPath(defaultAppIconID),
+			Platform:                "darwin",
+			SupportsRuntimeDockIcon: true,
+			BundleIconReadOnly:      readOnly,
+			FinderIcon:              finderStatus,
+			PlatformNotice:          "已应用到程序坞、切换器、关于窗口和访达，重启后保留；重新安装后首次启动会自动恢复。",
+		})
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("unmarshal payload: %v", err)
+		}
+		return m
+	}
+
+	for _, ro := range []bool{false, true} {
+		for _, status := range []string{finderIconApplied, finderIconDefault, finderIconFailed, finderIconUnsupported} {
+			if !verifyAppIconStateMap(basePayload(ro, status)) {
+				t.Fatalf("合法载荷应通过校验: bundleIconReadOnly=%v finderIcon=%s", ro, status)
+			}
+		}
+	}
+
+	if verifyAppIconStateMap(basePayload(false, "unknown")) {
+		t.Fatal("非法 finderIcon 枚举值应被拒绝")
+	}
+	missingFinder := basePayload(false, finderIconDefault)
+	delete(missingFinder, "finderIcon")
+	if verifyAppIconStateMap(missingFinder) {
+		t.Fatal("缺失 finderIcon 字段应被拒绝")
+	}
+	badRO := basePayload(false, finderIconDefault)
+	badRO["bundleIconReadOnly"] = json.RawMessage(`"false"`)
+	if verifyAppIconStateMap(badRO) {
+		t.Fatal("非布尔 bundleIconReadOnly 应被拒绝")
+	}
+}
