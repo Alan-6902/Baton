@@ -246,6 +246,8 @@ export function renderSerena(container, state, handlers) {
   const isOffline = !isDemo && state.connection !== 'connected';
   const hasAuth = Boolean(state.hasAuthorizedProject);
   const blockedReal = isOffline || (!isDemo && !hasAuth);
+  const unavailPreview = typeof state.isActionUnavailable === 'function' && state.isActionUnavailable('serena.preview');
+  const unavailConfirm = typeof state.isActionUnavailable === 'function' && state.isActionUnavailable('serena.confirm');
   const preview = state.serenaPreview;
   const outcome = state.serenaOutcome;
   const busyConfirm = state.isBusy('serena.confirm');
@@ -288,10 +290,10 @@ export function renderSerena(container, state, handlers) {
       const busyOp = state.isBusy('serena.preview', op.id);
       return el(doc, 'button', {
         type: 'button',
-        className: active ? 'btn btn-primary' : 'btn btn-secondary',
+        className: active ? 'text primary' : 'text action',
         'data-serena-op': op.id,
         'aria-pressed': active ? 'true' : 'false',
-        disabled: blockedReal || busyOp || busyConfirm,
+        disabled: blockedReal || busyOp || busyConfirm || unavailPreview,
         'aria-busy': busyOp ? 'true' : undefined,
         onClick: () => handlers.previewSerena(op.id),
       }, [busyOp ? '正在生成预览…' : op.label]);
@@ -389,22 +391,22 @@ export function renderSerena(container, state, handlers) {
             el(doc, 'div', { className: 'action-row' }, [
               el(doc, 'button', {
                 type: 'button',
-                className: 'btn btn-primary',
+                className: 'text primary',
                 'data-action': 'serena.confirm-approve',
-                disabled: blockedReal || busyConfirm || !allChecked,
+                disabled: blockedReal || busyConfirm || unavailConfirm || !allChecked,
                 'aria-busy': busyConfirm ? 'true' : undefined,
                 onClick: () => handlers.confirmSerena('approve'),
               }, [busyConfirm ? '正在核验确认…' : '确认执行（仅隔离演练）']),
               el(doc, 'button', {
                 type: 'button',
-                className: 'btn btn-secondary',
+                className: 'text action',
                 'data-action': 'serena.confirm-cancel',
-                disabled: blockedReal || busyConfirm,
+                disabled: blockedReal || busyConfirm || unavailConfirm,
                 onClick: () => handlers.confirmSerena('cancel'),
               }, ['取消确认']),
             ]),
           ])
-        : el(doc, 'div', { className: 'feedback-bar feedback-danger', role: 'status' }, [
+        : el(doc, 'div', { className: 'dangerbox', role: 'status' }, [
             `当前预览已安全拒绝（原因码：${preview.reasonCode}），不允许进入确认执行。`,
           ]),
     ]);

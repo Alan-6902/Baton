@@ -634,11 +634,13 @@ describe('workspaces and orca sync', () => {
     }
   });
 
-  it('首页最小接线：空列表主入口、Orca 勾选默认状态（新增全勾/失效不勾）、移除与 action-unavailable 温和提示', async () => {
+  it('侧栏工作区列表与选中态、空态双按钮、Orca 同步对话框（新增全勾/失效不勾）、移除与未接入说明卡', async () => {
     const fakeHome = await temp.makeDir('ui-ws-home-');
     const repo1 = await makeGitRepo(fakeHome, 'Baton', 'feature/v1.0');
     const repo2 = await makeGitRepo(fakeHome, 'SideProject', 'main');
+    const repoGone = await makeGitRepo(fakeHome, 'OldRepo', 'legacy');
 
+    let orcaRound = 1;
     const stack = await createWorkbenchSocketStack({
       currentHome: fakeHome,
       picker: async () => ({ cancelled: false, path: repo1 }),
@@ -649,21 +651,32 @@ describe('workspaces and orca sync', () => {
             return {
               stdout: JSON.stringify({
                 ok: true,
-                result: { repos: [{ id: 'r2', displayName: 'SideProject', path: repo2 }] },
+                result: {
+                  repos: [
+                    { id: 'r2', displayName: 'SideProject', path: repo2 },
+                    { id: 'r3', displayName: 'OldRepo', path: repoGone },
+                  ],
+                },
               }),
               stderr: '',
             };
           }
+          const worktrees = orcaRound === 1
+            ? [
+                { path: repo2, branch: 'refs/heads/main', displayName: 'SideProject', hostId: 'local', repoId: 'r2', isMainWorktree: true, isArchived: false, isBare: false },
+                { path: repoGone, branch: 'refs/heads/legacy', displayName: 'OldRepo', hostId: 'local', repoId: 'r3', isMainWorktree: true, isArchived: false, isBare: false },
+              ]
+            : [
+                { path: repo2, branch: 'refs/heads/main', displayName: 'SideProject', hostId: 'local', repoId: 'r2', isMainWorktree: true, isArchived: false, isBare: false },
+              ];
           return {
             stdout: JSON.stringify({
               ok: true,
               result: {
                 hostScope: 'local',
-                totalCount: 1,
+                totalCount: worktrees.length,
                 truncated: false,
-                worktrees: [
-                  { path: repo2, branch: 'refs/heads/main', displayName: 'SideProject', hostId: 'local', repoId: 'r2', isMainWorktree: true, isArchived: false, isBare: false },
-                ],
+                worktrees,
               },
             }),
             stderr: '',
@@ -677,54 +690,173 @@ describe('workspaces and orca sync', () => {
       const root = doc.createElement('div');
       await mount(root as never, stack.bridge, { autoLoadWorkspaces: true });
 
-      // 空工作区时，添加工作区与从 Orca 同步直接作为主入口
-      const addBtn = root.querySelector('button[data-action="workspace.add"]');
-      const syncBtn = root.querySelector('button[data-action="workspace.orca.preview"]');
+      // 空工作区时：侧栏显示空态弱化说明，主体渲染 .lib-empty 虚线空态卡与两个入口按钮
+      expect(root.querySelector('[data-sidebar-workspaces="empty"]')).not.toBeNull();
+      const emptyCard = root.querySelector('[data-empty-workspaces="true"]');
+      expect(emptyCard).not.toBeNull();
+      expect(emptyCard!.className).toContain('lib-empty');
+      expect(emptyCard!.textContent).toContain('还没有工作区');
+      const addBtn = emptyCard!.querySelector('button[data-action="workspace.add"]');
+      const syncBtn = emptyCard!.querySelector('button[data-action="workspace.orca.preview"]');
       expect(addBtn).not.toBeNull();
       expect(syncBtn).not.toBeNull();
       expect(addBtn!.disabled).toBe(false);
       expect(syncBtn!.disabled).toBe(false);
 
-      // 点击添加工作区
+      // 点击空态「添加工作区」后：工作区出现在侧栏且进入选中态（.side-ws-row.active）
+      const repo1Id = projectIdForRealRoot(repo1);
+      const repo2Id = projectIdForRealRoot(repo2);
+      const repoGoneId = projectIdForRealRoot(repoGone);
       addBtn!.click();
       await vi.waitFor(() => {
-        expect(root.querySelector(`button[data-select-project="${projectIdForRealRoot(repo1)}"]`)).not.toBeNull();
+        const sideList = root.querySelector('[data-sidebar-workspaces="true"]');
+        expect(sideList).not.toBeNull();
+        expect(sideList!.querySelector(`button[data-select-project="${repo1Id}"]`)).not.toBeNull();
       });
+      const sideList1 = root.querySelector('[data-sidebar-workspaces="true"]')!;
+      const wsBtn1 = sideList1.querySelector(`button[data-select-project="${repo1Id}"]`);
+      expect(wsBtn1!.getAttribute('aria-pressed')).toBe('true');
+      expect(wsBtn1!.getAttribute('title')).toMatch(/^~\//);
+      expect(wsBtn1!.getAttribute('title')).not.toContain('/Users/');
+      expect(root.querySelector(`[data-workspace-item="${repo1Id}"]`)!.className).toContain('active');
+      // 第一步不再存在旧 chip 选择器，概览与未接入功能页展示 .pm-idle 说明卡并禁用未接入按钮
+      expect(root.querySelector('[data-unintegrated-notice="true"]')).not.toBeNull();
+      expect(root.querySelector('[data-unintegrated-notice="true"]')!.textContent).toContain('此功能尚未接入本机服务');
+      expect(root.querySelector('button[data-action="project.check"]')?.disabled).toBe(true);
 
-      // 点击尚未接入的环境检查：显示「该功能在当前版本尚未接入」，横幅为 feedback-info 非故障
+      // 切到未接入的功能页（如团队模板）：顶部展示统一 .pm-idle 说明卡且动作按钮禁用
+      root.querySelector('button[data-view="team"]')!.click();
+      await vi.waitFor(() => {
+        expect(root.dataset.view).toBe('team');
+      });
+      const teamNotice = root.querySelector('.pm-idle[data-unintegrated-notice="true"]');
+      expect(teamNotice).not.toBeNull();
+      expect(teamNotice!.textContent).toContain('此功能尚未接入本机服务');
+      expect(root.querySelector('button[data-action="team.preview-package"]')?.disabled).toBe(true);
+
+      // 点击侧栏「从 Orca 同步」：打开标准模态对话框，新增项默认全勾
+      const wsGroup = root.querySelector('[data-nav-group="workspaces"]')!;
+      wsGroup.querySelector('button[data-action="workspace.orca.preview"]')!.click();
+      await vi.waitFor(() => {
+        const modal = root.querySelector('[data-orca-modal="true"]');
+        expect(modal).not.toBeNull();
+        expect(modal!.querySelector('[data-orca-candidates="true"]')).not.toBeNull();
+      });
+      const addBoxes = root.querySelectorAll('input[data-orca-add]');
+      expect(addBoxes.length).toBe(2);
+      for (const box of addBoxes) {
+        expect(box.checked).toBe(true);
+      }
+
+      // 确认导入所选
+      root.querySelector('button[data-action="workspace.orca.import"]')!.click();
+      await vi.waitFor(() => {
+        expect(root.querySelector(`button[data-select-project="${repo2Id}"]`)).not.toBeNull();
+        expect(root.querySelector(`button[data-select-project="${repoGoneId}"]`)).not.toBeNull();
+      });
+      expect(root.querySelector('[data-orca-modal="true"]')).toBeNull();
+
+      // 第二轮 Orca 同步：OldRepo 在 Orca 中消失 -> 出现「已存在」和「已失效」，已失效默认不勾
+      orcaRound = 2;
+      root.querySelector('[data-nav-group="workspaces"]')!.querySelector('button[data-action="workspace.orca.preview"]')!.click();
+      await vi.waitFor(() => {
+        expect(root.querySelector('[data-orca-status="missing"]')).not.toBeNull();
+      });
+      expect(root.querySelector('[data-orca-status="existing"]')).not.toBeNull();
+      const removeBox = root.querySelector('input[data-orca-remove]');
+      expect(removeBox).not.toBeNull();
+      expect(removeBox!.checked).toBe(false);
+      // 取消关闭对话框
+      root.querySelector('button[data-action="workspace.orca.dismiss"]')!.click();
+      expect(root.querySelector('[data-orca-modal="true"]')).toBeNull();
+
+      // 点击侧栏行尾移除按钮移除第一个工作区
+      const removeBtn = root.querySelector(`button[data-remove-project="${repo1Id}"]`);
+      expect(removeBtn).not.toBeNull();
+      removeBtn!.click();
+      await vi.waitFor(() => {
+        expect(root.querySelector(`button[data-select-project="${repo1Id}"]`)).toBeNull();
+      });
+      expect(root.querySelector(`button[data-select-project="${repo2Id}"]`)).not.toBeNull();
+      expect(root.textContent).not.toContain('/Users/');
+    } finally {
+      await stack.close();
+    }
+  });
+
+  it('Orca 同步对话框：未安装与未运行时展示对应说明且不提供导入，action-unavailable 走温和 Toast 提示', async () => {
+    const fakeHome = await temp.makeDir('ui-orca-states-');
+    const repo = await makeGitRepo(fakeHome, 'Alpha', 'main');
+
+    // 1. Orca 未安装
+    const stackNotInstalled = await createWorkbenchSocketStack({
+      currentHome: fakeHome,
+      orca: { findBinary: async () => null },
+    });
+    try {
+      const doc = new LightDocument();
+      const root = doc.createElement('div');
+      await mount(root as never, stackNotInstalled.bridge, { autoLoadWorkspaces: true });
+      root.querySelector('[data-empty-workspaces="true"]')!.querySelector('button[data-action="workspace.orca.preview"]')!.click();
+      await vi.waitFor(() => {
+        expect(root.querySelector('[data-orca-state="not-installed"]')).not.toBeNull();
+      });
+      expect(root.querySelector('[data-orca-preview="true"]')!.textContent).toContain('未检测到本机安装的 Orca');
+      expect(root.querySelector('button[data-action="workspace.orca.import"]')).toBeNull();
+    } finally {
+      await stackNotInstalled.close();
+    }
+
+    // 2. Orca 未运行
+    const stackNotRunning = await createWorkbenchSocketStack({
+      currentHome: fakeHome,
+      orca: {
+        findBinary: async () => '/Applications/Orca.app/Contents/Resources/bin/orca',
+        exec: async () => {
+          const err: any = new Error('not running');
+          err.code = 1;
+          err.stderr = 'runtime_unavailable';
+          throw err;
+        },
+      },
+    });
+    try {
+      const doc = new LightDocument();
+      const root = doc.createElement('div');
+      await mount(root as never, stackNotRunning.bridge, { autoLoadWorkspaces: true });
+      root.querySelector('[data-empty-workspaces="true"]')!.querySelector('button[data-action="workspace.orca.preview"]')!.click();
+      await vi.waitFor(() => {
+        expect(root.querySelector('[data-orca-state="not-running"]')).not.toBeNull();
+      });
+      expect(root.querySelector('[data-orca-preview="true"]')!.textContent).toContain('Orca 当前未运行');
+      expect(root.querySelector('button[data-action="workspace.orca.import"]')).toBeNull();
+    } finally {
+      await stackNotRunning.close();
+    }
+
+    // 3. 未下发 capabilities 情况下触发 action-unavailable：底部 Toast 以 info 级别温和提示「该功能在当前版本尚未接入」
+    const stackUnavailable = await createWorkbenchSocketStack({
+      currentHome: fakeHome,
+      picker: async () => ({ cancelled: false, path: repo }),
+    });
+    try {
+      const doc = new LightDocument();
+      const root = doc.createElement('div');
+      await mount(root as never, stackUnavailable.bridge, {
+        initialProjects: [
+          { projectId: projectIdForRealRoot(repo), rootBindingId: workspaceKeyForRealRoot(repo), label: 'Alpha · main' },
+        ],
+      });
       const checkBtn = root.querySelector('button[data-action="project.check"]');
       expect(checkBtn?.disabled).toBe(false);
       checkBtn!.click();
       await vi.waitFor(() => {
-        const bar = root.querySelector('.feedback-bar');
-        expect(bar?.textContent).toBe('该功能在当前版本尚未接入');
-        expect(bar?.className).toContain('feedback-info');
+        const toast = root.querySelector('[data-toast="true"]');
+        expect(toast?.textContent).toBe('该功能在当前版本尚未接入');
+        expect(toast?.getAttribute('data-toast-tone')).toBe('info');
       });
-
-      // 点击从 Orca 同步：展示勾选列表，新增项默认已勾选
-      root.querySelector('button[data-action="workspace.orca.preview"]')!.click();
-      await vi.waitFor(() => {
-        expect(root.querySelector('[data-orca-preview="true"]')).not.toBeNull();
-      });
-      const addCheckbox = root.querySelector('input[data-orca-add]');
-      expect(addCheckbox?.checked).toBe(true);
-
-      // 确认导入
-      root.querySelector('button[data-action="workspace.orca.import"]')!.click();
-      await vi.waitFor(() => {
-        expect(root.querySelector(`button[data-select-project="${projectIdForRealRoot(repo2)}"]`)).not.toBeNull();
-      });
-
-      // 点击移除按钮移除第一个工作区
-      const removeBtn = root.querySelector(`button[data-remove-project="${projectIdForRealRoot(repo1)}"]`);
-      expect(removeBtn).not.toBeNull();
-      removeBtn!.click();
-      await vi.waitFor(() => {
-        expect(root.querySelector(`button[data-select-project="${projectIdForRealRoot(repo1)}"]`)).toBeNull();
-      });
-      expect(root.querySelector(`button[data-select-project="${projectIdForRealRoot(repo2)}"]`)).not.toBeNull();
     } finally {
-      await stack.close();
+      await stackUnavailable.close();
     }
   });
 });

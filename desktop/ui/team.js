@@ -18,6 +18,8 @@ export function renderTeam(container, state, handlers) {
   const isOffline = state.mode === 'real' && state.connection !== 'connected';
   const hasAuth = Boolean(state.hasAuthorizedProject);
   const blockedReal = isOffline || (state.mode === 'real' && !hasAuth);
+  const unavailPreview = typeof state.isActionUnavailable === 'function' && state.isActionUnavailable('team.preview');
+  const unavailApply = typeof state.isActionUnavailable === 'function' && state.isActionUnavailable('team.apply');
   const templates = snapshot.templates ?? [];
   const selectedId = state.selectedTemplateId ?? templates[0]?.id;
   const busyPreviewPkg = state.isTeamPreviewBusy('package', selectedId ?? '');
@@ -63,16 +65,16 @@ export function renderTeam(container, state, handlers) {
     el(doc, 'div', { className: 'action-row' }, [
       el(doc, 'button', {
         type: 'button',
-        className: 'btn btn-primary',
+        className: 'text primary',
         'data-action': 'team.preview-package',
-        disabled: blockedReal || busyPreviewPkg || !selectedId,
+        disabled: blockedReal || busyPreviewPkg || unavailPreview || !selectedId,
         onClick: () => handlers.previewTeam('package', selectedId),
       }, [busyPreviewPkg ? '正在预览…' : '导入配置包预览']),
       el(doc, 'button', {
         type: 'button',
-        className: 'btn btn-secondary',
+        className: 'text action',
         'data-action': 'team.preview-local',
-        disabled: blockedReal || busyPreviewLocal || !selectedId,
+        disabled: blockedReal || busyPreviewLocal || unavailPreview || !selectedId,
         onClick: () => handlers.previewTeam('local', selectedId),
       }, [busyPreviewLocal ? '正在预览…' : '从本机整理预览']),
     ]),
@@ -84,7 +86,7 @@ export function renderTeam(container, state, handlers) {
     const preview = state.teamPreview;
     const allChecked = preview.changes.length > 0
       && preview.changes.every((/** @type {any} */ _, /** @type {number} */ idx) => state.isTeamItemConfirmed(preview, idx));
-    const canApply = !blockedReal && !busyApply && !preview.blocked && allChecked;
+    const canApply = !blockedReal && !busyApply && !unavailApply && !preview.blocked && allChecked;
 
     const previewSection = el(doc, 'section', { className: 'card confirm-box', 'data-team-preview': preview.source }, [
       el(doc, 'div', { className: 'section-head' }, [
@@ -92,19 +94,19 @@ export function renderTeam(container, state, handlers) {
         statusBadge(doc, preview.blocked ? 'failed' : 'verified', preview.blocked ? '存在阻塞，禁止保存' : '可逐项确认保存'),
       ]),
       el(doc, 'p', { className: 'muted', text: '实际模型：未确认。外部归属（magpie / host）仅展示核验状态，Baton 不直接改写外部配置。' }),
-      el(doc, 'ul', { className: 'change-list' }, preview.changes.map((/** @type {any} */ change, /** @type {number} */ idx) => {
+      el(doc, 'ul', { className: 'list' }, preview.changes.map((/** @type {any} */ change, /** @type {number} */ idx) => {
         const ownerLabel = hasOwnKey(OWNER_LABELS, change.owner)
           ? OWNER_LABELS[/** @type {keyof typeof OWNER_LABELS} */ (change.owner)]
           : change.owner;
         const itemToken = state.teamConfirmToken(preview, idx);
         const itemChecked = state.isTeamItemConfirmed(preview, idx);
-        return el(doc, 'li', { className: 'change-row' }, [
+        return el(doc, 'li', { className: 'row' }, [
           el(doc, 'label', { className: 'checkbox-row' }, [
             el(doc, 'input', {
               type: 'checkbox',
               'data-confirm-item': String(idx),
               checked: itemChecked,
-              disabled: preview.blocked || busyApply,
+              disabled: preview.blocked || busyApply || unavailApply,
               onChange: () => handlers.toggleTeamConfirmItem(itemToken),
             }),
             el(doc, 'span', { className: 'owner-tag', text: ownerLabel }),
@@ -119,7 +121,7 @@ export function renderTeam(container, state, handlers) {
       el(doc, 'div', { className: 'action-row' }, [
         el(doc, 'button', {
           type: 'button',
-          className: 'btn btn-primary',
+          className: 'text primary',
           'data-action': 'team.apply',
           disabled: !canApply,
           'aria-busy': busyApply ? 'true' : undefined,

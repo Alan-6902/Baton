@@ -117,7 +117,7 @@ export function renderKnowledge(view, container) {
       const actionsRow = el(doc, 'div', { className: 'actions-row' }, [
         el(doc, 'button', {
           type: 'button',
-          className: 'btn btn-ghost',
+          className: 'text',
           disabled: disabled || busy,
           'data-knowledge-op': 'scope-preview',
           'data-source-key': src.sourceKey,
@@ -125,7 +125,7 @@ export function renderKnowledge(view, container) {
         }, ['预览范围']),
         el(doc, 'button', {
           type: 'button',
-          className: 'btn',
+          className: 'text action',
           disabled: disabled || busy || blocked,
           'data-knowledge-op': 'bind-preview',
           'data-source-key': src.sourceKey,
@@ -155,7 +155,7 @@ export function renderKnowledge(view, container) {
       el(doc, 'div', { className: 'actions-row' }, [
         el(doc, 'button', {
           type: 'button',
-          className: 'btn btn-primary',
+          className: 'text primary',
           disabled: disabled || busy || !preview.confirmable || Boolean(preview.blockedReason),
           'data-knowledge-confirm': 'approve',
           'data-source-key': preview.sourceKey,
@@ -163,7 +163,7 @@ export function renderKnowledge(view, container) {
         }, ['确认应用此预览']),
         el(doc, 'button', {
           type: 'button',
-          className: 'btn btn-ghost',
+          className: 'text',
           disabled: disabled || busy,
           'data-knowledge-confirm': 'cancel',
           'data-source-key': preview.sourceKey,

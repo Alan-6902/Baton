@@ -16,6 +16,21 @@ const DEFERRED_ENTRIES = Object.freeze([
 export function renderFlow(container, _state, handlers) {
   const doc = container.ownerDocument;
 
+  const unintegratedNote = el(doc, 'div', {
+    className: 'pm-idle',
+    role: 'note',
+    'data-unintegrated-notice': 'true',
+  }, [
+    el(doc, 'span', { className: 'pm-idle-dot', 'aria-hidden': 'true' }),
+    el(doc, 'div', { className: 'pm-idle-body' }, [
+      el(doc, 'span', { className: 'pm-idle-title', text: '此功能尚未接入本机服务' }),
+      el(doc, 'p', {
+        className: 'pm-idle-desc',
+        text: 'Super-X 阶段入口因任务 4 与任务 17 暂缓，相关流程动作已禁用；桌面桥接与本机服务协议双端均拒绝触发。',
+      }),
+    ]),
+  ]);
+
   const banner = el(doc, 'section', { className: 'card notice-card', 'data-flow-state': 'not-integrated' }, [
     el(doc, 'div', { className: 'section-head' }, [
       el(doc, 'div', {}, [
@@ -29,15 +44,15 @@ export function renderFlow(container, _state, handlers) {
 
   const entries = el(doc, 'section', { className: 'card' }, [
     el(doc, 'h3', { text: '暂缓阶段入口（全部禁用）' }),
-    el(doc, 'ul', { className: 'deferred-list' }, DEFERRED_ENTRIES.map(item =>
-      el(doc, 'li', { className: 'deferred-row' }, [
-        el(doc, 'div', {}, [
-          el(doc, 'strong', { text: item.name }),
-          el(doc, 'p', { className: 'muted small', text: item.note }),
+    el(doc, 'ul', { className: 'list' }, DEFERRED_ENTRIES.map(item =>
+      el(doc, 'li', { className: 'row' }, [
+        el(doc, 'div', { className: 'row-main' }, [
+          el(doc, 'span', { className: 'row-title', text: item.name }),
+          el(doc, 'span', { className: 'row-sub', text: item.note }),
         ]),
         el(doc, 'button', {
           type: 'button',
-          className: 'btn btn-ghost',
+          className: 'text',
           'data-flow-action': item.id,
           disabled: true,
           'aria-disabled': 'true',
@@ -49,10 +64,10 @@ export function renderFlow(container, _state, handlers) {
     el(doc, 'h3', { text: '当前可执行的安全替代操作' }),
     el(doc, 'p', { className: 'muted', text: '流程入口暂缓期间，您仍可完成环境检查、团队模板双入口预览确认、资源归属核对，以及隔离独立评审与待办定位。' }),
     el(doc, 'div', { className: 'action-row' }, [
-      el(doc, 'button', { type: 'button', className: 'btn btn-primary', onClick: () => handlers.setView('setup') }, ['返回首页检查环境']),
-      el(doc, 'button', { type: 'button', className: 'btn btn-secondary', onClick: () => handlers.setView('board') }, ['前往待办与隔离评审']),
+      el(doc, 'button', { type: 'button', className: 'text primary', onClick: () => handlers.setView('setup') }, ['返回概览']),
+      el(doc, 'button', { type: 'button', className: 'text action', onClick: () => handlers.setView('board') }, ['前往待办与隔离评审']),
     ]),
   ]);
 
-  container.replaceChildren(banner, entries, safeNext);
+  container.replaceChildren(unintegratedNote, banner, entries, safeNext);
 }

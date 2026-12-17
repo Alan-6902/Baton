@@ -156,7 +156,7 @@ export function renderAppearance(container, state, handlers) {
 
   const uploadBtn = el(doc, 'button', {
     type: 'button',
-    className: 'btn btn-primary btn-with-icon',
+    className: 'text primary btn-with-icon',
     'data-action': 'app.icon.upload',
     disabled: busy || isDemo,
     title: isDemo ? '隔离演练模式不读取本机文件，请退出演练后上传' : '从本机选择图片上传为自定义应用图标',
@@ -168,7 +168,7 @@ export function renderAppearance(container, state, handlers) {
 
   const resetBtn = el(doc, 'button', {
     type: 'button',
-    className: 'btn btn-secondary btn-with-icon',
+    className: 'text action btn-with-icon',
     'data-action': 'app.icon.reset',
     disabled: busy || Boolean(iconState.isDefault),
     onClick: () => void handlers.resetAppIcon(),
@@ -240,7 +240,7 @@ export function renderAppearance(container, state, handlers) {
                 ])
               : el(doc, 'button', {
                   type: 'button',
-                  className: 'btn btn-secondary',
+                  className: 'text action',
                   'data-icon-id': 'custom',
                   'aria-pressed': 'false',
                   disabled: busy,
@@ -248,7 +248,7 @@ export function renderAppearance(container, state, handlers) {
                 }, ['使用此自定义图标']),
             el(doc, 'button', {
               type: 'button',
-              className: 'btn btn-ghost',
+              className: 'text',
               'data-action': 'app.icon.upload-replace',
               disabled: busy || isDemo,
               onClick: () => void handlers.uploadCustomIcon(),

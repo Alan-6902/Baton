@@ -452,6 +452,8 @@ function labelForStep(step) {
 export function renderTakeover(doc, state, handlers) {
   const isDemo = state.mode === 'demo';
   const blockedReal = !isDemo && (!state.hasAuthorizedProject || state.connection !== 'connected');
+  const unavailPreview = typeof state.isActionUnavailable === 'function' && state.isActionUnavailable('serena.takeover.preview');
+  const unavailConfirm = typeof state.isActionUnavailable === 'function' && state.isActionUnavailable('serena.takeover.confirm');
   const preview = state.takeoverPreview;
   const outcome = state.takeoverOutcome;
   const busyPreview = state.isBusy('serena.takeover.preview');
@@ -475,10 +477,10 @@ export function renderTakeover(doc, state, handlers) {
     el(doc, 'div', { className: 'action-row' }, TAKEOVER_OPS.map(op => (
       el(doc, 'button', {
         type: 'button',
-        className: op.id === 'apply-takeover' ? 'btn btn-primary' : 'btn btn-secondary',
+        className: op.id === 'apply-takeover' ? 'text primary' : 'text action',
         'data-action': `serena.takeover.preview:${op.id}`,
         'data-takeover-op': op.id,
-        disabled: blockedReal || busyPreview,
+        disabled: blockedReal || busyPreview || unavailPreview,
         onClick: () => handlers.previewTakeover(op.id),
       }, [op.label])
     ))),
@@ -549,21 +551,21 @@ export function renderTakeover(doc, state, handlers) {
             el(doc, 'div', { className: 'action-row' }, [
               el(doc, 'button', {
                 type: 'button',
-                className: 'btn btn-primary',
+                className: 'text primary',
                 'data-action': 'takeover.confirm-approve',
-                disabled: blockedReal || busyConfirm || !allChecked,
+                disabled: blockedReal || busyConfirm || unavailConfirm || !allChecked,
                 onClick: () => handlers.confirmTakeover('approve'),
               }, [busyConfirm ? '正在核验…' : '确认交接演练（零真实切换）']),
               el(doc, 'button', {
                 type: 'button',
-                className: 'btn btn-secondary',
+                className: 'text action',
                 'data-action': 'takeover.confirm-cancel',
-                disabled: blockedReal || busyConfirm,
+                disabled: blockedReal || busyConfirm || unavailConfirm,
                 onClick: () => handlers.confirmTakeover('cancel'),
               }, ['取消交接演练']),
             ]),
           ])
-        : el(doc, 'div', { className: 'feedback-bar feedback-danger', role: 'status' }, [
+        : el(doc, 'div', { className: 'dangerbox', role: 'status' }, [
             `交接预览已安全阻断或仅限只读预览（原因码：${preview.reasonCode}），不允许触发确认或真实切换。`,
           ]),
     ]);

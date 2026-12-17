@@ -118,28 +118,28 @@ export function renderSync(view, container) {
   const connActions = el(doc, 'div', { className: 'actions-row' }, [
     el(doc, 'button', {
       type: 'button',
-      className: 'btn btn-primary',
+      className: 'text primary',
       disabled: disabled || busy || connected,
       'data-sync-connect': 'connect-receive-only',
       onClick: () => onConnect('connect-receive-only'),
     }, ['仅接收连接隔离私库']),
     el(doc, 'button', {
       type: 'button',
-      className: 'btn',
+      className: 'text action',
       disabled: disabled || busy || !connected || keyHandle.unlocked,
       'data-sync-connect': 'unlock-with-handle',
       onClick: () => onConnect('unlock-with-handle'),
     }, ['使用本机句柄解锁']),
     el(doc, 'button', {
       type: 'button',
-      className: 'btn btn-primary',
+      className: 'text primary',
       disabled: disabled || busy || !connected || !sync.decrypted,
       'data-sync-op': 'restore',
       onClick: () => onSyncAction('restore'),
     }, ['执行按来源恢复']),
     el(doc, 'button', {
       type: 'button',
-      className: 'btn btn-ghost',
+      className: 'text',
       disabled: disabled || busy || !connected,
       'data-sync-op': sync.paused ? 'resume' : 'pause',
       onClick: () => onSyncAction(sync.paused ? 'resume' : 'pause'),
@@ -147,7 +147,7 @@ export function renderSync(view, container) {
     ...(connected
       ? [el(doc, 'button', {
           type: 'button',
-          className: 'btn btn-ghost',
+          className: 'text',
           disabled: disabled || busy,
           'data-sync-connect': 'disconnect',
           onClick: () => onConnect('disconnect'),
@@ -172,7 +172,7 @@ export function renderSync(view, container) {
     el(doc, 'div', { className: 'actions-row' }, [
       el(doc, 'button', {
         type: 'button',
-        className: sync.postRestoreRecheckRequired ? 'btn btn-primary' : 'btn btn-ghost',
+        className: sync.postRestoreRecheckRequired ? 'text primary' : 'text action',
         disabled: disabled || busy,
         'data-action': 'sync-recheck-env',
         onClick: () => onRecheckEnv(),
@@ -218,7 +218,7 @@ export function renderSync(view, container) {
           el(doc, 'div', { className: 'actions-row' }, [
             el(doc, 'button', {
               type: 'button',
-              className: 'btn',
+              className: 'text action',
               disabled: disabled || busy || !sync.decrypted,
               'data-sync-op': 'retry-source',
               'data-source-key': src.sourceKey,
@@ -245,7 +245,7 @@ export function renderSync(view, container) {
                 : [el(doc, 'div', { className: 'actions-row' }, [
                     el(doc, 'button', {
                       type: 'button',
-                      className: 'btn btn-ghost',
+                      className: 'text action',
                       disabled: disabled || busy,
                       'data-sync-op': 'resolve-conflict',
                       'data-conflict-key': c.entryKey,

@@ -1,4 +1,4 @@
-// 首页新手引导：围绕“开始下一步”组织，支持步骤前进/返回、离线预览、环境检查与受控图谱准备确认。
+// 首页（概览）：无工作区时展示 Magpie 虚线空态卡与双入口；有工作区时展示环境概览与三步引导（工作区切换与 Orca 同步位于侧栏和对话框）。
 import { el, hasOwnKey, statusBadge } from './commands.js';
 
 const STEPS = Object.freeze([
@@ -26,10 +26,57 @@ const TOOL_LABELS = Object.freeze({
 export function renderSetup(container, state, handlers) {
   const doc = container.ownerDocument;
   const snapshot = state.snapshot;
-  const readiness = snapshot.readiness;
   const isOffline = state.mode === 'real' && state.connection !== 'connected';
   const isDemo = state.mode === 'demo';
+  const projects = Array.isArray(snapshot.projects) ? snapshot.projects : [];
+
+  // 真实模式下尚未添加任何工作区：直接渲染 Magpie 虚线空态卡（.lib-empty）
+  if (!isDemo && projects.length === 0) {
+    const busyAdd = state.isBusy('workspace.add');
+    const busyPreview = state.isBusy('workspace.orca.preview');
+    const busyImport = state.isBusy('workspace.orca.import');
+    const actionsDisabled = isOffline || busyAdd || busyPreview || busyImport;
+
+    const emptyCard = el(doc, 'section', {
+      className: 'lib-empty',
+      'data-empty-workspaces': 'true',
+      'aria-labelledby': 'empty-workspaces-title',
+    }, [
+      el(doc, 'b', { id: 'empty-workspaces-title', text: '还没有工作区' }),
+      el(doc, 'p', { text: '添加一个本机 Git 项目，或从 Orca 导入已有工作区。' }),
+      el(doc, 'div', { className: 'lib-empty-actions', role: 'group', 'aria-label': '工作区入口操作' }, [
+        el(doc, 'button', {
+          type: 'button',
+          className: 'text primary',
+          'data-action': 'workspace.add',
+          'data-workspace-entry': 'empty',
+          disabled: actionsDisabled,
+          'aria-busy': busyAdd ? 'true' : undefined,
+          onClick: () => handlers.addWorkspace(),
+        }, [busyAdd ? '正在选择目录…' : '添加工作区']),
+        el(doc, 'button', {
+          type: 'button',
+          className: 'text action',
+          'data-action': 'workspace.orca.preview',
+          'data-workspace-entry': 'empty',
+          disabled: actionsDisabled,
+          'aria-busy': busyPreview ? 'true' : undefined,
+          onClick: () => handlers.previewOrcaWorkspaces(),
+        }, [busyPreview ? '正在读取 Orca…' : '从 Orca 同步']),
+      ]),
+      isOffline
+        ? el(doc, 'span', { className: 'muted small', text: '本机任务服务未连接，连接后即可添加或同步工作区。' })
+        : null,
+    ]);
+
+    container.replaceChildren(emptyCard);
+    return;
+  }
+
+  const readiness = snapshot.readiness;
   const hasAuth = Boolean(state.hasAuthorizedProject);
+  const checkUnavailable = typeof state.isActionUnavailable === 'function' && state.isActionUnavailable('project.check');
+  const graphUnavailable = typeof state.isActionUnavailable === 'function' && state.isActionUnavailable('project.prepare-graph');
   const blockedReal = isOffline || (!isDemo && !hasAuth);
   const busyCheck = state.isBusy('project.check');
   const busyGraph = state.isBusy('project.prepare-graph');
@@ -41,12 +88,12 @@ export function renderSetup(container, state, handlers) {
         : (!isDemo && !hasAuth
             ? '服务已连接，但尚未绑定已授权工作区（已阻止使用占位符发起项目请求）'
             : '服务已连接，但当前项目与团队尚未就绪（连接不等于可执行）'))
-    : '离线预览模式：本机任务服务未连接，可浏览引导与说明，写入与检查已阻止';
+    : '离线预览模式：本机任务服务未连接，可浏览概览与说明，写入与检查已阻止';
 
   const hero = el(doc, 'section', { className: 'card hero-card', 'aria-labelledby': 'setup-hero-title' }, [
     el(doc, 'div', { className: 'hero-head' }, [
       el(doc, 'div', {}, [
-        el(doc, 'p', { className: 'eyebrow', text: isDemo ? '隔离演练引导（仅合成样例）' : '开始一次受控工作' }),
+        el(doc, 'p', { className: 'eyebrow', text: isDemo ? '隔离演练概览（仅合成样例）' : '工作区概览' }),
         el(doc, 'h2', { id: 'setup-hero-title', text: STEPS[stepIndex - 1].title }),
         el(doc, 'p', { className: 'lead', text: STEPS[stepIndex - 1].summary }),
       ]),
@@ -58,7 +105,7 @@ export function renderSetup(container, state, handlers) {
     el(doc, 'p', { className: 'status-banner-note', text: heroStatus }),
   ]);
 
-  const stepper = el(doc, 'ol', { className: 'stepper', 'aria-label': '首次使用引导步骤' }, STEPS.map(step =>
+  const stepper = el(doc, 'ol', { className: 'stepper', 'aria-label': '使用引导步骤' }, STEPS.map(step =>
     el(doc, 'li', { className: step.id === stepIndex ? 'step-item active' : 'step-item' }, [
       el(doc, 'button', {
         type: 'button',
@@ -79,149 +126,20 @@ export function renderSetup(container, state, handlers) {
   });
 
   if (stepIndex === 1) {
-    const busyWorkspaceAdd = state.isBusy('workspace.add');
-    const busyOrcaPreview = state.isBusy('workspace.orca.preview');
-    const busyOrcaImport = state.isBusy('workspace.orca.import');
-    const workspaceActionsDisabled = isOffline || isDemo || busyWorkspaceAdd || busyOrcaPreview || busyOrcaImport;
-    const capabilities = Array.isArray(snapshot.capabilities) ? snapshot.capabilities : null;
-    const checkCapabilityUnavailable = Boolean(!isDemo && capabilities && capabilities.length > 0 && !capabilities.includes('project.check'));
-
-    const workspaceEntryBar = el(doc, 'div', { className: 'action-row', role: 'group', 'aria-label': '工作区入口操作' }, [
-      el(doc, 'button', {
-        type: 'button',
-        className: 'btn btn-primary',
-        'data-action': 'workspace.add',
-        disabled: workspaceActionsDisabled,
-        'aria-busy': busyWorkspaceAdd ? 'true' : undefined,
-        onClick: () => handlers.addWorkspace(),
-      }, [busyWorkspaceAdd ? '正在选择目录…' : '添加工作区']),
-      el(doc, 'button', {
-        type: 'button',
-        className: 'btn btn-secondary',
-        'data-action': 'workspace.orca.preview',
-        disabled: workspaceActionsDisabled,
-        'aria-busy': busyOrcaPreview ? 'true' : undefined,
-        onClick: () => handlers.previewOrcaWorkspaces(),
-      }, [busyOrcaPreview ? '正在读取 Orca…' : '从 Orca 同步']),
-      snapshot.projects.length === 0
-        ? el(doc, 'p', {
-            className: 'action-hint',
-            text: isDemo
-              ? '隔离演练模式不读写真实工作区，请退出演练后添加或从 Orca 同步工作区。'
-              : '还没有工作区：点击「添加工作区」选择本机 Git 仓库，或点击「从 Orca 同步」导入。',
-          })
-        : null,
-    ]);
-
-    const projectSelector = snapshot.projects.length > 0
-      ? el(doc, 'div', { className: 'inline-group', role: 'group', 'aria-label': '选择已授权工作区' }, [
-          el(doc, 'span', { className: 'field-label', text: '当前工作区：' }),
-          ...snapshot.projects.map((/** @type {any} */ proj) => {
-            const active = proj.projectId === snapshot.project.projectId
-              && proj.rootBindingId === snapshot.project.rootBindingId;
-            const sourceText = proj.source === 'orca' ? 'Orca' : (proj.source === 'manual' ? '手动' : '');
-            const metaText = [sourceText, proj.location].filter(Boolean).join(' · ');
-            return el(doc, 'div', { className: 'inline-group', 'data-workspace-item': proj.projectId }, [
-              el(doc, 'button', {
-                type: 'button',
-                className: active ? 'chip chip-active' : 'chip',
-                'data-select-project': proj.projectId,
-                'data-root-binding': proj.rootBindingId,
-                'aria-pressed': active ? 'true' : 'false',
-                onClick: () => handlers.selectProject(proj),
-              }, [proj.label]),
-              metaText ? el(doc, 'span', { className: 'muted small mono', text: metaText }) : null,
-              !isDemo
-                ? el(doc, 'button', {
-                    type: 'button',
-                    className: 'btn btn-ghost',
-                    'data-action': 'workspace.remove',
-                    'data-remove-project': proj.projectId,
-                    'data-remove-binding': proj.rootBindingId,
-                    disabled: isOffline || busyWorkspaceAdd || busyOrcaImport,
-                    onClick: () => handlers.removeWorkspace(proj),
-                  }, ['移除'])
-                : null,
-            ]);
-          }),
-        ])
-      : null;
-
-    const orcaPreview = !isDemo ? state.orcaSyncPreview : null;
-    const orcaPreviewBox = orcaPreview
-      ? el(doc, 'div', { className: 'confirm-box', 'data-orca-preview': 'true' }, [
-          el(doc, 'h3', { text: 'Orca 工作区同步预览' }),
-          el(doc, 'p', { className: 'muted', text: orcaPreview.notice }),
-          orcaPreview.orcaState === 'ready' && orcaPreview.candidates.length > 0
-            ? el(doc, 'div', { className: 'guide-list', 'data-orca-candidates': 'true' }, orcaPreview.candidates.map((/** @type {any} */ item) => {
-                if (item.status === 'new') {
-                  const checked = state.orcaSelectedAddIds.has(item.candidateId);
-                  return el(doc, 'label', { className: 'checkbox-row', 'data-orca-status': 'new' }, [
-                    el(doc, 'input', {
-                      type: 'checkbox',
-                      'data-orca-add': item.candidateId,
-                      checked,
-                      disabled: busyOrcaImport,
-                      onChange: () => handlers.toggleOrcaAddCandidate(item.candidateId),
-                    }),
-                    el(doc, 'span', { text: `[新增] ${item.label}（${item.location}）` }),
-                  ]);
-                }
-                if (item.status === 'missing') {
-                  const checked = state.orcaSelectedRemoveIds.has(item.candidateId);
-                  return el(doc, 'label', { className: 'checkbox-row', 'data-orca-status': 'missing' }, [
-                    el(doc, 'input', {
-                      type: 'checkbox',
-                      'data-orca-remove': item.candidateId,
-                      checked,
-                      disabled: busyOrcaImport,
-                      onChange: () => handlers.toggleOrcaRemoveCandidate(item.candidateId),
-                    }),
-                    el(doc, 'span', { text: `[已失效，勾选后从 Baton 移除] ${item.label}（${item.location}）` }),
-                  ]);
-                }
-                return el(doc, 'p', {
-                  className: 'muted small',
-                  'data-orca-status': 'existing',
-                  text: `[已存在] ${item.label}（${item.location}）`,
-                });
-              }))
-            : null,
-          el(doc, 'div', { className: 'action-row' }, [
-            orcaPreview.orcaState === 'ready'
-              ? el(doc, 'button', {
-                  type: 'button',
-                  className: 'btn btn-primary',
-                  'data-action': 'workspace.orca.import',
-                  disabled: busyOrcaImport || (state.orcaSelectedAddIds.size === 0 && state.orcaSelectedRemoveIds.size === 0),
-                  onClick: () => handlers.importOrcaWorkspaces(),
-                }, [busyOrcaImport ? '正在同步…' : '确认同步'])
-              : null,
-            el(doc, 'button', {
-              type: 'button',
-              className: 'btn btn-ghost',
-              'data-action': 'workspace.orca.dismiss',
-              disabled: busyOrcaImport,
-              onClick: () => handlers.dismissOrcaPreview(),
-            }, ['关闭预览']),
-          ]),
-        ])
-      : null;
-
     const checkReason = isOffline
       ? '本机任务服务未连接，已阻止环境检查；其他离线预览不受影响。'
       : (!isDemo && !hasAuth
-          ? '请先在上方添加或从 Orca 同步工作区后再执行环境检查。'
-          : (checkCapabilityUnavailable
-              ? '环境检查在当前版本尚未接入。'
+          ? '请先在左侧栏选择或添加工作区后再执行环境检查。'
+          : (checkUnavailable
+              ? '此功能尚未接入本机服务，环境检查按钮已禁用。'
               : (isDemo ? '演练模式仅刷新合成样例状态，绝不触碰真实项目或本机命令。' : '点击后按当前受控项目绑定只读核对工具与图谱状态，不自动安装。')));
 
     const checkRow = el(doc, 'div', { className: 'action-row' }, [
       el(doc, 'button', {
         type: 'button',
-        className: 'btn btn-primary',
+        className: 'text primary',
         'data-action': 'project.check',
-        disabled: blockedReal || busyCheck,
+        disabled: blockedReal || busyCheck || checkUnavailable,
         'aria-busy': busyCheck ? 'true' : undefined,
         onClick: () => handlers.checkProject(),
       }, [busyCheck ? '正在检查环境…' : '检查项目环境']),
@@ -243,25 +161,22 @@ export function renderSetup(container, state, handlers) {
       ]),
     ]);
 
-    const toolList = el(doc, 'ul', { className: 'tool-grid' }, readiness.tools.map((/** @type {any} */ tool) => {
+    const toolList = el(doc, 'ul', { className: 'list' }, readiness.tools.map((/** @type {any} */ tool) => {
       const label = hasOwnKey(TOOL_LABELS, tool.id)
         ? TOOL_LABELS[/** @type {keyof typeof TOOL_LABELS} */ (tool.id)]
         : tool.id;
       const scopeNote = tool.id === 'serena'
         ? '独立管理 · 不归 Magpie · 待任务 19 核验'
         : (tool.required ? '当前必填项' : '可选项 · 缺失不锁死其余安全操作');
-      return el(doc, 'li', { className: 'tool-item', 'data-tool': tool.id }, [
-        el(doc, 'div', { className: 'tool-head' }, [
-          el(doc, 'strong', { text: label }),
-          statusBadge(doc, tool.state),
+      return el(doc, 'li', { className: 'row', 'data-tool': tool.id }, [
+        el(doc, 'div', { className: 'row-main' }, [
+          el(doc, 'span', { className: 'row-title', text: label }),
+          el(doc, 'span', { className: 'row-sub', text: scopeNote }),
         ]),
-        el(doc, 'p', { className: 'muted small', text: scopeNote }),
+        statusBadge(doc, tool.state),
       ]);
     }));
 
-    stepBody.appendChild(workspaceEntryBar);
-    if (projectSelector) stepBody.appendChild(projectSelector);
-    if (orcaPreviewBox) stepBody.appendChild(orcaPreviewBox);
     stepBody.appendChild(checkRow);
     stepBody.appendChild(summaryMeta);
     stepBody.appendChild(toolList);
@@ -278,18 +193,20 @@ export function renderSetup(container, state, handlers) {
             type: 'checkbox',
             'data-confirm': 'prepare-graph',
             checked: graphConfirmed,
-            disabled: blockedReal || busyGraph,
+            disabled: blockedReal || busyGraph || graphUnavailable,
             onChange: () => handlers.toggleGraphConfirm(graphToken),
           }),
           el(doc, 'span', { text: '我已核对目标项目与预览范围，确认执行受控代码建图' }),
         ]),
-        el(doc, 'button', {
-          type: 'button',
-          className: 'btn btn-secondary',
-          'data-action': 'project.prepare-graph',
-          disabled: blockedReal || busyGraph || !graphConfirmed,
-          onClick: () => handlers.prepareGraph(),
-        }, [busyGraph ? '正在准备图谱…' : '确认执行图谱准备']),
+        el(doc, 'div', { className: 'action-row' }, [
+          el(doc, 'button', {
+            type: 'button',
+            className: 'text action',
+            'data-action': 'project.prepare-graph',
+            disabled: blockedReal || busyGraph || graphUnavailable || !graphConfirmed,
+            onClick: () => handlers.prepareGraph(),
+          }, [busyGraph ? '正在准备图谱…' : '确认执行图谱准备']),
+        ]),
       ]);
       stepBody.appendChild(graphBox);
     }
@@ -314,13 +231,13 @@ export function renderSetup(container, state, handlers) {
     stepBody.appendChild(el(doc, 'div', { className: 'action-row' }, [
       el(doc, 'button', {
         type: 'button',
-        className: 'btn btn-primary',
+        className: 'text primary',
         'data-goto-view': 'team',
         onClick: () => handlers.setView('team'),
       }, ['前往团队与双入口预览']),
       el(doc, 'button', {
         type: 'button',
-        className: 'btn btn-secondary',
+        className: 'text action',
         'data-goto-view': 'resources',
         onClick: () => handlers.setView('resources'),
       }, ['查看资源中心归属']),
@@ -332,13 +249,13 @@ export function renderSetup(container, state, handlers) {
     stepBody.appendChild(el(doc, 'div', { className: 'action-row' }, [
       el(doc, 'button', {
         type: 'button',
-        className: 'btn btn-primary',
+        className: 'text primary',
         'data-goto-view': 'board',
         onClick: () => handlers.setView('board'),
       }, ['前往待办看板与隔离评审']),
       el(doc, 'button', {
         type: 'button',
-        className: 'btn btn-secondary',
+        className: 'text action',
         'data-goto-view': 'flow',
         onClick: () => handlers.setView('flow'),
       }, ['查看流程未接入说明']),
@@ -348,7 +265,7 @@ export function renderSetup(container, state, handlers) {
   const navFooter = el(doc, 'div', { className: 'step-footer' }, [
     el(doc, 'button', {
       type: 'button',
-      className: 'btn btn-ghost',
+      className: 'text',
       'data-nav': 'setup-prev',
       disabled: stepIndex <= 1,
       onClick: () => handlers.setSetupStep(Math.max(1, stepIndex - 1)),
@@ -356,7 +273,7 @@ export function renderSetup(container, state, handlers) {
     el(doc, 'span', { className: 'muted mono', text: `步骤 ${stepIndex} / ${STEPS.length}` }),
     el(doc, 'button', {
       type: 'button',
-      className: 'btn btn-primary',
+      className: 'text primary',
       'data-nav': 'setup-next',
       disabled: stepIndex >= STEPS.length,
       onClick: () => handlers.setSetupStep(Math.min(STEPS.length, stepIndex + 1)),

@@ -368,7 +368,7 @@ describe('appIconFeature', () => {
       // 点击切换内置科技图标 tech-09，顶栏与 favicon 同步更新
       root.querySelector('button[data-icon-id="tech-09"]')?.click();
       await vi.waitFor(() => {
-        const msg = `called=${JSON.stringify(stack.calledActions)} banner=${root.querySelector('.feedback-bar')?.textContent ?? ''}`;
+        const msg = `called=${JSON.stringify(stack.calledActions)} banner=${root.querySelector('[data-toast="true"]')?.textContent ?? ''}`;
         expect(root.querySelector('button[data-icon-id="tech-09"]')?.getAttribute('aria-pressed'), msg).toBe('true');
       });
       expect(root.querySelector('img.brand-icon-img')?.getAttribute('src')).toBe('/icons/tech-09.png');
@@ -439,7 +439,7 @@ describe('appIconFeature', () => {
     // 切入演练模式并前往应用图标页
     root.querySelector('button[data-action="toggle-demo"]')?.click();
     await flushMicrotasks();
-    root.querySelector('[role="tab"][data-view="appearance"]')?.click();
+    root.querySelector('button[data-view="appearance"]')?.click();
     await flushMicrotasks();
 
     expect(called).toEqual(['health']); // 零真实 app.icon.* 调用

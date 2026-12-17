@@ -20,6 +20,7 @@ export function renderResources(container, state, handlers) {
   const isOffline = state.mode === 'real' && state.connection !== 'connected';
   const hasAuth = Boolean(state.hasAuthorizedProject);
   const blockedReal = isOffline || (state.mode === 'real' && !hasAuth);
+  const unavailApply = typeof state.isActionUnavailable === 'function' && state.isActionUnavailable('resource.apply');
   const busyRefresh = state.isBusy('workbench.state');
 
   const header = el(doc, 'section', { className: 'card' }, [
@@ -30,9 +31,9 @@ export function renderResources(container, state, handlers) {
       ]),
       el(doc, 'button', {
         type: 'button',
-        className: 'btn btn-secondary',
+        className: 'text action',
         'data-action': 'workbench.state',
-        disabled: blockedReal || busyRefresh,
+        disabled: blockedReal || busyRefresh || unavailApply,
         onClick: () => handlers.refreshState(),
       }, [busyRefresh ? '正在核对…' : '重新核对资源']),
     ]),
@@ -81,7 +82,7 @@ export function renderResources(container, state, handlers) {
         statusBadge(doc, 'connected', '已连接 Magpie'),
       ]),
       items.length > 0
-        ? el(doc, 'ul', { className: 'resource-list' }, items.map((/** @type {any} */ entry) => {
+        ? el(doc, 'ul', { className: 'list' }, items.map((/** @type {any} */ entry) => {
             const ref = entry.ref;
             const key = `${ref.kind}:${ref.id}:${ref.agent}`;
             const routeText = hasOwnKey(ROUTE_LABELS, ref.route)
@@ -93,7 +94,7 @@ export function renderResources(container, state, handlers) {
             const confirmToken = operation ? state.resourceConfirmToken(inventory.revision, entry, operation) : null;
             const checked = operation ? state.isResourceConfirmed(inventory.revision, entry, operation) : false;
 
-            return el(doc, 'li', { className: 'resource-row', 'data-resource-key': key }, [
+            return el(doc, 'li', { className: 'row', 'data-resource-key': key }, [
               el(doc, 'div', { className: 'resource-info' }, [
                 el(doc, 'div', { className: 'resource-title' }, [
                   el(doc, 'strong', { className: 'mono', text: `${ref.kind.toUpperCase()} · ${ref.id}` }),
@@ -111,16 +112,16 @@ export function renderResources(container, state, handlers) {
                         type: 'checkbox',
                         'data-confirm-resource': key,
                         checked,
-                        disabled: blockedReal || busyItem,
+                        disabled: blockedReal || busyItem || unavailApply,
                         onChange: () => handlers.toggleResourceConfirm(confirmToken),
                       }),
                       el(doc, 'span', { text: operation === 'distribute' ? '确认经 Magpie 分发并复核' : '确认经 Magpie 恢复未挂载' }),
                     ]),
                     el(doc, 'button', {
                       type: 'button',
-                      className: 'btn btn-secondary',
+                      className: 'text action',
                       'data-apply-resource': key,
-                      disabled: blockedReal || busyItem || !checked,
+                      disabled: blockedReal || busyItem || unavailApply || !checked,
                       'aria-busy': busyItem ? 'true' : undefined,
                       onClick: () => handlers.applyResource(ref, operation, inventory.revision, confirmToken),
                     }, [busyItem ? '正在复核…' : (operation === 'distribute' ? '分发并复核' : '恢复并复核')]),

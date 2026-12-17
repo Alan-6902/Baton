@@ -1045,11 +1045,27 @@ describe('firstTask', () => {
   }, 200_000);
 
   it('新手引导支持前进与返回、首屏聚焦下一步、键盘导航与离线预览，且真实连接不等于已就绪', async () => {
-    // 1. 离线预览模式：Bridge 抛错（无服务）时仍可浏览首屏引导、步骤前进返回与流程未接入说明
+    // 1. 离线预览模式：无工作区时展示虚线空态卡且不泄露路径；有工作区时仍可浏览首屏引导、步骤前进返回与流程未接入说明
+    const offlineEmptyDom = createDomRoot();
+    await mount(offlineEmptyDom.root as never, async () => {
+      throw new Error('service-unavailable /Users/secret/path');
+    });
+    expect(offlineEmptyDom.root.dataset.state).toBe('unavailable');
+    expect(offlineEmptyDom.root.textContent).not.toContain('/Users/secret/path');
+    const offlineEmptyCard = offlineEmptyDom.root.querySelector('[data-empty-workspaces="true"]');
+    expect(offlineEmptyCard).not.toBeNull();
+    expect(offlineEmptyDom.root.textContent).toContain('还没有工作区');
+    expect(offlineEmptyCard!.querySelector('button[data-action="workspace.add"]')?.disabled).toBe(true);
+    expect(offlineEmptyCard!.querySelector('button[data-action="workspace.orca.preview"]')?.disabled).toBe(true);
+
     const offlineDom = createDomRoot();
     await mount(offlineDom.root as never, async () => {
       throw new Error('service-unavailable /Users/secret/path');
-    });
+    }, {
+      initialProjects: [
+        { projectId: 'proj-offline-sample', rootBindingId: 'root-offline-sample', label: '离线预览项目' },
+      ],
+    } as never);
     expect(offlineDom.root.dataset.state).toBe('unavailable');
     expect(offlineDom.root.textContent).not.toContain('/Users/secret/path');
     // 首屏应渲染引导区域与步骤前进按钮，突出开始下一步而非设置列表
@@ -1106,7 +1122,7 @@ describe('firstTask', () => {
       expect(onlineDom.root.dataset.configured).toBe('false');
 
       // 4. 键盘方向键切换导航并管理焦点；界面绝无对话页、日志页或自由命令输入框
-      const navTab = onlineDom.root.querySelector('[role="tab"][data-view="setup"]');
+      const navTab = onlineDom.root.querySelector('button[data-view="setup"]');
       expect(navTab).not.toBeNull();
       navTab!.focus();
       navTab!.dispatchEvent(new LightEvent('keydown', { key: 'ArrowRight' }));
@@ -1141,7 +1157,7 @@ describe('firstTask', () => {
       // 核对可选缺项（serena 未核验、pi 缺失）显示原因但不锁死切换到团队/资源/看板
       expect(root.textContent).toContain('Serena');
       expect(root.textContent).toContain('未核验');
-      const teamTab = root.querySelector('[role="tab"][data-view="team"]');
+      const teamTab = root.querySelector('button[data-view="team"]');
       expect(teamTab?.disabled).toBe(false);
 
       // 缺图时显示建图预览与确认，勾选确认后经受控动作准备图谱进入可查询
@@ -1180,7 +1196,7 @@ describe('firstTask', () => {
       } as never);
 
       // 切到团队页，先测缺失模型模板被阻止应用
-      root.querySelector('[role="tab"][data-view="team"]')?.click();
+      root.querySelector('button[data-view="team"]')?.click();
       await vi.waitFor(() => {
         expect(root.querySelector('button[data-select-template="tpl-missing-model"]')).not.toBeNull();
       });
@@ -1214,7 +1230,7 @@ describe('firstTask', () => {
       expect(root.textContent).toContain('1.0.0');
 
       // 切到团队页查看已在途运行固定版本不受模板变更影响，且重放过期预览指纹会被拒绝
-      root.querySelector('[role="tab"][data-view="board"]')?.click();
+      root.querySelector('button[data-view="board"]')?.click();
       await vi.waitFor(() => {
         expect(root.textContent).toContain('tpl-review-duo@0.9.0');
       });
@@ -1228,7 +1244,7 @@ describe('firstTask', () => {
       expect(replayedTeam).toMatchObject({ ok: false, code: 'stale-preview' });
 
       // 切到资源中心：检查状态分层、Serena 独立排除、确认分发升级为 verified
-      root.querySelector('[role="tab"][data-view="resources"]')?.click();
+      root.querySelector('button[data-view="resources"]')?.click();
       await vi.waitFor(() => {
         expect(root.querySelector('input[data-confirm-resource="mcp:github:claude"]')).not.toBeNull();
       });
@@ -1250,7 +1266,7 @@ describe('firstTask', () => {
       });
       expect(root.textContent).toContain('原版 Magpie 未连接');
       expect(root.textContent).not.toContain('资源库为空');
-      root.querySelector('[role="tab"][data-view="team"]')?.click();
+      root.querySelector('button[data-view="team"]')?.click();
       expect(root.textContent).toContain('tpl-review-duo');
     } finally {
       await stack.close();
@@ -1274,7 +1290,7 @@ describe('firstTask', () => {
       } as never);
 
       // 流程页明确显示未接入原因，无虚拟流程或可执行按钮
-      root.querySelector('[role="tab"][data-view="flow"]')?.click();
+      root.querySelector('button[data-view="flow"]')?.click();
       await flushMicrotasks();
       expect(root.textContent).toContain('未接入');
       expect(root.textContent).toContain('任务 4');
@@ -1290,7 +1306,7 @@ describe('firstTask', () => {
       expect(blockedFlow).toMatchObject({ ok: false, code: 'workflow-not-connected' });
 
       // 先预览并确认合法团队模板，再在待办/评审页发起隔离独立评审并测试快速双击防重
-      root.querySelector('[role="tab"][data-view="team"]')?.click();
+      root.querySelector('button[data-view="team"]')?.click();
       await vi.waitFor(() => {
         expect(root.querySelector('button[data-select-template="tpl-review-duo"]')).not.toBeNull();
       });
@@ -1305,7 +1321,7 @@ describe('firstTask', () => {
         expect(root.textContent).toContain('模板 tpl-review-duo');
       });
 
-      root.querySelector('[role="tab"][data-view="board"]')?.click();
+      root.querySelector('button[data-view="board"]')?.click();
       const reviewBtn = root.querySelector('button[data-action="review.start"]');
       expect(reviewBtn).not.toBeNull();
       expect(reviewBtn!.disabled).toBe(false);
@@ -1364,7 +1380,7 @@ describe('firstTask', () => {
       await vi.waitFor(() => {
         expect(root.dataset.projectId).toBe('proj-alpha');
       });
-      root.querySelector('[role="tab"][data-view="board"]')?.click();
+      root.querySelector('button[data-view="board"]')?.click();
       await vi.waitFor(() => {
         expect(root.querySelector('[data-status="waiting-user"] svg')).not.toBeNull();
       });
@@ -1467,7 +1483,7 @@ describe('firstTask', () => {
       } as never);
 
       // 1. 先在 A 同步并保存团队偏好、同步待办与资源
-      root.querySelector('[role="tab"][data-view="team"]')?.click();
+      root.querySelector('button[data-view="team"]')?.click();
       await vi.waitFor(() => expect(root.querySelector('button[data-select-template="tpl-review-duo"]')).not.toBeNull());
       root.querySelector('button[data-select-template="tpl-review-duo"]')?.click();
       root.querySelector('button[data-action="team.preview-package"]')?.click();
@@ -1477,20 +1493,20 @@ describe('firstTask', () => {
       await vi.waitFor(() => expect(root.textContent).toContain('模板 tpl-review-duo'));
 
       // 2. 切回首页，构造慢 A 刷新期间切到 B（同时先让 B 失败）
-      root.querySelector('[role="tab"][data-view="setup"]')?.click();
+      root.querySelector('button[data-view="setup"]')?.click();
       slowStateAGate = new Promise<void>(resolve => { releaseSlowStateA = resolve; });
       failBeta = true;
       // 发起 A 的慢刷新（先去资源页点刷新再立刻切回首页切 B）
-      root.querySelector('[role="tab"][data-view="resources"]')?.click();
+      root.querySelector('button[data-view="resources"]')?.click();
       root.querySelector('button[data-action="workbench.state"]')?.click();
-      root.querySelector('[role="tab"][data-view="setup"]')?.click();
+      root.querySelector('button[data-view="setup"]')?.click();
       // 切到 B：必须立即清空 A 的团队/资源/运行/待办（加载前与失败后均不得借用 A 数据）
       root.querySelector(`button[data-select-project="${stack.projBeta.projectId}"][data-root-binding="${stack.projBeta.rootBindingId}"]`)?.click()
         ?? root.querySelector(`button[data-select-project="${stack.projBeta.projectId}"]`)?.click();
       expect(root.dataset.projectId).toBe('proj-beta');
       expect(root.dataset.rootBindingId).toBe(stack.projBeta.rootBindingId);
       // 加载前即已清空 A 数据
-      root.querySelector('[role="tab"][data-view="board"]')?.click();
+      root.querySelector('button[data-view="board"]')?.click();
       expect(root.textContent).not.toContain('run-alpha-1');
       expect(root.textContent).not.toContain('tpl-review-duo');
       expect(root.querySelector('button[data-action="review.start"]')?.disabled).toBe(true);
@@ -1499,15 +1515,15 @@ describe('firstTask', () => {
       expect(root.textContent).not.toContain('run-alpha-1');
       expect(root.textContent).not.toContain('tpl-review-duo');
       expect(root.querySelector('button[data-action="review.start"]')?.disabled).toBe(true);
-      root.querySelector('[role="tab"][data-view="resources"]')?.click();
+      root.querySelector('button[data-view="resources"]')?.click();
       await vi.waitFor(() => expect(root.querySelector('[data-inventory-state="unverified"]')).not.toBeNull());
 
       // 3. 解除 B 失败，即使慢 A 仍在途，B 刷新不能被慢 A 的锁吞掉，必须加载出 B 自己的待办 run-beta-1
       failBeta = false;
-      root.querySelector('[role="tab"][data-view="resources"]')?.click();
+      root.querySelector('button[data-view="resources"]')?.click();
       root.querySelector('button[data-action="workbench.state"]')?.click();
       await vi.waitFor(() => expect(root.querySelector('[data-inventory-state="connected"]')).not.toBeNull());
-      root.querySelector('[role="tab"][data-view="board"]')?.click();
+      root.querySelector('button[data-view="board"]')?.click();
       expect(root.textContent).toContain('run-beta-1');
       expect(root.textContent).not.toContain('run-alpha-1');
       // 放行慢 A 后，B 不被污染且按钮不留禁用态
@@ -1516,7 +1532,7 @@ describe('firstTask', () => {
       expect(root.dataset.projectId).toBe('proj-beta');
       expect(root.textContent).toContain('run-beta-1');
       expect(root.textContent).not.toContain('run-alpha-1');
-      root.querySelector('[role="tab"][data-view="setup"]')?.click();
+      root.querySelector('button[data-view="setup"]')?.click();
       expect(root.querySelector('button[data-action="project.check"]')?.disabled).toBe(false);
 
       // 4. 同 projectId 不同 rootBindingId 切换：必须识别为不同工作区并清空旧数据
@@ -1524,7 +1540,7 @@ describe('firstTask', () => {
       await vi.waitFor(() => expect(root.dataset.rootBindingId).toBe(stack.projAlpha.rootBindingId));
       root.querySelector(`button[data-root-binding="${stack.projAlphaAlt.rootBindingId}"]`)?.click();
       await vi.waitFor(() => expect(root.dataset.rootBindingId).toBe(stack.projAlphaAlt.rootBindingId));
-      root.querySelector('[role="tab"][data-view="board"]')?.click();
+      root.querySelector('button[data-view="board"]')?.click();
       expect(root.textContent).not.toContain('run-alpha-1');
 
       // 5. 未绑定项目时，不能拿占位符当已授权项目向服务发起请求
@@ -1532,10 +1548,12 @@ describe('firstTask', () => {
       const callsBefore = stack.getBridgeCalls();
       await mount(unboundDom.root as never, stack.bridge);
       expect(stack.getBridgeCalls()).toBe(callsBefore + 1); // 仅 health
-      expect(unboundDom.root.querySelector('button[data-action="project.check"]')?.disabled).toBe(true);
-      unboundDom.root.querySelector('[role="tab"][data-view="team"]')?.click();
+      expect(unboundDom.root.querySelector('[data-empty-workspaces="true"]')).not.toBeNull();
+      expect(unboundDom.root.querySelector('button[data-action="project.check"]')).toBeNull();
+      unboundDom.root.querySelector('button[data-view="team"]')?.click();
       await flushMicrotasks(10);
       expect(stack.getBridgeCalls()).toBe(callsBefore + 1); // 切页绝不拿占位符查后端
+      expect(unboundDom.root.querySelector('button[data-action="team.preview-package"]')?.disabled).toBe(true);
 
       // 6. service.ts 默认 workbench.state 无可信绑定时不泄露 readBoard 真实行，且拒绝 demo 模式
       const rawHome = await scratchDir('bt-raw-svc-');
@@ -1694,7 +1712,7 @@ describe('firstTask', () => {
       expect(root.textContent).not.toContain('图谱现已可查询');
 
       // 切到看板点击返回原会话 -> 返回 manual-entry-required，不得显示「已定位至原会话」
-      root.querySelector('[role="tab"][data-view="board"]')?.click();
+      root.querySelector('button[data-view="board"]')?.click();
       await vi.waitFor(() => expect(root.querySelector('button[data-focus-attempt="att-wait-alpha"]')).not.toBeNull());
       root.querySelector('button[data-focus-attempt="att-wait-alpha"]')?.click();
       await vi.waitFor(() => expect(root.querySelector('[data-focus-outcome="manual"]')).not.toBeNull());
@@ -1722,7 +1740,7 @@ describe('firstTask', () => {
       } as never);
 
       // 1. 键盘切页触发异步 workbench.state 后，activeElement 必须仍在当前活 DOM 树内（不是被移除的旧节点）
-      const setupTab = root.querySelector('[role="tab"][data-view="setup"]');
+      const setupTab = root.querySelector('button[data-view="setup"]');
       expect(setupTab).not.toBeNull();
       setupTab!.focus();
       setupTab!.dispatchEvent(new LightEvent('keydown', { key: 'ArrowRight' }));
@@ -1747,7 +1765,7 @@ describe('firstTask', () => {
       expect(root.querySelector('button[data-action="team.apply"]')?.disabled).toBe(true);
 
       // 3. 图谱确认绑定原指纹：勾选后重新检查得到新指纹，旧勾选必须失效
-      root.querySelector('[role="tab"][data-view="setup"]')?.click();
+      root.querySelector('button[data-view="setup"]')?.click();
       root.querySelector('button[data-action="project.check"]')?.click();
       await vi.waitFor(() => expect(root.querySelector('input[data-confirm="prepare-graph"]')).not.toBeNull());
       root.querySelector('input[data-confirm="prepare-graph"]')?.click();
@@ -1757,7 +1775,7 @@ describe('firstTask', () => {
       await vi.waitFor(() => expect(root.querySelector('button[data-action="project.prepare-graph"]')?.disabled).toBe(true));
 
       // 4. 资源确认绑定原修订与操作：勾选 distribute(r1) 后后端变为 applied(r2/restore)，刷新后旧勾选必须失效
-      root.querySelector('[role="tab"][data-view="resources"]')?.click();
+      root.querySelector('button[data-view="resources"]')?.click();
       await vi.waitFor(() => expect(root.querySelector('input[data-confirm-resource="mcp:github:claude"]')).not.toBeNull());
       root.querySelector('input[data-confirm-resource="mcp:github:claude"]')?.click();
       expect(root.querySelector('button[data-apply-resource="mcp:github:claude"]')?.disabled).toBe(false);

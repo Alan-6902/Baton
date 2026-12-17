@@ -1293,7 +1293,7 @@ describe('oneManager', () => {
       await mount(uiRoot, client.call, {
         initialProjects: [{ projectId: project.projectId, rootBindingId: project.rootBindingId, label: '交接演练项目' }],
       });
-      uiRoot.querySelector('[role="tab"][data-view="serena"]')!.click();
+      uiRoot.querySelector('button[data-view="serena"]')!.click();
       await waitForUi(
         () => uiRoot.dataset.view === 'serena' && uiRoot.dataset.syncState === 'synced',
         '交接面板切到 Serena 视图并完成初始同步',
@@ -1440,7 +1440,7 @@ describe('oneManager', () => {
       return Buffer.from(JSON.stringify({ version: IPC_VERSION, requestId: req.requestId, ok: true })).toString('base64');
     });
     demoRoot.querySelector('button[data-action="toggle-demo"]')!.click();
-    demoRoot.querySelector('[role="tab"][data-view="serena"]')!.click();
+    demoRoot.querySelector('button[data-view="serena"]')!.click();
     await waitForUi(() => demoRoot.dataset.view === 'serena', 'demo 模式切到 Serena 交接视图', demoRoot);
     demoRoot.querySelector('button[data-takeover-op="apply-takeover"]')!.click();
     await waitForUi(

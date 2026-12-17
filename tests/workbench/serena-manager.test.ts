@@ -1162,7 +1162,7 @@ describe('confirmedRoot', () => {
       });
 
       // 切到 Serena 管理标签并验证焦点可见、隔离标记、缺来源原因
-      const serenaTab = rootEl.querySelector('[role="tab"][data-view="serena"]');
+      const serenaTab = rootEl.querySelector('button[data-view="serena"]');
       expect(serenaTab).not.toBeNull();
       serenaTab!.focus();
       serenaTab!.click();
@@ -1240,7 +1240,7 @@ describe('confirmedRoot', () => {
         rootEl,
       );
       // 切到首页切换工作区到 Beta，再回 Serena 视图
-      rootEl.querySelector('[role="tab"][data-view="setup"]')!.click();
+      rootEl.querySelector('button[data-view="setup"]')!.click();
       await waitForUi(() => rootEl.dataset.view === 'setup', '切到首页准备切换项目', rootEl);
       const switchB = rootEl.querySelector(`button[data-select-project="proj-ui-b"][data-root-binding="${rootBindingB}"]`);
       expect(switchB).not.toBeNull();
@@ -1250,7 +1250,7 @@ describe('confirmedRoot', () => {
         '切换工作区至 Beta 并完成状态同步',
         rootEl,
       );
-      rootEl.querySelector('[role="tab"][data-view="serena"]')!.click();
+      rootEl.querySelector('button[data-view="serena"]')!.click();
       await waitForUi(() => rootEl.dataset.view === 'serena', '切回 Beta 的 Serena 视图', rootEl);
       slowPreviewControl.release?.();
       await waitForUi(() => slowPreviewClientSettled, 'Alpha 慢回包送达前端', rootEl);
@@ -1270,7 +1270,7 @@ describe('confirmedRoot', () => {
         return origCall(payload);
       }, { initialProjects: [{ projectId: 'proj-ui-a', rootBindingId: rootBindingA, label: '项目 Alpha (Java)' }] });
       demoRoot.querySelector('button[data-action="toggle-demo"]')!.click();
-      demoRoot.querySelector('[role="tab"][data-view="serena"]')!.click();
+      demoRoot.querySelector('button[data-view="serena"]')!.click();
       await waitForUi(
         () => demoRoot.dataset.view === 'serena' && demoRoot.textContent.includes('本地合成演练模式'),
         '切入 demo 模式 Serena 视图',
@@ -1309,7 +1309,7 @@ describe('confirmedRoot', () => {
       return Buffer.from(JSON.stringify({ version: IPC_VERSION, requestId: req.requestId, ok: true })).toString('base64');
     });
     demoRoot.querySelector('button[data-action="toggle-demo"]')!.click();
-    demoRoot.querySelector('[role="tab"][data-view="serena"]')!.click();
+    demoRoot.querySelector('button[data-view="serena"]')!.click();
     await waitForUi(() => demoRoot.dataset.view === 'serena', 'demo 模式进入 Serena 视图', demoRoot);
     // 合成未登记样例点 unregister / start / stop / exempt-remove：必须明确阻断，不允许出现批准按钮或自报通过
     for (const blockedOp of ['unregister', 'start', 'stop', 'exempt-remove'] as const) {
@@ -1431,7 +1431,7 @@ describe('confirmedRoot', () => {
       await mount(uiRoot, parityClient.call, {
         initialProjects: [{ projectId: 'proj-parity', rootBindingId: projBinding, label: '同事实对照项目' }],
       });
-      uiRoot.querySelector('[role="tab"][data-view="serena"]')!.click();
+      uiRoot.querySelector('button[data-view="serena"]')!.click();
       await waitForUi(
         () => uiRoot.dataset.view === 'serena' && uiRoot.dataset.syncState === 'synced',
         '同事实对照页切到 Serena 标签并完成初始同步',
@@ -2063,7 +2063,7 @@ describe('F6 终审修复：Serena 管理界面并发竞态与异步等待稳定
     });
 
     // 切到 Serena 标签页触发后台 workbench.state，在状态尚未回来前立刻点击登记预览
-    rootEl.querySelector('[role="tab"][data-view="serena"]')!.click();
+    rootEl.querySelector('button[data-view="serena"]')!.click();
     await waitUntil(() => releaseState !== null, 'workbench.state 进入在途');
 
     const regBtn = rootEl.querySelector('button[data-serena-op="register"]');
@@ -2127,7 +2127,7 @@ describe('F6 终审修复：Serena 管理界面并发竞态与异步等待稳定
       initialProjects: [{ projectId: 'proj-f6', rootBindingId, label: '项目 F6 (Java)' }],
     });
 
-    rootEl.querySelector('[role="tab"][data-view="serena"]')!.click();
+    rootEl.querySelector('button[data-view="serena"]')!.click();
     await waitUntil(() => rootEl.dataset.syncState === 'synced', '初始状态同步完成');
 
     rootEl.querySelector('button[data-serena-op="register"]')!.click();
@@ -2233,7 +2233,7 @@ describe('F6 终审修复：Serena 管理界面并发竞态与异步等待稳定
       await mount(rootEl, client.call, {
         initialProjects: [{ projectId: 'proj-f6', rootBindingId, label: '项目 F6 (Java)' }],
       });
-      rootEl.querySelector('[role="tab"][data-view="serena"]')!.click();
+      rootEl.querySelector('button[data-view="serena"]')!.click();
       await waitForUi(
         () => rootEl.dataset.view === 'serena' && rootEl.dataset.syncState === 'synced',
         '120ms 延迟下切入 Serena 页并完成状态同步',
@@ -2298,7 +2298,7 @@ describe('F6 终审修复：Serena 管理界面并发竞态与异步等待稳定
       initialProjects: [{ projectId: 'proj-f6', rootBindingId, label: '项目 F6 (Java)' }],
     });
 
-    rootEl.querySelector('[role="tab"][data-view="serena"]')!.click();
+    rootEl.querySelector('button[data-view="serena"]')!.click();
     await waitUntil(() => rootEl.dataset.syncState === 'synced', '初始状态同步');
     rootEl.querySelector('button[data-serena-op="register"]')!.click();
     await waitUntil(() => rootEl.querySelector('[data-serena-confirmable="true"]') !== null, '生成 register 预览');
@@ -2306,12 +2306,12 @@ describe('F6 终审修复：Serena 管理界面并发竞态与异步等待稳定
     expect(rootEl.querySelector('button[data-action="serena.confirm-approve"]')!.disabled).toBe(false);
 
     // 切到资源页手动点击刷新状态，再回 Serena 页：旧预览与旧勾选必须已被清空
-    rootEl.querySelector('[role="tab"][data-view="resources"]')!.click();
+    rootEl.querySelector('button[data-view="resources"]')!.click();
     const refreshBtn = rootEl.querySelector('button[data-action="workbench.state"]');
     expect(refreshBtn).not.toBeNull();
     refreshBtn!.click();
     await waitUntil(() => rootEl.dataset.syncState === 'synced' && !refreshBtn!.disabled, '手动刷新完成');
-    rootEl.querySelector('[role="tab"][data-view="serena"]')!.click();
+    rootEl.querySelector('button[data-view="serena"]')!.click();
     expect(rootEl.querySelector('[data-serena-confirmable="true"]')).toBeNull();
     expect(rootEl.querySelector('button[data-action="serena.confirm-approve"]')).toBeNull();
   });

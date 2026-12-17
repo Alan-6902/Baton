@@ -18,6 +18,8 @@ export function renderBoard(container, state, handlers) {
   const isOffline = state.mode === 'real' && state.connection !== 'connected';
   const hasAuth = Boolean(state.hasAuthorizedProject);
   const blockedReal = isOffline || (state.mode === 'real' && !hasAuth);
+  const unavailReview = typeof state.isActionUnavailable === 'function' && state.isActionUnavailable('review.start');
+  const unavailFocus = typeof state.isActionUnavailable === 'function' && state.isActionUnavailable('board.focus');
   const busyReview = state.isBusy('review.start');
   const activeTeam = snapshot.activeTeam;
   const rows = snapshot.board ?? [];
@@ -44,9 +46,9 @@ export function renderBoard(container, state, handlers) {
       ]),
       el(doc, 'button', {
         type: 'button',
-        className: 'btn btn-primary',
+        className: 'text primary',
         'data-action': 'review.start',
-        disabled: blockedReal || busyReview || !activeTeam,
+        disabled: blockedReal || busyReview || unavailReview || !activeTeam,
         'aria-busy': busyReview ? 'true' : undefined,
         onClick: () => activeTeam && handlers.startReview(activeTeam.id, state.reviewBackend),
       }, [busyReview ? '正在发起隔离评审…' : '发起隔离评审']),
@@ -64,8 +66,8 @@ export function renderBoard(container, state, handlers) {
         el(doc, 'h3', { text: `当前隔离运行：${run.runId}` }),
         el(doc, 'span', { className: 'muted mono', text: `${run.teamId}@${run.teamVersion} · ${run.backend}` }),
       ]),
-      el(doc, 'ul', { className: 'run-task-list' }, run.tasks.map((/** @type {any} */ task) =>
-        el(doc, 'li', { className: 'run-task-row' }, [
+      el(doc, 'ul', { className: 'list' }, run.tasks.map((/** @type {any} */ task) =>
+        el(doc, 'li', { className: 'row' }, [
           el(doc, 'span', { className: 'mono', text: `${task.taskId}（${task.roleId} / ${task.phase} / ${task.attemptId}）` }),
           statusBadge(doc, task.state),
         ]))),
@@ -113,14 +115,14 @@ export function renderBoard(container, state, handlers) {
       ]),
     ]),
     rows.length > 0
-      ? el(doc, 'ul', { className: 'board-list' }, rows.map((/** @type {any} */ row) => {
+      ? el(doc, 'ul', { className: 'list' }, rows.map((/** @type {any} */ row) => {
           const canJump = Boolean(row.jumpRef) && row.state !== 'unknown' && row.state !== 'present';
           const sourceText = hasOwnKey(SOURCE_LABELS, row.source)
             ? SOURCE_LABELS[/** @type {keyof typeof SOURCE_LABELS} */ (row.source)]
             : row.source;
           const focusBusy = state.isBusy('board.focus', row.ref.attemptId);
           return el(doc, 'li', {
-            className: 'board-row',
+            className: 'row',
             'data-attempt-id': row.ref.attemptId,
             'data-row-state': row.state,
           }, [
@@ -138,9 +140,9 @@ export function renderBoard(container, state, handlers) {
               canJump
                 ? el(doc, 'button', {
                     type: 'button',
-                    className: 'btn btn-secondary',
+                    className: 'text action',
                     'data-focus-attempt': row.ref.attemptId,
-                    disabled: blockedReal || focusBusy,
+                    disabled: blockedReal || focusBusy || unavailFocus,
                     'aria-busy': focusBusy ? 'true' : undefined,
                     onClick: () => handlers.focusOrigin(row),
                   }, [focusBusy ? '正在定位…' : '返回原会话'])

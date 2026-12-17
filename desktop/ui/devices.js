@@ -109,21 +109,21 @@ export function renderDevices(view, container) {
   const actionsRow = el(doc, 'div', { className: 'actions-row' }, [
     el(doc, 'button', {
       type: 'button',
-      className: 'btn btn-primary',
+      className: 'text primary',
       disabled: disabled || busy,
       'data-device-op': 'preview-transfer',
       onClick: () => onDeviceAction('preview-transfer', { targetDeviceId: devices.thisDeviceId }),
     }, ['预览切换为发布端']),
     el(doc, 'button', {
       type: 'button',
-      className: 'btn',
+      className: 'text action',
       disabled: disabled || busy,
       'data-device-op': 'revoke-lost-device',
       onClick: () => onDeviceAction('revoke-lost-device', { targetDeviceId: devices.thisDeviceId }),
     }, ['旧设备丢失：远端撤销']),
     el(doc, 'button', {
       type: 'button',
-      className: 'btn btn-ghost',
+      className: 'text',
       disabled: disabled || busy,
       'data-device-op': 'suspend-publishing',
       onClick: () => onDeviceAction('suspend-publishing', {}),
@@ -146,7 +146,7 @@ export function renderDevices(view, container) {
       el(doc, 'div', { className: 'actions-row' }, [
         el(doc, 'button', {
           type: 'button',
-          className: 'btn btn-primary',
+          className: 'text primary',
           disabled: disabled || busy || !preview.previewFingerprint,
           'data-device-op': 'confirm-transfer',
           onClick: () => onDeviceAction('confirm-transfer', {
@@ -157,7 +157,7 @@ export function renderDevices(view, container) {
         }, ['确认交接（仅隔离替身）']),
         el(doc, 'button', {
           type: 'button',
-          className: 'btn btn-ghost',
+          className: 'text',
           disabled: disabled || busy,
           'data-device-op': 'cancel-transfer',
           onClick: () => onDeviceAction('confirm-transfer', {
