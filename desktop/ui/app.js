@@ -644,6 +644,22 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     }
   }
 
+  function removeToastElement() {
+    const existing = typeof root.querySelector === 'function' ? root.querySelector('[data-toast="true"]') : null;
+    if (!existing) return;
+    if (typeof existing.remove === 'function') {
+      existing.remove();
+      return;
+    }
+    if (Array.isArray(root.children)) {
+      const idx = root.children.indexOf(existing);
+      if (idx >= 0) root.children.splice(idx, 1);
+      existing.parentNode = null;
+      return;
+    }
+    renderApp();
+  }
+
   function scheduleToastDismiss(/** @type {number} */ delayMs) {
     clearToastTimer();
     toastRemainingMs = delayMs;
@@ -654,7 +670,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       toastRemainingMs = 0;
       if (state.banner) {
         state.banner = null;
-        renderApp();
+        removeToastElement();
       }
     }, delayMs);
     if (handle && typeof handle === 'object' && typeof handle.unref === 'function') {
@@ -2256,6 +2272,9 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     }, [dialog]);
   }
 
+  /** @type {string | null} */
+  let lastRenderedView = null;
+
   /**
    * @param {...any} renderRest
    */
@@ -2265,6 +2284,11 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     const prevActive = doc.activeElement ?? null;
     const hadFocusInRoot = Boolean(prevActive && prevActive !== root && isWithinRoot(root, prevActive));
     const focusSelector = preferredFocusSelector ?? captureFocusSelector(root, prevActive);
+    const sameView = lastRenderedView === state.view;
+    const prevViewEl = typeof root.querySelector === 'function' ? root.querySelector('.view') : null;
+    const prevViewScrollTop = sameView && prevViewEl && typeof prevViewEl.scrollTop === 'number' ? prevViewEl.scrollTop : 0;
+    const prevSideScrollEl = typeof root.querySelector === 'function' ? root.querySelector('.side-scroll') : null;
+    const prevSideScrollTop = prevSideScrollEl && typeof prevSideScrollEl.scrollTop === 'number' ? prevSideScrollEl.scrollTop : 0;
 
     const snap = state.snapshot;
     const projects = Array.isArray(snap.projects) ? snap.projects : [];
@@ -2411,6 +2435,8 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         }, [
           el(doc, 'img', {
             className: 'brand-icon-img',
+            loading: 'eager',
+            decoding: 'sync',
             src: brandIconSrc,
             alt: '',
             width: '18',
@@ -2597,6 +2623,15 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     root.replaceChildren(
       ...[skipLink, appShell, orcaDialog, liveToast].filter(Boolean),
     );
+    lastRenderedView = state.view;
+
+    const nextSideScrollEl = typeof root.querySelector === 'function' ? root.querySelector('.side-scroll') : null;
+    if (nextSideScrollEl && prevSideScrollTop > 0) {
+      nextSideScrollEl.scrollTop = prevSideScrollTop;
+    }
+    if (sameView && prevViewScrollTop > 0) {
+      viewArea.scrollTop = prevViewScrollTop;
+    }
 
     if (focusSelector || hadFocusInRoot) {
       let target = focusSelector ? root.querySelector(focusSelector) : null;
@@ -2604,8 +2639,16 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         target = root.querySelector(`button[data-view="${state.view}"]`);
       }
       if (target && typeof target.focus === 'function') {
-        target.focus();
+        if (sameView && !preferredFocusSelector) {
+          target.focus({ preventScroll: true });
+        } else {
+          target.focus();
+        }
       }
+    }
+
+    if (sameView && prevViewScrollTop > 0) {
+      viewArea.scrollTop = prevViewScrollTop;
     }
   }
 

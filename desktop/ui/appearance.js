@@ -148,6 +148,8 @@ export function renderAppearance(container, state, handlers) {
 
   const heroPreviewImg = el(doc, 'img', {
     className: 'icon-preview-img',
+    loading: 'eager',
+    decoding: 'sync',
     src: iconState.previewPath || '/icons/pixel-01.png',
     alt: `当前 Baton 应用图标：${info.title}`,
     width: '80',
@@ -221,6 +223,8 @@ export function renderAppearance(container, state, handlers) {
             el(doc, 'div', { className: 'icon-checker-frame icon-checker-md' }, [
               el(doc, 'img', {
                 className: 'icon-preview-img',
+                loading: 'eager',
+                decoding: 'sync',
                 src: iconState.customPreviewPath,
                 alt: '已保存的本机自定义图标预览',
                 width: '56',
@@ -303,11 +307,12 @@ export function renderAppearance(container, state, handlers) {
         el(doc, 'div', { className: 'icon-checker-frame icon-checker-tile' }, [
           el(doc, 'img', {
             className: 'icon-tile-img',
+            loading: 'eager',
+            decoding: 'sync',
             src: item.assetPath,
             alt: item.label,
             width: '72',
             height: '72',
-            loading: 'lazy',
           }),
         ]),
         el(doc, 'span', { className: 'icon-tile-label', text: item.label }),

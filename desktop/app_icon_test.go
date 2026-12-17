@@ -10,13 +10,18 @@ import (
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/wailsapp/wails/v3/pkg/application"
 )
 
 func makeTestPNG(t *testing.T, w, h int, fill func(x, y int) color.NRGBA) []byte {
@@ -845,5 +850,163 @@ func TestAppIconFinderSyncNoDeadlockWhenReenteringManager(t *testing.T) {
 	finalState, err := mgr.State()
 	if err != nil || finalState.IconID != "pixel-03" || finalState.FinderIcon != finderIconApplied {
 		t.Fatalf("旧同步不得覆盖新选择的 finderIcon: finalState=%+v err=%v", finalState, err)
+	}
+}
+
+// TestAppIconProductionWindowAssetChainAll20 走真实生产 Go 嵌入资源与窗口处理链，
+// 核验前端 appearance.js 声明的全部 20 张内置图标均为非空可解码 512x512 有效 PNG，并校验并发拉取与安全边界。
+func TestAppIconProductionWindowAssetChainAll20(t *testing.T) {
+	appearanceBytes, err := windowFiles.ReadFile("ui/appearance.js")
+	if err != nil {
+		t.Fatalf("读取内嵌 ui/appearance.js 失败: %v", err)
+	}
+	reAsset := regexp.MustCompile(`assetPath:\s*'(/icons/[a-z0-9-]+\.png)'`)
+	matches := reAsset.FindAllStringSubmatch(string(appearanceBytes), -1)
+	if len(matches) != 20 {
+		t.Fatalf("前端 appearance.js 声明的内置图标数应为 20，实际 %d", len(matches))
+	}
+
+	frontendPaths := make([]string, 0, len(matches))
+	seen := make(map[string]bool, len(matches))
+	pixelCount, techCount := 0, 0
+	for _, m := range matches {
+		p := m[1]
+		if seen[p] {
+			t.Fatalf("前端声明了重复图标路径: %s", p)
+		}
+		seen[p] = true
+		frontendPaths = append(frontendPaths, p)
+		if strings.HasPrefix(p, "/icons/pixel-") {
+			pixelCount++
+		} else if strings.HasPrefix(p, "/icons/tech-") {
+			techCount++
+		}
+	}
+	if pixelCount != 11 || techCount != 9 {
+		t.Fatalf("前端分组数量不符: pixel=%d tech=%d", pixelCount, techCount)
+	}
+
+	for _, meta := range builtinAppIcons {
+		want := builtinIconAssetPath(meta.ID)
+		if !seen[want] {
+			t.Fatalf("Go 内置清单图标 %s 未在前端 appearance.js 中声明", want)
+		}
+	}
+
+	assets, err := fs.Sub(windowFiles, "ui")
+	if err != nil {
+		t.Fatalf("fs.Sub(windowFiles, ui) 失败: %v", err)
+	}
+	home := filepath.Join(t.TempDir(), "baton-home")
+	mgr := newAppIconManager(home, windowFiles, func([]byte) error { return nil }, nil)
+	// 与 desktop/main.go 生产链一致：wrapWindowHandler(application.BundledAssetFileServer(assets), mgr)
+	handler := wrapWindowHandler(application.BundledAssetFileServer(assets), mgr)
+
+	verifyPNG := func(t *testing.T, assetPath string, raw []byte) {
+		t.Helper()
+		if len(raw) == 0 {
+			t.Fatalf("%s 响应体为空", assetPath)
+		}
+		embedRaw, err := windowFiles.ReadFile("ui" + assetPath)
+		if err != nil {
+			t.Fatalf("读取内嵌 %s 失败: %v", assetPath, err)
+		}
+		if !bytes.Equal(raw, embedRaw) {
+			t.Fatalf("%s HTTP 响应字节(%d)与内嵌文件(%d)不一致", assetPath, len(raw), len(embedRaw))
+		}
+		cfg, err := png.DecodeConfig(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("%s png.DecodeConfig 失败: %v", assetPath, err)
+		}
+		if cfg.Width != 512 || cfg.Height != 512 {
+			t.Fatalf("%s 尺寸应为 512x512，实际 %dx%d", assetPath, cfg.Width, cfg.Height)
+		}
+		img, err := png.Decode(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("%s png.Decode 失败: %v", assetPath, err)
+		}
+		b := img.Bounds()
+		nonTransparent := 0
+		for y := b.Min.Y; y < b.Max.Y; y += 8 {
+			for x := b.Min.X; x < b.Max.X; x += 8 {
+				_, _, _, a := img.At(x, y).RGBA()
+				if a > 0 {
+					nonTransparent++
+				}
+			}
+		}
+		if nonTransparent == 0 {
+			t.Fatalf("%s 解码后为全透明空图", assetPath)
+		}
+	}
+
+	// 1. 顺序 GET 与 HEAD 校验全部 20 张
+	for _, assetPath := range frontendPaths {
+		getRec := httptest.NewRecorder()
+		handler.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, assetPath, nil))
+		if getRec.Code != http.StatusOK {
+			t.Fatalf("GET %s 状态码应为 200，实际 %d", assetPath, getRec.Code)
+		}
+		if ct := getRec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "image/png") {
+			t.Fatalf("GET %s Content-Type 应为 image/png，实际 %q", assetPath, ct)
+		}
+		verifyPNG(t, assetPath, getRec.Body.Bytes())
+
+		headRec := httptest.NewRecorder()
+		handler.ServeHTTP(headRec, httptest.NewRequest(http.MethodHead, assetPath, nil))
+		if headRec.Code != http.StatusOK {
+			t.Fatalf("HEAD %s 状态码应为 200，实际 %d", assetPath, headRec.Code)
+		}
+	}
+
+	// 2. 并发拉取全部 20 张（模拟 WebKit 打开图标页同时请求）
+	var wg sync.WaitGroup
+	errCh := make(chan string, len(frontendPaths))
+	for _, assetPath := range frontendPaths {
+		p := assetPath
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+			if rec.Code != http.StatusOK {
+				errCh <- p + ": bad status"
+				return
+			}
+			if _, err := png.Decode(bytes.NewReader(rec.Body.Bytes())); err != nil {
+				errCh <- p + ": decode err: " + err.Error()
+				return
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for msg := range errCh {
+		t.Fatalf("并发请求生产图标链失败: %s", msg)
+	}
+
+	// 3. 验证当前图标端点与安全白名单边界未放宽
+	curRec := httptest.NewRecorder()
+	handler.ServeHTTP(curRec, httptest.NewRequest(http.MethodGet, appIconCurrentEndpoint, nil))
+	if curRec.Code != http.StatusOK || curRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("current.png 应返回 200 且保留 Cache-Control: no-store，实际 code=%d cc=%q", curRec.Code, curRec.Header().Get("Cache-Control"))
+	}
+	if cfg, err := png.DecodeConfig(bytes.NewReader(curRec.Body.Bytes())); err != nil || cfg.Width != 512 || cfg.Height != 512 {
+		t.Fatalf("current.png 应可解码为 512x512 PNG: cfg=%+v err=%v", cfg, err)
+	}
+
+	for _, tc := range []struct {
+		method string
+		target string
+	}{
+		{http.MethodGet, "/icons/not-in-catalog.png"},
+		{http.MethodPost, "/icons/pixel-01.png"},
+		{http.MethodGet, "/icons/../app.js"},
+	} {
+		r := httptest.NewRecorder()
+		handler.ServeHTTP(r, httptest.NewRequest(tc.method, tc.target, nil))
+		if r.Code != http.StatusNotFound && r.Code != http.StatusForbidden {
+			t.Fatalf("非法请求 %s %s 应被拦截，实际 %d", tc.method, tc.target, r.Code)
+		}
 	}
 }

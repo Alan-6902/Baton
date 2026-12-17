@@ -37,8 +37,10 @@ class LightElement {
   parentNode: LightElement | null = null;
   children: LightElement[] = [];
   attrs = new Map<string, string>();
+  attrOrder: string[] = [];
   dataset: Record<string, string> = {};
   disabled = false;
+  scrollTop = 0;
   private text = '';
   private listeners = new Map<string, Array<(e: any) => void>>();
 
@@ -68,6 +70,7 @@ class LightElement {
   }
   setAttribute(name: string, val: string): void {
     this.attrs.set(name, String(val));
+    this.attrOrder.push(name);
     if (name.startsWith('data-')) {
       const camel = name.slice(5).replace(/-([a-z])/g, (_, c: string) => c.toUpperCase());
       this.dataset[camel] = String(val);
@@ -85,6 +88,12 @@ class LightElement {
     const el = child as LightElement;
     el.parentNode = this;
     this.children.push(el);
+  }
+  remove(): void {
+    if (!this.parentNode) return;
+    const idx = this.parentNode.children.indexOf(this);
+    if (idx >= 0) this.parentNode.children.splice(idx, 1);
+    this.parentNode = null;
   }
   replaceChildren(...nodes: Array<LightElement | { nodeType: 3; textContent: string }>): void {
     this.children = [];
@@ -586,6 +595,168 @@ describe('appIconFeature', () => {
       expect(root.textContent).toContain('访达图标写入失败');
     } finally {
       await service.close();
+    }
+  });
+
+  it('图标缩略图禁用懒加载并显式同步解码，首次打开/分类切换/选图重绘/自定义预览均保持 20 张完整且不复位滚动', async () => {
+    const stack = await createIconServiceStack();
+    const assertImgSyncEager = (img: LightElement | null, expectedSrc: string) => {
+      expect(img).not.toBeNull();
+      expect(img!.getAttribute('src')).toBe(expectedSrc);
+      expect(img!.getAttribute('loading')).toBe('eager');
+      expect(img!.getAttribute('decoding')).toBe('sync');
+      const loadingIdx = img!.attrOrder.indexOf('loading');
+      const decodingIdx = img!.attrOrder.indexOf('decoding');
+      const srcIdx = img!.attrOrder.indexOf('src');
+      expect(loadingIdx).toBeGreaterThanOrEqual(0);
+      expect(decodingIdx).toBeGreaterThanOrEqual(0);
+      expect(srcIdx).toBeGreaterThan(loadingIdx);
+      expect(srcIdx).toBeGreaterThan(decodingIdx);
+    };
+
+    try {
+      const doc = new LightDocument();
+      const root = doc.createElement('div');
+      await mount(root as never, stack.bridge);
+
+      // 1. 首次打开应用图标页：全部 20 张缩略图、hero 预览与侧栏图标均使用 eager + sync 解码
+      root.querySelector('button[data-open-appearance="true"]')?.click();
+      await vi.waitFor(() => {
+        expect(stack.calledActions).toEqual(['health', 'app.icon.state']);
+        expect(root.querySelector('img.icon-preview-img')?.getAttribute('src')).toBe('/icons/pixel-01.png');
+        expect(root.querySelector('button[data-icon-id="pixel-01"]')?.disabled).toBe(false);
+      });
+
+      const firstOpenImgs = root.querySelectorAll('img.icon-tile-img');
+      expect(firstOpenImgs).toHaveLength(20);
+      for (let i = 0; i < BUILTIN_APP_ICONS.length; i += 1) {
+        assertImgSyncEager(firstOpenImgs[i], BUILTIN_APP_ICONS[i].assetPath);
+      }
+      assertImgSyncEager(root.querySelector('img.icon-preview-img'), '/icons/pixel-01.png');
+      assertImgSyncEager(root.querySelector('img.brand-icon-img'), '/icons/pixel-01.png');
+
+      // 2. 切换分类 pixel -> tech -> 切回 all，均完整渲染且不回退为 lazy
+      root.querySelector('button[data-icon-filter="pixel"]')?.click();
+      await flushMicrotasks();
+      const pixelImgs = root.querySelectorAll('img.icon-tile-img');
+      expect(pixelImgs).toHaveLength(11);
+      for (const img of pixelImgs) {
+        expect(img.getAttribute('loading')).toBe('eager');
+        expect(img.getAttribute('decoding')).toBe('sync');
+        expect(img.getAttribute('src')).toMatch(/^\/icons\/pixel-\d+\.png$/);
+      }
+
+      root.querySelector('button[data-icon-filter="tech"]')?.click();
+      await flushMicrotasks();
+      const techImgs = root.querySelectorAll('img.icon-tile-img');
+      expect(techImgs).toHaveLength(9);
+      for (const img of techImgs) {
+        expect(img.getAttribute('loading')).toBe('eager');
+        expect(img.getAttribute('decoding')).toBe('sync');
+        expect(img.getAttribute('src')).toMatch(/^\/icons\/tech-\d+\.png$/);
+      }
+
+      root.querySelector('button[data-icon-filter="all"]')?.click();
+      await flushMicrotasks();
+      const backAllImgs = root.querySelectorAll('img.icon-tile-img');
+      expect(backAllImgs).toHaveLength(20);
+      expect(backAllImgs.map(img => img.getAttribute('src'))).toEqual(BUILTIN_APP_ICONS.map(i => i.assetPath));
+      for (const img of backAllImgs) {
+        expect(img.getAttribute('loading')).toBe('eager');
+        expect(img.getAttribute('decoding')).toBe('sync');
+      }
+
+      // 3. 模拟用户向下滚动后点选 tech-03，重绘后保留 scrollTop，全部 20 张与 hero/侧栏同步正确
+      const viewBeforeSelect = root.querySelector('.view');
+      expect(viewBeforeSelect).not.toBeNull();
+      viewBeforeSelect!.scrollTop = 320;
+
+      root.querySelector('button[data-icon-id="tech-03"]')?.click();
+      await vi.waitFor(() => {
+        expect(root.querySelector('button[data-icon-id="tech-03"]')?.getAttribute('aria-pressed')).toBe('true');
+      });
+
+      const viewAfterSelect = root.querySelector('.view');
+      expect(viewAfterSelect?.scrollTop).toBe(320);
+      assertImgSyncEager(root.querySelector('img.icon-preview-img'), '/icons/tech-03.png');
+      assertImgSyncEager(root.querySelector('img.brand-icon-img'), '/icons/tech-03.png');
+      const imgsAfterSelect = root.querySelectorAll('img.icon-tile-img');
+      expect(imgsAfterSelect).toHaveLength(20);
+      for (let i = 0; i < BUILTIN_APP_ICONS.length; i += 1) {
+        assertImgSyncEager(imgsAfterSelect[i], BUILTIN_APP_ICONS[i].assetPath);
+      }
+
+      // 4. 上传自定义图标后，自定义预览图同样使用 eager + sync 且不复位滚动
+      root.querySelector('button[data-action="app.icon.upload"]')?.click();
+      await vi.waitFor(() => {
+        expect(root.querySelector('img.brand-icon-img')?.getAttribute('src')).toBe('/app-icon/custom.png?v=1122334455667788');
+      });
+      expect(root.querySelector('.view')?.scrollTop).toBe(320);
+      const previewImgs = root.querySelectorAll('img.icon-preview-img');
+      expect(previewImgs).toHaveLength(2);
+      for (const pImg of previewImgs) {
+        assertImgSyncEager(pImg, '/app-icon/custom.png?v=1122334455667788');
+      }
+
+      // 5. 恢复默认原图后，滚动位置继续保留，20 张图和默认状态无回退
+      root.querySelector('button[data-action="app.icon.reset"]')?.click();
+      await vi.waitFor(() => {
+        expect(root.querySelector('button[data-icon-id="pixel-01"]')?.getAttribute('aria-pressed')).toBe('true');
+      });
+      expect(root.querySelector('.view')?.scrollTop).toBe(320);
+      assertImgSyncEager(root.querySelector('img.icon-preview-img'), '/icons/pixel-01.png');
+      expect(root.querySelectorAll('img.icon-tile-img')).toHaveLength(20);
+
+      // 6. 跨视图切换（切去概览）应归零滚动位置，不把旧视图 scrollTop 带入新视图
+      root.querySelector('button[data-view="setup"]')?.click();
+      await flushMicrotasks();
+      expect(root.dataset.view).toBe('setup');
+      expect(root.querySelector('.view')?.scrollTop).toBe(0);
+    } finally {
+      await stack.close();
+    }
+  });
+
+  it('Toast 自动到期消失时仅原地移除提示节点，不整树销毁重建 20 张图标或重置滚动位置', async () => {
+    vi.useFakeTimers();
+    try {
+      const doc = new LightDocument();
+      const root = doc.createElement('div');
+      await mount(root as never, async (payload: string) => {
+        const req = JSON.parse(Buffer.from(payload, 'base64').toString('utf8')) as { action: string; requestId: string };
+        return Buffer.from(JSON.stringify({ version: 1, requestId: req.requestId, ok: true }), 'utf8').toString('base64');
+      });
+
+      // 切入演练模式打开应用图标页（无需真实 socket，便于 fake timers 精确推进）
+      root.querySelector('button[data-action="toggle-demo"]')?.click();
+      root.querySelector('button[data-view="appearance"]')?.click();
+      const viewEl = root.querySelector('.view');
+      expect(viewEl).not.toBeNull();
+      viewEl!.scrollTop = 260;
+
+      // 点击 tech-03 触发 3500ms 自动消失的 Toast
+      root.querySelector('button[data-icon-id="tech-03"]')?.click();
+      expect(root.querySelector('[data-toast="true"]')).not.toBeNull();
+
+      const viewBeforeDismiss = root.querySelector('.view');
+      const imgsBeforeDismiss = root.querySelectorAll('img.icon-tile-img');
+      expect(viewBeforeDismiss?.scrollTop).toBe(260);
+      expect(imgsBeforeDismiss).toHaveLength(20);
+
+      // 推进 3600ms，Toast 自动消失
+      await vi.advanceTimersByTimeAsync(3600);
+
+      expect(root.querySelector('[data-toast="true"]')).toBeNull();
+      // 验证整棵视图与全部 20 个 img 节点未被销毁重建，滚动位置纹丝不动
+      expect(root.querySelector('.view')).toBe(viewBeforeDismiss);
+      expect(root.querySelector('.view')?.scrollTop).toBe(260);
+      const imgsAfterDismiss = root.querySelectorAll('img.icon-tile-img');
+      expect(imgsAfterDismiss).toHaveLength(20);
+      for (let i = 0; i < 20; i += 1) {
+        expect(imgsAfterDismiss[i]).toBe(imgsBeforeDismiss[i]);
+      }
+    } finally {
+      vi.useRealTimers();
     }
   });
 });
