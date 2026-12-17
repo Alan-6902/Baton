@@ -18,6 +18,8 @@ export const ORCA_PREVIEW_MAX_TOTAL_TIMEOUT_MS =
 
 const WORKSPACE_STORE_FILE = 'workspaces.json';
 const WORKSPACE_STORE_VERSION = 1;
+const ORCA_LOCAL_HOST_ID = 'local';
+const ORCA_ALL_HOST_SCOPE = 'all';
 const ORCA_MIN_REMAINING_TIMEOUT_MS = 500;
 const ORCA_CLI_MAX_BUFFER_BYTES = 8 * 1024 * 1024;
 const ORCA_PREVIEW_TTL_MS = 10 * 60 * 1000;
@@ -102,12 +104,29 @@ const storedWorkspaceFileSchema = z.strictObject({
 });
 type StoredWorkspaceFile = z.infer<typeof storedWorkspaceFileSchema>;
 
+const orcaOmittedHostSelectorSchema = z.object({
+  hostId: z.string().min(1).optional(),
+  selector: z.string().nullable().optional(),
+});
+
+const orcaHostScopeObjectSchema = z.object({
+  hostIds: z.array(z.string()).optional(),
+  omittedHostIds: z.array(z.string()).optional(),
+  omittedHostSelectors: z.array(orcaOmittedHostSelectorSchema).optional(),
+});
+
+const orcaHostScopeSchema = z.union([
+  z.string(),
+  orcaHostScopeObjectSchema,
+]);
+type OrcaHostScope = z.infer<typeof orcaHostScopeSchema>;
+
 const orcaWorktreeItemSchema = z.object({
   path: z.string().min(1),
-  branch: z.string().optional().default(''),
-  displayName: z.string().optional().default(''),
+  branch: z.string().nullish().transform(v => v ?? ''),
+  displayName: z.string().nullish().transform(v => v ?? ''),
   hostId: z.string().optional().default(''),
-  repoId: z.string().optional().default(''),
+  repoId: z.string().nullish().transform(v => v ?? ''),
   isMainWorktree: z.boolean().optional().default(false),
   isArchived: z.boolean().optional().default(false),
   isBare: z.boolean().optional().default(false),
@@ -116,7 +135,7 @@ const orcaWorktreeItemSchema = z.object({
 const orcaWorktreeListSchema = z.object({
   ok: z.literal(true),
   result: z.object({
-    hostScope: z.string().optional(),
+    hostScope: orcaHostScopeSchema.optional(),
     totalCount: z.number().int().nonnegative().optional(),
     truncated: z.boolean().optional().default(false),
     worktrees: z.array(orcaWorktreeItemSchema),
@@ -125,8 +144,8 @@ const orcaWorktreeListSchema = z.object({
 
 const orcaRepoItemSchema = z.object({
   id: z.string().min(1),
-  displayName: z.string().optional().default(''),
-  path: z.string().optional().default(''),
+  displayName: z.string().nullish().transform(v => v ?? ''),
+  path: z.string().nullish().transform(v => v ?? ''),
 });
 
 const orcaRepoListSchema = z.object({
@@ -135,6 +154,22 @@ const orcaRepoListSchema = z.object({
     repos: z.array(orcaRepoItemSchema),
   }),
 });
+
+/**
+ * 判断 Orca 返回的 hostScope 是否覆盖本机范围。
+ * 缺省沿用 --environment local 语义；若返回对象或旧字符串显式未含 local 或排除了 local，
+ * 则不得把范围外的已有本机 Orca 工作区误标为已失效或允许移除。
+ */
+function doesHostScopeCoverLocal(hostScope: OrcaHostScope | undefined): boolean {
+  if (hostScope === undefined) return true;
+  if (typeof hostScope === 'string') {
+    return hostScope === ORCA_LOCAL_HOST_ID || hostScope === ORCA_ALL_HOST_SCOPE;
+  }
+  if (hostScope.omittedHostIds?.includes(ORCA_LOCAL_HOST_ID)) return false;
+  if (hostScope.omittedHostSelectors?.some(item => item.hostId === ORCA_LOCAL_HOST_ID)) return false;
+  if (hostScope.hostIds !== undefined && !hostScope.hostIds.includes(ORCA_LOCAL_HOST_ID)) return false;
+  return true;
+}
 
 export interface OrcaCliExecOptions {
   readonly env: NodeJS.ProcessEnv;
@@ -856,7 +891,7 @@ export function createWorkspaceService(
       const publicCandidates: OrcaCandidate[] = [];
 
       for (const wt of parsedWorktrees.result.worktrees) {
-        if (wt.hostId !== 'local' || wt.isArchived || wt.isBare) continue;
+        if (wt.hostId !== ORCA_LOCAL_HOST_ID || wt.isArchived || wt.isBare) continue;
         const gitRoot = await resolveGitProjectRoot(wt.path);
         if (!gitRoot || seenRealRoots.has(gitRoot.realRoot)) continue;
         seenRealRoots.add(gitRoot.realRoot);
@@ -902,35 +937,38 @@ export function createWorkspaceService(
       }
 
       const truncated = Boolean(parsedWorktrees.result.truncated);
-      for (const entry of store.workspaces) {
-        if (entry.source !== 'orca') continue;
-        if (seenRealRoots.has(entry.realRoot)) continue;
-        const stillValidOnDisk = await resolveGitProjectRoot(entry.realRoot);
-        if (truncated && stillValidOnDisk) continue;
+      const localCovered = doesHostScopeCoverLocal(parsedWorktrees.result.hostScope);
+      if (localCovered) {
+        for (const entry of store.workspaces) {
+          if (entry.source !== 'orca') continue;
+          if (seenRealRoots.has(entry.realRoot)) continue;
+          const stillValidOnDisk = await resolveGitProjectRoot(entry.realRoot);
+          if (truncated && stillValidOnDisk) continue;
 
-        const candidateId = `c-${randomBytes(6).toString('hex')}`;
-        const location = formatSafeWorkspaceLocation(entry.realRoot, currentHome);
-        internalCandidates.set(candidateId, {
-          candidateId,
-          status: 'missing',
-          label: entry.label,
-          location,
-          realRoot: entry.realRoot,
-          projectId: entry.projectId,
-          rootBindingId: entry.rootBindingId,
-          repoName: entry.repoName,
-          branch: entry.branch,
-        });
-        publicCandidates.push(
-          orcaCandidateSchema.parse({
+          const candidateId = `c-${randomBytes(6).toString('hex')}`;
+          const location = formatSafeWorkspaceLocation(entry.realRoot, currentHome);
+          internalCandidates.set(candidateId, {
             candidateId,
+            status: 'missing',
             label: entry.label,
             location,
-            status: 'missing',
-            ...(entry.repoName ? { repoName: entry.repoName } : {}),
-            ...(entry.branch ? { branch: entry.branch } : {}),
-          }),
-        );
+            realRoot: entry.realRoot,
+            projectId: entry.projectId,
+            rootBindingId: entry.rootBindingId,
+            repoName: entry.repoName,
+            branch: entry.branch,
+          });
+          publicCandidates.push(
+            orcaCandidateSchema.parse({
+              candidateId,
+              label: entry.label,
+              location,
+              status: 'missing',
+              ...(entry.repoName ? { repoName: entry.repoName } : {}),
+              ...(entry.branch ? { branch: entry.branch } : {}),
+            }),
+          );
+        }
       }
 
       pruneExpiredPreviews();
@@ -943,10 +981,15 @@ export function createWorkspaceService(
 
       const newCount = publicCandidates.filter(c => c.status === 'new').length;
       const missingCount = publicCandidates.filter(c => c.status === 'missing').length;
-      const truncatedNote = truncated ? '（Orca 列表已截断，仅展示部分项）' : '';
+      const scopeNotes: string[] = [];
+      if (truncated) scopeNotes.push('Orca 列表已截断，仅展示部分项');
+      if (!localCovered) scopeNotes.push('Orca 返回范围未覆盖本机，已保留现有本机工作区');
+      const scopeSuffix = scopeNotes.length > 0 ? `（${scopeNotes.join('；')}）` : '';
       const notice = publicCandidates.length === 0
-        ? `未在 Orca 中发现可同步的本地 Git 工作区${truncatedNote}。`
-        : `已读取 Orca 本地工作区：可新增 ${newCount} 项，已失效 ${missingCount} 项${truncatedNote}。`;
+        ? (!localCovered
+            ? 'Orca 返回的范围未覆盖本机，已保留现有本机工作区，未标记失效项。'
+            : `未在 Orca 中发现可同步的本地 Git 工作区${scopeSuffix}。`)
+        : `已读取 Orca 本地工作区：可新增 ${newCount} 项，已失效 ${missingCount} 项${scopeSuffix}。`;
 
       return {
         ok: true,

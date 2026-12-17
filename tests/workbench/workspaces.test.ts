@@ -486,17 +486,20 @@ describe('workspaces and orca sync', () => {
       expect(badJson.ok).toBe(true);
       if (badJson.ok) expect(badJson.data.orcaState).toBe('failed');
 
-      // 5. 正常返回：过滤非 local / archived / bare / 非 git；首次均为 new，并导入 repoA 与 wtB
+      // 5. 正常返回（真实 Orca 对象形态 hostScope + 顶层 id/_meta + repoIconIds）：过滤非 local / archived / bare / 非 git；首次均为 new，并导入 repoA 与 wtB
       execImpl = async (_bin, args) => {
         if (args[0] === 'repo') {
           return {
             stdout: JSON.stringify({
+              id: 'req-repo-1',
               ok: true,
+              _meta: { durationMs: 4 },
               result: {
                 repos: [
                   { id: 'repo-1', displayName: 'RepoA', path: repoA },
                   { id: 'repo-2', displayName: 'RepoC', path: repoC },
                 ],
+                repoIconIds: { 'repo-1': 'icon-a', 'repo-2': null },
               },
             }),
             stderr: '',
@@ -504,9 +507,15 @@ describe('workspaces and orca sync', () => {
         }
         return {
           stdout: JSON.stringify({
+            id: 'req-wt-1',
             ok: true,
+            _meta: { durationMs: 9, cliVersion: '1.0.0' },
             result: {
-              hostScope: 'local',
+              hostScope: {
+                hostIds: ['local'],
+                omittedHostIds: ['ssh:box'],
+                omittedHostSelectors: [{ hostId: 'ssh:box', selector: null }],
+              },
               totalCount: 6,
               truncated: false,
               worktrees: [
@@ -562,17 +571,20 @@ describe('workspaces and orca sync', () => {
       }, { bridge: stack.bridge });
       expect(replay).toMatchObject({ ok: false, code: 'stale-preview' });
 
-      // 6. 二次预览：repoA 为 existing，wtB 从 Orca 消失标为 missing，repoC（非 bare）为 new
+      // 6. 二次预览（真实对象形态）：repoA 为 existing，wtB 从 Orca 消失标为 missing，repoC（非 bare）为 new
       execImpl = async (_bin, args) => {
         if (args[0] === 'repo') {
           return {
             stdout: JSON.stringify({
+              id: 'req-repo-2',
               ok: true,
+              _meta: { durationMs: 3 },
               result: {
                 repos: [
                   { id: 'repo-1', displayName: 'RepoA', path: repoA },
                   { id: 'repo-2', displayName: 'RepoC', path: repoC },
                 ],
+                repoIconIds: {},
               },
             }),
             stderr: '',
@@ -580,9 +592,15 @@ describe('workspaces and orca sync', () => {
         }
         return {
           stdout: JSON.stringify({
+            id: 'req-wt-2',
             ok: true,
+            _meta: { durationMs: 8 },
             result: {
-              hostScope: 'local',
+              hostScope: {
+                hostIds: ['local'],
+                omittedHostIds: ['ssh:box'],
+                omittedHostSelectors: [{ hostId: 'ssh:box', selector: null }],
+              },
               totalCount: 2,
               truncated: false,
               worktrees: [
@@ -650,12 +668,15 @@ describe('workspaces and orca sync', () => {
           if (args[0] === 'repo') {
             return {
               stdout: JSON.stringify({
+                id: 'ui-repo-list',
                 ok: true,
+                _meta: { durationMs: 2 },
                 result: {
                   repos: [
                     { id: 'r2', displayName: 'SideProject', path: repo2 },
                     { id: 'r3', displayName: 'OldRepo', path: repoGone },
                   ],
+                  repoIconIds: { r2: 'ic-2' },
                 },
               }),
               stderr: '',
@@ -664,16 +685,22 @@ describe('workspaces and orca sync', () => {
           const worktrees = orcaRound === 1
             ? [
                 { path: repo2, branch: 'refs/heads/main', displayName: 'SideProject', hostId: 'local', repoId: 'r2', isMainWorktree: true, isArchived: false, isBare: false },
-                { path: repoGone, branch: 'refs/heads/legacy', displayName: 'OldRepo', hostId: 'local', repoId: 'r3', isMainWorktree: true, isArchived: false, isBare: false },
+                { path: repoGone, branch: '', displayName: 'OldRepo', hostId: 'local', repoId: 'r3', isMainWorktree: true, isArchived: false, isBare: false },
               ]
             : [
                 { path: repo2, branch: 'refs/heads/main', displayName: 'SideProject', hostId: 'local', repoId: 'r2', isMainWorktree: true, isArchived: false, isBare: false },
               ];
           return {
             stdout: JSON.stringify({
+              id: `ui-wt-list-${orcaRound}`,
               ok: true,
+              _meta: { durationMs: 5 },
               result: {
-                hostScope: 'local',
+                hostScope: {
+                  hostIds: ['local'],
+                  omittedHostIds: ['ssh:offsite'],
+                  omittedHostSelectors: [{ hostId: 'ssh:offsite', selector: null }],
+                },
                 totalCount: worktrees.length,
                 truncated: false,
                 worktrees,
@@ -848,7 +875,7 @@ describe('workspaces and orca sync', () => {
         ],
       });
       const checkBtn = root.querySelector('button[data-action="project.check"]');
-      expect(checkBtn?.disabled).toBe(false);
+      expect(root.querySelector('button[data-action="project.check"]')?.disabled).toBe(false);
       checkBtn!.click();
       await vi.waitFor(() => {
         const toast = root.querySelector('[data-toast="true"]');
@@ -857,6 +884,261 @@ describe('workspaces and orca sync', () => {
       });
     } finally {
       await stackUnavailable.close();
+    }
+  });
+
+  it('Orca 列表解析兼容真实对象/旧字符串/缺省 hostScope，严拒畸形响应，且未覆盖本机时不误标已有工作区失效', async () => {
+    const fakeHome = await temp.makeDir('orca-compat-home-');
+    const localRepo = await makeGitRepo(fakeHome, 'LocalApp', 'main');
+    const emptyBranchRepo = await makeGitRepo(fakeHome, 'DetachedApp', 'release/1.0');
+    const remoteRepo = await makeGitRepo(fakeHome, 'RemoteApp', 'main');
+
+    let worktreePayload: unknown = {};
+    let repoPayload: unknown = {
+      id: 'repo-req-1',
+      ok: true,
+      _meta: { source: 'cli' },
+      result: {
+        repos: [
+          { id: 'r-local', displayName: 'LocalApp', path: localRepo },
+          { id: 'r-empty', displayName: null, path: emptyBranchRepo },
+        ],
+        repoIconIds: { 'r-local': 'icon-1', 'r-empty': null },
+      },
+    };
+
+    const stack = await createWorkbenchSocketStack({
+      currentHome: fakeHome,
+      orca: {
+        findBinary: async () => '/Applications/Orca.app/Contents/Resources/bin/orca',
+        exec: async (_bin, args) => ({
+          stdout: JSON.stringify(args[0] === 'repo' ? repoPayload : worktreePayload),
+          stderr: '',
+        }),
+      },
+    });
+
+    try {
+      // 1. 当前 Orca 真实对象形态（含非空 omittedHostSelectors 与 selector: null、额外字段、混合 host、空 branch）
+      worktreePayload = {
+        id: 'wt-req-obj',
+        ok: true,
+        _meta: { protocol: 2, elapsedMs: 11 },
+        result: {
+          hostScope: {
+            hostIds: ['local', 'ssh:dev-box'],
+            omittedHostIds: ['ssh:offline-box'],
+            omittedHostSelectors: [
+              { hostId: 'ssh:offline-box', selector: null, reason: 'disconnected' },
+              { hostId: 'ssh:prod-box', selector: 'env:prod' },
+            ],
+            scopeMode: 'explicit',
+          },
+          totalCount: 3,
+          truncated: false,
+          extraField: { ignored: true },
+          worktrees: [
+            {
+              path: localRepo,
+              branch: 'refs/heads/main',
+              displayName: 'LocalApp',
+              hostId: 'local',
+              repoId: 'r-local',
+              isMainWorktree: true,
+              isArchived: false,
+              isBare: false,
+              extraItemField: 'ok',
+            },
+            {
+              path: emptyBranchRepo,
+              branch: '',
+              displayName: 'DetachedApp',
+              hostId: 'local',
+              repoId: 'r-empty',
+              isMainWorktree: true,
+              isArchived: false,
+              isBare: false,
+            },
+            {
+              path: remoteRepo,
+              branch: 'refs/heads/main',
+              displayName: 'RemoteApp',
+              hostId: 'ssh:dev-box',
+              repoId: 'r-remote',
+              isMainWorktree: true,
+              isArchived: false,
+              isBare: false,
+            },
+          ],
+        },
+      };
+
+      const objPreview = await dispatchAction('workspace.orca.preview', {}, { bridge: stack.bridge });
+      expect(objPreview.ok).toBe(true);
+      if (!objPreview.ok) throw new Error('expected ok');
+      expect(objPreview.data.orcaState).toBe('ready');
+      expect(objPreview.data.candidates).toHaveLength(2);
+      expect(objPreview.data.candidates.map((c: any) => c.label)).toEqual([
+        'LocalApp · main',
+        'DetachedApp · release/1.0',
+      ]);
+      expect(JSON.stringify(objPreview.data)).not.toContain('/Users/');
+
+      // 导入第一个本机工作区，后续验证范围未覆盖本机时绝不误标失效
+      const importRes = await dispatchAction('workspace.orca.import', {
+        previewId: objPreview.data.previewId,
+        candidateIds: [objPreview.data.candidates[0].candidateId],
+      }, { bridge: stack.bridge });
+      expect(importRes.ok).toBe(true);
+      if (importRes.ok) expect(importRes.data.addedCount).toBe(1);
+
+      // 2. 兼容历史字符串 hostScope: 'local'
+      worktreePayload = {
+        ok: true,
+        result: {
+          hostScope: 'local',
+          totalCount: 1,
+          truncated: false,
+          worktrees: [
+            { path: localRepo, branch: 'refs/heads/main', displayName: 'LocalApp', hostId: 'local', repoId: 'r-local', isMainWorktree: true, isArchived: false, isBare: false },
+          ],
+        },
+      };
+      const legacyStrPreview = await dispatchAction('workspace.orca.preview', {}, { bridge: stack.bridge });
+      expect(legacyStrPreview.ok).toBe(true);
+      if (legacyStrPreview.ok) {
+        expect(legacyStrPreview.data.orcaState).toBe('ready');
+        expect(legacyStrPreview.data.candidates).toHaveLength(1);
+        expect(legacyStrPreview.data.candidates[0].status).toBe('existing');
+      }
+
+      // 3. 兼容缺省 hostScope（undefined）
+      worktreePayload = {
+        ok: true,
+        result: {
+          truncated: false,
+          worktrees: [
+            { path: localRepo, branch: '', displayName: 'LocalApp', hostId: 'local', repoId: 'r-local', isMainWorktree: true, isArchived: false, isBare: false },
+          ],
+        },
+      };
+      const omittedScopePreview = await dispatchAction('workspace.orca.preview', {}, { bridge: stack.bridge });
+      expect(omittedScopePreview.ok).toBe(true);
+      if (omittedScopePreview.ok) {
+        expect(omittedScopePreview.data.orcaState).toBe('ready');
+        expect(omittedScopePreview.data.candidates).toHaveLength(1);
+        expect(omittedScopePreview.data.candidates[0].status).toBe('existing');
+      }
+
+      // 4. 畸形响应严格拒绝（不得用 any 吞掉解析失败）
+      const malformedPayloads: unknown[] = [
+        { ok: false, result: { worktrees: [] } },
+        { ok: true, result: { hostScope: 123, worktrees: [] } },
+        { ok: true, result: { hostScope: null, worktrees: [] } },
+        { ok: true, result: { hostScope: ['local'], worktrees: [] } },
+        { ok: true, result: { hostScope: { hostIds: ['local'], omittedHostSelectors: ['ssh:box'] }, worktrees: [] } },
+        { ok: true, result: { hostScope: { hostIds: ['local'], omittedHostIds: [42] }, worktrees: [] } },
+        { ok: true, result: { hostScope: { hostIds: ['local'], omittedHostSelectors: [{ hostId: 123, selector: null }] }, worktrees: [] } },
+        { ok: true, result: { hostScope: { hostIds: ['local'] }, truncated: 'false', worktrees: [] } },
+        { ok: true, result: { hostScope: { hostIds: ['local'] }, worktrees: 'not-array' } },
+        { ok: true, result: { hostScope: { hostIds: ['local'] }, worktrees: [{ path: '', hostId: 'local' }] } },
+        { ok: true, result: { hostScope: { hostIds: ['local'] }, worktrees: [{ path: localRepo, hostId: 'local', isArchived: 'true' }] } },
+      ];
+      for (const bad of malformedPayloads) {
+        worktreePayload = bad;
+        const badRes = await dispatchAction('workspace.orca.preview', {}, { bridge: stack.bridge });
+        expect(badRes.ok).toBe(true);
+        if (badRes.ok) {
+          expect(badRes.data.orcaState, `malformed=${JSON.stringify(bad)}`).toBe('failed');
+          expect(badRes.data.candidates).toEqual([]);
+          expect(badRes.data.previewId).toBeUndefined();
+        }
+      }
+
+      // 5. 返回范围未覆盖本机时，不可把范围外的已有本机 Orca 工作区误标为 missing 或移除
+      const nonLocalScopes: unknown[] = [
+        {
+          hostIds: ['ssh:dev-box'],
+          omittedHostIds: ['local'],
+          omittedHostSelectors: [{ hostId: 'local', selector: null }],
+        },
+        {
+          hostIds: ['ssh:dev-box'],
+          omittedHostIds: [],
+          omittedHostSelectors: [],
+        },
+        {
+          hostIds: ['local'],
+          omittedHostIds: ['local'],
+          omittedHostSelectors: [],
+        },
+        {
+          hostIds: ['local'],
+          omittedHostIds: [],
+          omittedHostSelectors: [{ hostId: 'local', selector: null }],
+        },
+        'ssh:dev-box',
+      ];
+      for (const scope of nonLocalScopes) {
+        worktreePayload = {
+          id: 'wt-req-nonlocal',
+          ok: true,
+          result: {
+            hostScope: scope,
+            totalCount: 1,
+            truncated: false,
+            worktrees: [
+              { path: remoteRepo, branch: 'refs/heads/main', displayName: 'RemoteApp', hostId: 'ssh:dev-box', repoId: 'r-remote', isMainWorktree: true, isArchived: false, isBare: false },
+            ],
+          },
+        };
+        const outOfScopePreview = await dispatchAction('workspace.orca.preview', {}, { bridge: stack.bridge });
+        expect(outOfScopePreview.ok).toBe(true);
+        if (outOfScopePreview.ok) {
+          expect(outOfScopePreview.data.orcaState, `scope=${JSON.stringify(scope)}`).toBe('ready');
+          expect(outOfScopePreview.data.candidates.some((c: any) => c.status === 'missing')).toBe(false);
+          expect(outOfScopePreview.data.candidates).toEqual([]);
+        }
+      }
+
+      // 6. 覆盖本机且 truncated: true 时，磁盘仍有效的已有本机工作区继续受截断保护不被误标 missing
+      worktreePayload = {
+        ok: true,
+        result: {
+          hostScope: { hostIds: ['local'], omittedHostIds: [], omittedHostSelectors: [] },
+          totalCount: 10001,
+          truncated: true,
+          worktrees: [],
+        },
+      };
+      const truncatedPreview = await dispatchAction('workspace.orca.preview', {}, { bridge: stack.bridge });
+      expect(truncatedPreview.ok).toBe(true);
+      if (truncatedPreview.ok) {
+        expect(truncatedPreview.data.orcaState).toBe('ready');
+        expect(truncatedPreview.data.truncated).toBe(true);
+        expect(truncatedPreview.data.candidates).toEqual([]);
+      }
+
+      // 7. 覆盖本机且 truncated: false 时，真正消失的本机 Orca 工作区仍正常标为 missing
+      worktreePayload = {
+        ok: true,
+        result: {
+          hostScope: { hostIds: ['local'], omittedHostIds: [], omittedHostSelectors: [] },
+          totalCount: 0,
+          truncated: false,
+          worktrees: [],
+        },
+      };
+      const coveredMissingPreview = await dispatchAction('workspace.orca.preview', {}, { bridge: stack.bridge });
+      expect(coveredMissingPreview.ok).toBe(true);
+      if (coveredMissingPreview.ok) {
+        expect(coveredMissingPreview.data.orcaState).toBe('ready');
+        expect(coveredMissingPreview.data.candidates).toHaveLength(1);
+        expect(coveredMissingPreview.data.candidates[0].status).toBe('missing');
+        expect(coveredMissingPreview.data.candidates[0].label).toBe('LocalApp · main');
+      }
+    } finally {
+      await stack.close();
     }
   });
 });
