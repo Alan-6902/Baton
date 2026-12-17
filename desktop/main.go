@@ -23,6 +23,8 @@ const (
 	mainWindowName    = "main"
 	windowWidth       = 1080
 	windowHeight      = 720
+	windowMinWidth    = 760
+	windowMinHeight   = 520
 	bridgeMethod      = "main.Bridge.Call" // Wails 绑定全名：包路径.类型.方法
 	runtimePath       = "/wails/runtime"
 	runtimeCallObject = 0 // Wails 运行时对象编号：Call
@@ -194,8 +196,13 @@ func showWindow(app *application.App) {
 		Title:                      appName,
 		Width:                      windowWidth,
 		Height:                     windowHeight,
+		MinWidth:                   windowMinWidth,
+		MinHeight:                  windowMinHeight,
 		URL:                        "/",
 		DefaultContextMenuDisabled: true,
+		Mac: application.MacWindow{
+			TitleBar: application.MacTitleBarHiddenInset,
+		},
 	})
 }
 

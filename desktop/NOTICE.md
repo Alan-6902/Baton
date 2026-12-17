@@ -4,7 +4,7 @@
 
 ## 复用范围
 
-- Magpie 0.1.5560（MIT）只作架构参考：未复制其源码、界面资源、品牌、进程、网关、协议、登录项或更新器。复用文件数：0。
+- Magpie `dev@1761287116d8`（MIT）：界面底座参照 Magpie 的布局结构与设计数值重新实现，未复制其源码、图标、插图、品牌素材、进程、网关、协议、登录项或更新器。复用文件数：0。
 
 ## 包内组件
 
@@ -3194,5 +3194,5 @@ The externally maintained libraries used by Node.js are:
 以下记录与当前本地测试包构建、核验及架构参考相关的组件来源边界（不包含本机用户路径、账号、密钥或私库地址）：
 
 - **锁定运行与构建依赖来源**：统一登记于 `desktop/runtime.lock.json`，包含 Go 1.27.1、`github.com/wailsapp/wails/v3` `v3.0.0-beta.24`（及内含 `nanoid`、`is-callable`、`htmx` 片段）、`github.com/adrg/xdg` `v0.5.3`、Node.js 26.5.0（原样嵌入并核验 Node.js Foundation 签名团队 `HX7739G8FX`）与 `zod` `3.25.76`；打包脚本 `scripts/workbench/package.mjs` 生成同级指纹清单 `Baton.app.manifest.json`，由 `scripts/workbench/release-check.mjs` 执行只读复核。
-- **架构与设计参考来源**：Magpie `0.1.5560`（MIT，仅作架构参考，复用文件数：0）；`stablyai/orca` `v1.4.304` 公开源码参考（仅作调度依赖、认领与恢复状态机设计借鉴，未复制源码，未接入其私有存储）。
+- **架构与设计参考来源**：Magpie `dev@1761287116d8`（MIT，界面底座参照其布局与设计数值重新实现，未复制源码、图标、插图或品牌素材，复用文件数：0）；`stablyai/orca` `v1.4.304` 公开源码参考（仅作调度依赖、认领与恢复状态机设计借鉴，未复制源码，未接入其私有存储）。
 - **尚未获准纳入发行包的来源**：Super-X 离线工作流资产（Task 4 暂缓，未打包进当前测试包）；独立 Serena 管理核心与 Python 3.13 / Serena 运行时（`resources/workbench/serena/runtime.lock.json` 当前为 `guidance-only`，未打包进当前测试包）；Apple Developer ID 签名与公证凭据（未授权，当前仅产出不可分发的本地测试包）。
