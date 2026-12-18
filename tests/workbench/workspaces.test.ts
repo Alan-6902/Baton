@@ -52,6 +52,7 @@ class LightElement {
   dataset: Record<string, string> = {};
   disabled = false;
   checked = false;
+  scrollTop = 0;
   private text = '';
   private listeners = new Map<string, Array<(e: any) => void>>();
 
@@ -1140,5 +1141,161 @@ describe('workspaces and orca sync', () => {
     } finally {
       await stack.close();
     }
+  });
+
+  it('桌面三栏布局：左侧工作区长列表与原底栏、中央内容区、右侧独立功能栏分离，独立滚动且键盘导航不改当前工作区', async () => {
+    const projects = Array.from({ length: 20 }, (_, i) => {
+      const idx = String(i + 1).padStart(2, '0');
+      const pid = `proj-synth-${idx}`;
+      const rid = `ws-synth-${idx}`;
+      return {
+        projectId: pid,
+        rootBindingId: rid,
+        label: `synth-repo-${idx} · main`,
+        location: `~/work/synth-repo-${idx}`,
+        source: 'orca',
+      };
+    });
+
+    const doc = new LightDocument();
+    const root = doc.createElement('div');
+    await mount(root as never, async (payload: string) => {
+      const req = JSON.parse(Buffer.from(payload, 'base64').toString('utf8')) as {
+        action: string;
+        requestId: string;
+        params?: Record<string, unknown>;
+      };
+      if (req.action === 'health') {
+        return Buffer.from(JSON.stringify({ version: 1, requestId: req.requestId, ok: true }), 'utf8').toString('base64');
+      }
+      if (req.action === 'workbench.state') {
+        const wantedProj = typeof req.params?.projectId === 'string' && projects.some(p => p.projectId === req.params?.projectId)
+          ? projects.find(p => p.projectId === req.params?.projectId)!
+          : projects[0];
+        return Buffer.from(JSON.stringify({
+          version: 1,
+          requestId: req.requestId,
+          ok: true,
+          data: {
+            mode: 'real',
+            project: { projectId: wantedProj.projectId, rootBindingId: wantedProj.rootBindingId },
+            projects,
+            capabilities: ['health', 'workbench.state', 'workspace.add', 'workspace.remove', 'workspace.orca.preview', 'workspace.orca.import'],
+            configured: false,
+            workflow: { state: 'not-integrated', actionable: false, reasonCode: 'workflow-not-connected' },
+            readiness: { state: 'unverified', graph: 'unverified', workflow: 'unverified', tools: [], blockers: [] },
+            templates: [],
+            inventory: { state: 'disconnected', guidance: 'install-or-open-magpie' },
+            serena: { managedBy: 'independent', state: 'unverified' },
+            board: [],
+          },
+        }), 'utf8').toString('base64');
+      }
+      return Buffer.from(JSON.stringify({
+        version: 1,
+        requestId: req.requestId,
+        ok: false,
+        code: 'action-unavailable',
+        message: '未接入',
+      }), 'utf8').toString('base64');
+    }, { autoLoadWorkspaces: true });
+
+    // 1. 三栏结构顺序：左工作区侧栏 -> 中内容列 -> 右功能栏
+    const appShell = root.querySelector('.app-shell')!;
+    expect(appShell.children.map(c => c.getAttribute('data-layout-region'))).toEqual([
+      'workspace-sidebar',
+      'main-content',
+      'feature-rail',
+    ]);
+
+    const leftSidebar = root.querySelector('[data-layout-region="workspace-sidebar"]')!;
+    const mainCol = root.querySelector('[data-layout-region="main-content"]')!;
+    const rightRail = root.querySelector('[data-layout-region="feature-rail"]')!;
+
+    // 左侧保留 Baton 标题、添加/同步按钮、20 个工作区长列表与原底栏（应用图标 + 连接状态），且不含功能组菜单
+    expect(leftSidebar.querySelector('.side-brand')?.textContent).toBe('Baton');
+    expect(leftSidebar.querySelector('button[data-action="workspace.add"]')).not.toBeNull();
+    expect(leftSidebar.querySelector('button[data-action="workspace.orca.preview"]')).not.toBeNull();
+    expect(leftSidebar.querySelectorAll('[data-workspace-item]')).toHaveLength(20);
+    expect(leftSidebar.querySelector('button[data-view="appearance"][data-open-appearance="true"]')).not.toBeNull();
+    expect(leftSidebar.querySelector('.side-status')?.getAttribute('data-connection-status')).toBe('connected');
+    expect(leftSidebar.querySelector('[data-nav-group="features"]')).toBeNull();
+    expect(leftSidebar.querySelectorAll('button[data-view]')).toHaveLength(1); // 仅底栏应用图标
+
+    // 右侧独立功能栏只渲染 9 个原功能菜单，不重复渲染，且均带可访问名称与悬停提示
+    const expectedFeatureIds = ['setup', 'team', 'flow', 'resources', 'board', 'serena', 'knowledge', 'sync', 'devices'];
+    const rightNavBtns = rightRail.querySelectorAll('button[data-view]');
+    expect(rightNavBtns.map(b => b.getAttribute('data-view'))).toEqual(expectedFeatureIds);
+    for (const btn of rightNavBtns) {
+      expect(btn.getAttribute('aria-label')).toBeTruthy();
+      expect(btn.getAttribute('title')).toBe(btn.getAttribute('aria-label'));
+    }
+    expect(rightRail.querySelector('[data-nav-group="workspaces"]')).toBeNull();
+    expect(rightRail.querySelector('button[data-view="appearance"]')).toBeNull();
+
+    // 全局视图导航按钮恰好 10 个（无重复菜单），中央有面包屑、操作区与内容
+    expect(root.querySelectorAll('button[data-view]')).toHaveLength(10);
+    expect(mainCol.querySelector('.crumb')?.textContent).toContain('synth-repo-01 · main');
+    expect(mainCol.querySelector('button[data-action="toggle-demo"]')).not.toBeNull();
+    expect(mainCol.querySelector('#workbench-main')).not.toBeNull();
+
+    // 2. 先切换选中第 12 个工作区，并在三个滚动容器设置独立 scrollTop
+    root.querySelector('button[data-select-project="proj-synth-12"]')!.click();
+    await vi.waitFor(() => {
+      expect(root.dataset.projectId).toBe('proj-synth-12');
+    });
+    const sideScroll = root.querySelector('.side-scroll')!;
+    const railScroll = root.querySelector('.rail-scroll')!;
+    const viewArea = root.querySelector('.view')!;
+    sideScroll.scrollTop = 340;
+    railScroll.scrollTop = 48;
+    viewArea.scrollTop = 180;
+
+    // 3. 点击右侧功能菜单切视图：不改变当前选中工作区，左侧工作区列表与右侧功能栏滚位独立保持，主视图切页归零
+    const flush = () => new Promise<void>(r => setTimeout(r, 0));
+    root.querySelector('[data-layout-region="feature-rail"]')!.querySelector('button[data-view="flow"]')!.click();
+    await flush();
+    expect(root.dataset.view).toBe('flow');
+    expect(root.dataset.projectId).toBe('proj-synth-12');
+    expect(root.querySelector('button[data-select-project="proj-synth-12"]')?.getAttribute('aria-pressed')).toBe('true');
+    expect(root.querySelector('[data-layout-region="feature-rail"]')!.querySelector('button[data-view="flow"]')?.getAttribute('aria-current')).toBe('page');
+    expect(root.querySelector('.side-scroll')?.scrollTop).toBe(340);
+    expect(root.querySelector('.rail-scroll')?.scrollTop).toBe(48);
+    expect(root.querySelector('.view')?.scrollTop).toBe(0);
+
+    // 4. 键盘导航：ArrowDown / ArrowUp / Home / End 与焦点恢复，且不改变当前工作区
+    const flowBtn = root.querySelector('button[data-view="flow"]')!;
+    flowBtn.focus();
+    flowBtn.dispatchEvent(new LightEvent('keydown', { key: 'ArrowDown' }));
+    await flush();
+    expect(root.dataset.view).toBe('resources');
+    expect(doc.activeElement?.getAttribute('data-view')).toBe('resources');
+    expect(root.dataset.projectId).toBe('proj-synth-12');
+    expect(root.querySelector('.side-scroll')?.scrollTop).toBe(340);
+
+    doc.activeElement!.dispatchEvent(new LightEvent('keydown', { key: 'End' }));
+    await flush();
+    expect(root.dataset.view).toBe('appearance');
+    expect(doc.activeElement?.getAttribute('data-view')).toBe('appearance');
+    expect(root.dataset.projectId).toBe('proj-synth-12');
+
+    doc.activeElement!.dispatchEvent(new LightEvent('keydown', { key: 'Home' }));
+    await flush();
+    expect(root.dataset.view).toBe('setup');
+    expect(doc.activeElement?.getAttribute('data-view')).toBe('setup');
+    expect(root.dataset.projectId).toBe('proj-synth-12');
+
+    doc.activeElement!.dispatchEvent(new LightEvent('keydown', { key: 'ArrowUp' }));
+    await flush();
+    expect(root.dataset.view).toBe('appearance');
+    expect(doc.activeElement?.getAttribute('data-view')).toBe('appearance');
+
+    // 5. 验证样式定义右侧功能栏、独立拖动区与窄窗紧凑图标轨
+    const css = await fs.readFile(join(ROOT, 'desktop', 'ui', 'app.css'), 'utf8');
+    expect(css).toContain('--rail-w:');
+    expect(css).toContain('.feature-rail');
+    expect(css).toContain('.rail-top');
+    expect(css).toContain('.rail-scroll');
+    expect(css).toMatch(/@media\s*\(max-width:\s*859px\)/);
   });
 });

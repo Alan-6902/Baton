@@ -2289,6 +2289,8 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     const prevViewScrollTop = sameView && prevViewEl && typeof prevViewEl.scrollTop === 'number' ? prevViewEl.scrollTop : 0;
     const prevSideScrollEl = typeof root.querySelector === 'function' ? root.querySelector('.side-scroll') : null;
     const prevSideScrollTop = prevSideScrollEl && typeof prevSideScrollEl.scrollTop === 'number' ? prevSideScrollEl.scrollTop : 0;
+    const prevRailScrollEl = typeof root.querySelector === 'function' ? root.querySelector('.rail-scroll') : null;
+    const prevRailScrollTop = prevRailScrollEl && typeof prevRailScrollEl.scrollTop === 'number' ? prevRailScrollEl.scrollTop : 0;
 
     const snap = state.snapshot;
     const projects = Array.isArray(snap.projects) ? snap.projects : [];
@@ -2383,9 +2385,9 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       workspaceListNode,
     ]);
 
-    // 侧栏第二组：功能导航
-    const featureNav = el(doc, 'nav', { className: 'nav-group', 'aria-label': '工作台主导航' }, [
-      el(doc, 'div', { className: 'nav-gl nav-gl-section', text: '功能' }),
+    // 右侧独立竖向功能导航栏（复用同一套 PRIMARY_VIEWS 与键盘/点击事件，不重复渲染）
+    const featureNav = el(doc, 'nav', { className: 'nav-group rail-nav', 'data-nav-group': 'features', 'aria-label': '工作台主导航' }, [
+      el(doc, 'div', { className: 'nav-gl rail-gl', text: '功能' }),
       el(doc, 'div', { className: 'nav-list' }, PRIMARY_VIEWS.map((item, idx) => {
         const selected = state.view === item.id;
         return el(doc, 'button', {
@@ -2393,6 +2395,8 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
           className: selected ? 'nav-item active' : 'nav-item',
           'data-view': item.id,
           'aria-current': selected ? 'page' : undefined,
+          'aria-label': item.label,
+          title: item.label,
           onClick: () => void handlers.setView(item.id, false),
           onKeydown: (/** @type {any} */ e) => handleNavKeydown(e, idx),
         }, [
@@ -2402,7 +2406,16 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       })),
     ]);
 
-    // 侧栏底部：应用图标入口 + 服务状态
+    const featureRail = el(doc, 'aside', {
+      className: 'feature-rail',
+      'data-layout-region': 'feature-rail',
+      'aria-label': '功能导航侧栏',
+    }, [
+      el(doc, 'div', { className: 'rail-top', 'aria-hidden': 'true' }),
+      el(doc, 'div', { className: 'rail-scroll' }, [featureNav]),
+    ]);
+
+    // 左侧底栏：应用图标入口 + 服务状态
     const appearanceIndex = PRIMARY_VIEWS.length;
     const appearanceSelected = state.view === 'appearance';
     const sideStatusMeta = isDemo
@@ -2413,13 +2426,16 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
               ? { dot: 'dot-muted', text: '连接中…', status: 'connecting' }
               : { dot: 'dot-danger', text: '离线', status: 'unavailable' }));
 
-    const sidebar = el(doc, 'aside', { className: 'sidebar', 'aria-label': '工作区与导航侧栏' }, [
+    const sidebar = el(doc, 'aside', {
+      className: 'sidebar',
+      'data-layout-region': 'workspace-sidebar',
+      'aria-label': '工作区侧栏',
+    }, [
       el(doc, 'div', { className: 'side-top' }, [
         el(doc, 'span', { className: 'side-brand', text: 'Baton' }),
       ]),
       el(doc, 'div', { className: 'side-scroll' }, [
         workspaceGroup,
-        featureNav,
       ]),
       el(doc, 'div', { className: 'side-foot' }, [
         el(doc, 'button', {
@@ -2596,7 +2612,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       mainRegion,
     ]);
 
-    const mainCol = el(doc, 'div', { className: 'main-col' }, [
+    const mainCol = el(doc, 'div', { className: 'main-col', 'data-layout-region': 'main-content' }, [
       topBar,
       viewArea,
     ]);
@@ -2604,6 +2620,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     const appShell = el(doc, 'div', { className: 'app-shell' }, [
       sidebar,
       mainCol,
+      featureRail,
     ]);
 
     const orcaDialog = renderOrcaDialog(doc);
@@ -2626,8 +2643,12 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     lastRenderedView = state.view;
 
     const nextSideScrollEl = typeof root.querySelector === 'function' ? root.querySelector('.side-scroll') : null;
+    const nextRailScrollEl = typeof root.querySelector === 'function' ? root.querySelector('.rail-scroll') : null;
     if (nextSideScrollEl && prevSideScrollTop > 0) {
       nextSideScrollEl.scrollTop = prevSideScrollTop;
+    }
+    if (nextRailScrollEl && prevRailScrollTop > 0) {
+      nextRailScrollEl.scrollTop = prevRailScrollTop;
     }
     if (sameView && prevViewScrollTop > 0) {
       viewArea.scrollTop = prevViewScrollTop;
@@ -2639,7 +2660,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         target = root.querySelector(`button[data-view="${state.view}"]`);
       }
       if (target && typeof target.focus === 'function') {
-        if (sameView && !preferredFocusSelector) {
+        if (!preferredFocusSelector) {
           target.focus({ preventScroll: true });
         } else {
           target.focus();
@@ -2647,6 +2668,12 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       }
     }
 
+    if (nextSideScrollEl && prevSideScrollTop > 0) {
+      nextSideScrollEl.scrollTop = prevSideScrollTop;
+    }
+    if (!preferredFocusSelector && nextRailScrollEl && prevRailScrollTop > 0) {
+      nextRailScrollEl.scrollTop = prevRailScrollTop;
+    }
     if (sameView && prevViewScrollTop > 0) {
       viewArea.scrollTop = prevViewScrollTop;
     }

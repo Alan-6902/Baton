@@ -57,6 +57,7 @@
   --ring-off: 1px;
   --ring-room: 3px;
   --side-w: 212px;
+  --rail-w: 172px;
   --top-h: 50px;
   --bar: 8px;
 }
@@ -157,9 +158,17 @@
   color-scheme: dark;
 }
 
+@media (max-width: 919px) {
+  :root {
+    --side-w: 196px;
+    --rail-w: 158px;
+  }
+}
+
 @media (max-width: 859px) {
   :root {
     --side-w: 184px;
+    --rail-w: 54px;
   }
 }
 
@@ -247,21 +256,21 @@ body {
   left: 12px;
 }
 
-/* ===== 整体应用外壳：固定左侧栏 + 右侧主列 ===== */
+/* ===== 整体应用外壳：左工作区侧栏 + 中央内容列 + 右功能导航栏 ===== */
 .app-shell {
   display: flex;
   height: 100%;
   width: 100%;
+  overflow: hidden;
   background: var(--bg);
 }
 
-/* 侧栏 */
+/* 左侧工作区栏 */
 .sidebar {
-  position: fixed;
-  left: 0;
-  top: 0;
-  bottom: 0;
+  position: relative;
+  flex: 0 0 var(--side-w);
   width: var(--side-w);
+  height: 100%;
   z-index: 10;
   background: var(--bg);
   border-right: 0.5px solid var(--line);
@@ -294,7 +303,8 @@ body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 2px 10px 10px;
+  overflow-x: hidden;
+  padding: 0 10px 10px;
   display: flex;
   flex-direction: column;
 }
@@ -309,11 +319,16 @@ body {
 }
 
 .nav-group-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 4px;
-  padding: 2px 2px 4px 8px;
+  height: 34px;
+  padding: 4px 2px 4px 8px;
 }
 
 .nav-gl {
@@ -458,6 +473,7 @@ body {
 }
 
 .nav-item {
+  position: relative;
   width: 100%;
   height: 30px;
   padding: 0 8px;
@@ -567,14 +583,94 @@ body {
   background: var(--faint);
 }
 
-/* ===== 右侧主列与顶栏 ===== */
-.main-col {
-  margin-left: var(--side-w);
+/* ===== 右侧独立竖向功能栏 ===== */
+.feature-rail {
+  position: relative;
+  flex: 0 0 var(--rail-w);
+  width: var(--rail-w);
+  height: 100%;
+  z-index: 10;
+  background: var(--bg);
+  border-left: 0.5px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  user-select: none;
+}
+
+.rail-top {
+  height: var(--top-h);
+  flex-shrink: 0;
+  --wails-draggable: drag;
+}
+
+.rail-scroll {
   flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 0 10px 12px;
+  display: flex;
+  flex-direction: column;
+}
+
+.rail-gl {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--bg);
+  height: 34px;
+  padding: 4px 8px 4px;
+  display: flex;
+  align-items: center;
+}
+
+@media (max-width: 859px) {
+  .rail-scroll {
+    padding: 0 6px 10px;
+  }
+
+  .rail-gl {
+    justify-content: center;
+    padding: 4px 0 4px;
+    font-size: 10.5px;
+    letter-spacing: 0.02em;
+  }
+
+  .feature-rail .nav-list {
+    align-items: center;
+    gap: 3px;
+  }
+
+  .feature-rail .nav-item {
+    width: 36px;
+    height: 32px;
+    padding: 0;
+    justify-content: center;
+    gap: 0;
+  }
+
+  /* 窄窗紧凑图标轨：视觉隐藏文字，保留屏幕阅读器可访问名称与原生 title 提示 */
+  .feature-rail .nav-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+}
+
+/* ===== 中央主列与顶栏 ===== */
+.main-col {
+  flex: 1 1 auto;
   min-width: 0;
   height: 100%;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
   background: var(--bg);
 }
 
@@ -594,6 +690,7 @@ body {
   align-items: center;
   gap: 7px;
   min-width: 0;
+  overflow: hidden;
   font-size: 13.5px;
   line-height: 1.3;
   user-select: none;
@@ -651,6 +748,7 @@ body {
 .view {
   flex: 1;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: scroll;
   padding: 6px max(16px, calc(50% - 600px - var(--bar))) 28px max(16px, calc(50% - 600px));
 }
@@ -1533,7 +1631,7 @@ h4 {
 .tool-grid,
 .template-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(262px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr));
   gap: 10px;
   list-style: none;
   margin: 0;
