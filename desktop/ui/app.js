@@ -6,6 +6,7 @@ import {
   describeAppIcon,
   renderAppearance,
 } from './appearance.js';
+import { createSidebar } from './workspace-sidebar.js';
 import { renderBoard } from './board.js';
 import {
   callWailsBridge,
@@ -747,6 +748,49 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
         projects: nextProjects.map((/** @type {any} */ p) => ({ ...p })),
         ...(Array.isArray(nextCapabilities) ? { capabilities: [...nextCapabilities] } : {}),
       };
+    }
+  }
+
+  const organizer = createSidebar(renderApp, message => setBanner('warn', message));
+  const syncIntervalMs = 60_000;
+  const importLimit = 500;
+  let autoSyncing = false;
+  let pendingReload = false;
+  async function syncSidebar() {
+    const idle = () => state.mode === 'real' && state.connection === 'connected'
+      && !state.orcaModalOpen && !state.inflight.size && !root.ownerDocument.hidden;
+    if (autoSyncing || !idle() || state.isActionUnavailable('workspace.orca.preview')
+      || state.isActionUnavailable('workspace.orca.import')) return;
+    autoSyncing = true;
+    const token = state.viewToken;
+    try {
+      // 上次导入过程中切换过项目时，以服务端列表为准，不能回放旧项目的应答。
+      if (pendingReload) {
+        await loadInitialWorkspaces();
+        if (!idle() || token !== state.viewToken) return;
+        pendingReload = false;
+      }
+      const preview = await dispatchAction('workspace.orca.preview', {}, { bridge });
+      if (!preview.ok || !idle() || token !== state.viewToken || preview.data.orcaState !== 'ready') return;
+      const { candidates, previewId, truncated } = preview.data;
+      // 与桥接层单次导入上限一致，超出的项目留到下次同步。
+      const ids = status => candidates.filter(c => c.status === status).slice(0, importLimit).map(c => c.candidateId);
+      const candidateIds = ids('new');
+      const removeCandidateIds = truncated ? [] : ids('missing');
+      if (!candidateIds.length && !removeCandidateIds.length) return;
+      const result = await dispatchAction('workspace.orca.import', { previewId, candidateIds, removeCandidateIds }, { bridge });
+      if (!result.ok || !idle() || token !== state.viewToken) {
+        pendingReload = true;
+        return;
+      }
+      const { project, projects } = result.data;
+      const current = currentProjectRef();
+      const selected = projects.find(p => p.rootBindingId === current.rootBindingId && p.projectId === current.projectId);
+      applyWorkspaceUpdate(selected ? current : project, projects);
+      renderApp();
+      if (!selected && state.hasAuthorizedProject) await refreshState();
+    } finally {
+      autoSyncing = false;
     }
   }
 
@@ -2320,46 +2364,49 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
     const brandIconSrc = activeIcon.previewPath || '/icons/pixel-01.png';
 
     // 侧栏第一组：工作区
-    const workspaceListNode = projects.length > 0
-      ? el(doc, 'div', { className: 'side-ws-list', 'data-sidebar-workspaces': 'true' }, projects.map((/** @type {any} */ proj) => {
-          const active = proj.projectId === snap.project.projectId
-            && proj.rootBindingId === snap.project.rootBindingId;
-          const busyRemove = state.isBusy('workspace.remove', projectScopeKey(proj.projectId, proj.rootBindingId));
-          const rowClass = `${active ? 'side-ws-row active' : 'side-ws-row'}${isDemo ? ' no-remove' : ''}`;
-          return el(doc, 'div', { className: rowClass, 'data-workspace-item': proj.projectId }, [
-            el(doc, 'button', {
+    const renderRow = (/** @type {any} */ proj) => {
+      const active = proj.projectId === snap.project.projectId
+        && proj.rootBindingId === snap.project.rootBindingId;
+      const busyRemove = state.isBusy('workspace.remove', projectScopeKey(proj.projectId, proj.rootBindingId));
+      const removable = !isDemo && proj.source !== 'orca';
+      const rowClass = `${active ? 'side-ws-row active' : 'side-ws-row'}${removable ? '' : ' no-remove'}`;
+      return el(doc, 'div', { className: rowClass, 'data-workspace-item': proj.projectId }, [
+        el(doc, 'button', {
+          type: 'button',
+          className: 'side-ws-btn',
+          'data-select-project': proj.projectId,
+          'data-root-binding': proj.rootBindingId,
+          'aria-pressed': active ? 'true' : 'false',
+          title: proj.location || proj.label,
+          onClick: () => handlers.selectProject(proj),
+        }, [
+          uiIconSvg(doc, 'folder', 'side-ws-ic'),
+          el(doc, 'span', { className: 'side-ws-label', text: proj.label }),
+        ]),
+        removable
+          ? el(doc, 'button', {
               type: 'button',
-              className: 'side-ws-btn',
-              'data-select-project': proj.projectId,
-              'data-root-binding': proj.rootBindingId,
-              'aria-pressed': active ? 'true' : 'false',
-              title: proj.location || proj.label,
-              onClick: () => handlers.selectProject(proj),
-            }, [
-              uiIconSvg(doc, 'folder', 'side-ws-ic'),
-              el(doc, 'span', { className: 'side-ws-label', text: proj.label }),
-            ]),
-            !isDemo
-              ? el(doc, 'button', {
-                  type: 'button',
-                  className: 'side-ws-remove',
-                  'data-action': 'workspace.remove',
-                  'data-remove-project': proj.projectId,
-                  'data-remove-binding': proj.rootBindingId,
-                  'aria-label': `移除工作区 ${proj.label}`,
-                  title: '从 Baton 移除（不删除磁盘文件）',
-                  disabled: isOffline || busyRemove || busyWsAdd || busyOrcaImport,
-                  onClick: () => handlers.removeWorkspace(proj),
-                }, [uiIconSvg(doc, 'close')])
-              : null,
-          ]);
-        }))
-      : el(doc, 'p', { className: 'side-ws-empty', 'data-sidebar-workspaces': 'empty', text: '暂无工作区' });
+              className: 'side-ws-remove',
+              'data-action': 'workspace.remove',
+              'data-remove-project': proj.projectId,
+              'data-remove-binding': proj.rootBindingId,
+              'aria-label': `移除工作区 ${proj.label}`,
+              title: '从 Baton 移除（不删除磁盘文件）',
+              disabled: isOffline || busyRemove || busyWsAdd || busyOrcaImport,
+              onClick: () => handlers.removeWorkspace(proj),
+            }, [uiIconSvg(doc, 'close')])
+          : null,
+      ]);
+    };
+    const workspaceListNode = isDemo
+      ? el(doc, 'div', { className: 'side-ws-list', 'data-sidebar-workspaces': 'true' }, projects.map(renderRow))
+      : organizer.list(doc, projects, renderRow);
 
     const workspaceGroup = el(doc, 'div', { className: 'nav-group', 'data-nav-group': 'workspaces' }, [
       el(doc, 'div', { className: 'nav-group-head' }, [
         el(doc, 'span', { className: 'nav-gl', text: '工作区' }),
         el(doc, 'div', { className: 'nav-group-acts' }, [
+          !isDemo ? organizer.toggle(doc) : null,
           el(doc, 'button', {
             type: 'button',
             className: 'icon',
@@ -2688,10 +2735,22 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
   renderApp();
   if (health.ok && opts.autoLoadWorkspaces === true && state.mode === 'real') {
     await loadInitialWorkspaces();
+    if (opts.autoSyncOrca) {
+      await syncSidebar();
+      const win = root.ownerDocument.defaultView;
+      if (win) {
+        const timer = win.setInterval(syncSidebar, syncIntervalMs);
+        win.addEventListener('focus', syncSidebar);
+        win.addEventListener('pagehide', () => {
+          win.clearInterval(timer);
+          win.removeEventListener('focus', syncSidebar);
+        }, { once: true });
+      }
+    }
   }
 }
 
 if (globalThis.document) {
   const root = document.getElementById('app');
-  if (root) void mount(root, callWailsBridge, { autoLoadWorkspaces: true });
+  if (root) void mount(root, callWailsBridge, { autoLoadWorkspaces: true, autoSyncOrca: true });
 }

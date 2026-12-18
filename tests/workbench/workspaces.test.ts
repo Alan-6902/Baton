@@ -275,6 +275,65 @@ async function createWorkbenchSocketStack(opts: {
 }
 
 describe('workspaces and orca sync', () => {
+  it('启动自动同步，离线及不完整列表保留，归档隐藏，恢复原分组和顺序且不动手动目录', async () => {
+    const home = await temp.makeDir('sidebar-auto-');
+    const manual = await makeGitRepo(home, 'Manual', 'main');
+    const paths = [await makeGitRepo(home, 'One', 'main'), await makeGitRepo(home, 'Two', 'main')];
+    let online = true;
+    let items = paths.map(path => ({ path, hostId: 'local', isArchived: false }));
+    const stack = await createWorkbenchSocketStack({ currentHome: home, orca: {
+      findBinary: async () => online ? '/orca' : null,
+      exec: async (_, args) => ({ stderr: '', stdout: JSON.stringify({ ok: true, result: args[0] === 'repo'
+        ? { repos: [] } : { worktrees: items, totalCount: 2 } }) }),
+    } });
+    const storage = new Map<string, string>();
+    vi.stubGlobal('localStorage', { getItem: (k: string) => storage.get(k), setItem: (k: string, v: string) => storage.set(k, v) });
+    const root = new LightDocument().createElement('div');
+    const start = () => mount(root as never, stack.bridge, { autoLoadWorkspaces: true, autoSyncOrca: true });
+    const ids = () => root.querySelectorAll('[data-workspace-item]').map(el => el.getAttribute('data-workspace-item'));
+    const [one, two] = paths.map(path => projectIdForRealRoot(path));
+    const local = projectIdForRealRoot(manual);
+    try {
+      await start();
+      expect(ids()).toEqual([one, two]);
+      expect(root.dataset.projectId).toBe(one);
+      expect(root.querySelector(`button[data-remove-project="${one}"]`)).toBeNull();
+      await stack.workspaces.addWorkspace(manual);
+      await start();
+      expect(ids()).toEqual([one, two, local]);
+      root.querySelector('.ws-organize')!.click();
+      (root.querySelector('input[aria-label="分组名称"]') as any).value = '常用';
+      root.querySelector('button[title="新建分组"]')!.click();
+      for (const id of [two, one]) {
+        const select = root.querySelectorAll('.ws-tools').flatMap(node => node.querySelectorAll('select'))[ids().indexOf(id!)]!;
+        (select as any).selectedIndex = 0;
+        select.toggleChange();
+      }
+      expect(ids()).toEqual([two, one, local]);
+      online = false;
+      await start();
+      expect(ids()).toEqual([two, one, local]);
+      online = true;
+      const all = items;
+      items = [];
+      await start();
+      expect(ids()).toEqual([two, one, local]);
+      items = [all[0]!, { ...all[1]!, isArchived: true }];
+      await start();
+      expect(ids()).toEqual([one, local]);
+      items = all;
+      await start();
+      expect(ids()).toEqual([two, one, local]);
+      root.querySelector('button[title="常用"]')!.click();
+      await start();
+      expect(ids()).toEqual([local]);
+      expect(root.dataset.projectId).toBe(local);
+      expect([...storage.values()].join('')).not.toContain(home);
+    } finally {
+      vi.unstubAllGlobals();
+      await stack.close();
+    }
+  });
   it('工作区路径脱敏、稳定键复用、添加/取消/非git拒绝/重复幂等/移除及重启保留', async () => {
     const fakeHome = await temp.makeDir('fake-home-');
     const repoMain = await makeGitRepo(fakeHome, 'alpha-repo', 'main');

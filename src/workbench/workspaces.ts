@@ -936,14 +936,16 @@ export function createWorkspaceService(
         );
       }
 
-      const truncated = Boolean(parsedWorktrees.result.truncated);
+      const { totalCount, worktrees } = parsedWorktrees.result;
+      const truncated = parsedWorktrees.result.truncated || (totalCount !== undefined && totalCount > worktrees.length);
       const localCovered = doesHostScopeCoverLocal(parsedWorktrees.result.hostScope);
-      if (localCovered) {
+      if (localCovered && !truncated) {
+        const listedPaths = new Set(worktrees.filter(w => !w.isArchived && !w.isBare).map(w => w.path));
         for (const entry of store.workspaces) {
           if (entry.source !== 'orca') continue;
           if (seenRealRoots.has(entry.realRoot)) continue;
-          const stillValidOnDisk = await resolveGitProjectRoot(entry.realRoot);
-          if (truncated && stillValidOnDisk) continue;
+          // 本机目录暂时不可读（如外置卷离线）不能当成 Orca 已移除。
+          if (listedPaths.has(entry.realRoot)) continue;
 
           const candidateId = `c-${randomBytes(6).toString('hex')}`;
           const location = formatSafeWorkspaceLocation(entry.realRoot, currentHome);
@@ -1039,7 +1041,7 @@ export function createWorkspaceService(
         let removedCount = 0;
 
         for (const existing of store.workspaces) {
-          if (removeKeys.has(`${existing.projectId}::${existing.rootBindingId}`)) {
+          if (existing.source === 'orca' && removeKeys.has(`${existing.projectId}::${existing.rootBindingId}`)) {
             removedCount++;
             continue;
           }

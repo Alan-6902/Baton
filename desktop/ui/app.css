@@ -350,6 +350,57 @@ body {
 }
 
 /* 侧栏工作区列表 */
+.ws-organize, .ws-tools button, .ws-heading button {
+  background: transparent;
+  border: 0;
+  border-radius: 5px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--fg-2);
+  cursor: pointer;
+  padding: 4px 6px;
+  min-height: 26px;
+}
+.ws-organize[aria-pressed="true"], .ws-organize:hover, .ws-tools button:hover, .ws-heading button:hover {
+  background: var(--line);
+  color: var(--fg);
+}
+.ws-tools { display: flex; gap: 2px; margin: 3px 2px 6px; }
+.ws-tools button:disabled { opacity: .4; cursor: default; }
+.ws-tools input, .ws-tools select {
+  flex: 1;
+  min-width: 0;
+  padding: 4px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font: inherit;
+  font-size: 12px;
+  color: var(--fg);
+  background: transparent;
+}
+.ws-heading button {
+  width: 100%;
+  text-align: left;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 600;
+  margin-top: 5px;
+}
+.ws-heading button::before {
+  content: '';
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin: 0 9px 2px 3px;
+  border: solid currentColor;
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+.ws-heading button[aria-expanded="false"]::before { transform: rotate(-45deg); }
+.ws-heading.ws-drop { background: var(--line); border-radius: 6px; }
+.side-ws-list .side-ws-row.ws-drop { box-shadow: inset 0 2px var(--accent); }
+
 .side-ws-list {
   display: flex;
   flex-direction: column;
