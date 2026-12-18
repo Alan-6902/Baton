@@ -54,6 +54,7 @@ export const workspaceSourceSchema = z.enum(['manual', 'orca']);
 export type WorkspaceSource = z.infer<typeof workspaceSourceSchema>;
 
 export const workspaceSummarySchema = z.strictObject({
+  repoKey: runIdSchema.optional(),
   projectId: runIdSchema,
   rootBindingId: runIdSchema,
   label: safeTextSchema,
@@ -81,6 +82,7 @@ export const orcaCandidateSchema = z.strictObject({
 export type OrcaCandidate = z.infer<typeof orcaCandidateSchema>;
 
 const storedWorkspaceEntrySchema = z.strictObject({
+  repoKey: runIdSchema.optional(),
   projectId: runIdSchema,
   rootBindingId: runIdSchema,
   label: safeTextSchema,
@@ -253,6 +255,7 @@ interface OrcaPreviewSession {
 }
 
 interface ResolvedGitRoot {
+  readonly repoKey: string;
   readonly realRoot: string;
   readonly isWorktree: boolean;
   readonly repoName?: string;
@@ -377,6 +380,7 @@ async function resolveGitProjectRoot(rawPath: string): Promise<ResolvedGitRoot |
     const branch = await readHeadBranch(dotGitPath);
     return {
       realRoot,
+      repoKey: workspaceKeyForRealRoot(realRoot),
       isWorktree: false,
       repoName: sanitizeOptionalSafeText(basename(realRoot)),
       branch,
@@ -408,7 +412,9 @@ async function resolveGitProjectRoot(rawPath: string): Promise<ResolvedGitRoot |
     let repoName: string | undefined;
     const parentName = basename(dirname(realGitDir));
     const grandParent = dirname(dirname(realGitDir));
+    let repoRoot = realRoot;
     if (parentName === 'worktrees' && basename(grandParent) === '.git') {
+      repoRoot = dirname(grandParent);
       repoName = sanitizeOptionalSafeText(basename(dirname(grandParent)));
     }
     if (!repoName) {
@@ -417,6 +423,7 @@ async function resolveGitProjectRoot(rawPath: string): Promise<ResolvedGitRoot |
     const branch = await readHeadBranch(realGitDir);
     return {
       realRoot,
+      repoKey: workspaceKeyForRealRoot(repoRoot),
       isWorktree: true,
       repoName,
       branch,
@@ -585,6 +592,7 @@ export function createWorkspaceService(
       label: sanitizeSafeText(entry.label, basename(entry.realRoot) || 'workspace'),
       location: formatSafeWorkspaceLocation(entry.realRoot, currentHome),
       source: entry.source,
+      repoKey: entry.repoKey ?? entry.rootBindingId,
       ...(entry.repoName ? { repoName: entry.repoName } : {}),
       ...(entry.branch ? { branch: entry.branch } : {}),
     };
@@ -620,6 +628,13 @@ export function createWorkspaceService(
       const parsed = storedWorkspaceFileSchema.safeParse(JSON.parse(bytes.toString('utf8')));
       if (!parsed.success) {
         return { version: WORKSPACE_STORE_VERSION, selected: null, workspaces: [] };
+      }
+      // 兼容旧记录。仓库键只做侧栏归组，项目授权仍按各自的目录绑定判断。
+      for (const entry of parsed.data.workspaces) {
+        if (!entry.repoKey) {
+          const root = await resolveGitProjectRoot(entry.realRoot);
+          if (root) entry.repoKey = root.repoKey;
+        }
       }
       return parsed.data;
     } catch {
@@ -726,6 +741,7 @@ export function createWorkspaceService(
             branch: gitRoot.branch,
           }),
           realRoot: gitRoot.realRoot,
+          repoKey: gitRoot.repoKey,
           source: 'manual',
           ...(gitRoot.repoName ? { repoName: gitRoot.repoName } : {}),
           ...(gitRoot.branch ? { branch: gitRoot.branch } : {}),
@@ -1064,6 +1080,7 @@ export function createWorkspaceService(
             rootBindingId: workspaceKeyForRealRoot(verified.realRoot),
             label: candidate.label,
             realRoot: verified.realRoot,
+            repoKey: verified.repoKey,
             source: 'orca',
             ...(candidate.repoName ? { repoName: candidate.repoName } : {}),
             ...(candidate.branch ? { branch: candidate.branch } : {}),

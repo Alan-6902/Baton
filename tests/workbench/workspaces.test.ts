@@ -301,29 +301,34 @@ describe('workspaces and orca sync', () => {
       await stack.workspaces.addWorkspace(manual);
       await start();
       expect(ids()).toEqual([one, two, local]);
-      root.querySelector('.ws-organize')!.click();
+      expect(root.querySelector('.ws-organize')).toBeNull();
+      root.querySelector('button[title="添加项目或分组"]')!.click();
+      root.querySelector('button[data-new-group]')!.click();
       (root.querySelector('input[aria-label="分组名称"]') as any).value = '常用';
-      root.querySelector('button[title="新建分组"]')!.click();
-      for (const id of [two, one]) {
-        const select = root.querySelectorAll('.ws-tools').flatMap(node => node.querySelectorAll('select'))[ids().indexOf(id!)]!;
-        (select as any).selectedIndex = 0;
-        select.toggleChange();
-      }
-      expect(ids()).toEqual([two, one, local]);
+      root.querySelector('button[title="保存分组"]')!.click();
+      const headings = root.querySelectorAll('.ws-heading');
+      const source = headings.find(el => el.querySelector('button[title="Two"]'))!;
+      const target = headings.find(el => el.querySelector('button[title="常用"]'))!;
+      source.dispatchEvent(Object.assign(new LightEvent('dragstart'), { dataTransfer: { setData: vi.fn() } }));
+      target.dispatchEvent(Object.assign(new LightEvent('drop'), { currentTarget: { classList: { remove: vi.fn() } } }));
+      expect(ids()).toEqual([one, local, two]);
+      root.querySelector('button[title="管理 One"]')!.click();
+      root.querySelector('button[title="移到 常用"]')!.click();
+      expect(ids()).toEqual([local, two, one]);
       online = false;
       await start();
-      expect(ids()).toEqual([two, one, local]);
+      expect(ids()).toEqual([local, two, one]);
       online = true;
       const all = items;
       items = [];
       await start();
-      expect(ids()).toEqual([two, one, local]);
+      expect(ids()).toEqual([local, two, one]);
       items = [all[0]!, { ...all[1]!, isArchived: true }];
       await start();
-      expect(ids()).toEqual([one, local]);
+      expect(ids()).toEqual([local, one]);
       items = all;
       await start();
-      expect(ids()).toEqual([two, one, local]);
+      expect(ids()).toEqual([local, two, one]);
       root.querySelector('button[title="常用"]')!.click();
       await start();
       expect(ids()).toEqual([local]);
@@ -401,6 +406,13 @@ describe('workspaces and orca sync', () => {
       const addedWt = await dispatchAction('workspace.add', { mode: 'real' }, { bridge: stack.bridge });
       expect(addedWt.ok).toBe(true);
       if (addedWt.ok) {
+        const tree = new LightDocument().createElement('div');
+        await mount(tree as never, stack.bridge, { autoLoadWorkspaces: true });
+        expect(tree.querySelectorAll('[data-repository]')).toHaveLength(1);
+        expect(tree.querySelectorAll('.side-ws-label').map(el => el.textContent)).toEqual(['main', 'feature/x']);
+        tree.querySelector('button[title="alpha-repo"]')!.click();
+        expect(tree.querySelectorAll('[data-workspace-item]')).toHaveLength(0);
+        expect(tree.dataset.projectId).toBe(projectIdForRealRoot(wtDir));
         expect(addedWt.data.workspace.label).toBe('alpha-repo · feature/x');
         expect(addedWt.data.projects).toHaveLength(2);
       }
@@ -822,6 +834,7 @@ describe('workspaces and orca sync', () => {
       expect(root.querySelector('button[data-action="team.preview-package"]')?.disabled).toBe(true);
 
       // 点击侧栏「从 Orca 同步」：打开标准模态对话框，新增项默认全勾
+      root.querySelector('button[title="添加项目或分组"]')!.click();
       const wsGroup = root.querySelector('[data-nav-group="workspaces"]')!;
       wsGroup.querySelector('button[data-action="workspace.orca.preview"]')!.click();
       await vi.waitFor(() => {
@@ -845,6 +858,7 @@ describe('workspaces and orca sync', () => {
 
       // 第二轮 Orca 同步：OldRepo 在 Orca 中消失 -> 出现「已存在」和「已失效」，已失效默认不勾
       orcaRound = 2;
+      root.querySelector('button[title="添加项目或分组"]')!.click();
       root.querySelector('[data-nav-group="workspaces"]')!.querySelector('button[data-action="workspace.orca.preview"]')!.click();
       await vi.waitFor(() => {
         expect(root.querySelector('[data-orca-status="missing"]')).not.toBeNull();
@@ -1273,8 +1287,8 @@ describe('workspaces and orca sync', () => {
 
     // 左侧保留 Baton 标题、添加/同步按钮、20 个工作区长列表与原底栏（应用图标 + 连接状态），且不含功能组菜单
     expect(leftSidebar.querySelector('.side-brand')?.textContent).toBe('Baton');
-    expect(leftSidebar.querySelector('button[data-action="workspace.add"]')).not.toBeNull();
-    expect(leftSidebar.querySelector('button[data-action="workspace.orca.preview"]')).not.toBeNull();
+    expect(leftSidebar.querySelector('button[title="添加项目或分组"]')).not.toBeNull();
+    expect(leftSidebar.querySelector('button[data-action="workspace.orca.preview"]')).toBeNull();
     expect(leftSidebar.querySelectorAll('[data-workspace-item]')).toHaveLength(20);
     expect(leftSidebar.querySelector('button[data-view="appearance"][data-open-appearance="true"]')).not.toBeNull();
     expect(leftSidebar.querySelector('.side-status')?.getAttribute('data-connection-status')).toBe('connected');

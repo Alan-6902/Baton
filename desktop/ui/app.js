@@ -179,6 +179,12 @@ function uiIconSvg(doc, kind, className = '') {
   if (kind === 'plus') {
     addPath('M8 3.2v9.6');
     addPath('M3.2 8h9.6');
+  } else if (kind === 'branch') {
+    addPath('M4 3v8m0 0c0-5 8-2 8-7M6 13a2 2 0 1 1-4 0 2 2 0 0 1 4 0ZM14 3a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z');
+  } else if (kind === 'home') {
+    addPath('M2 7l6-5 6 5v7H2ZM7 14V9h2v5');
+  } else if (kind === 'group') {
+    addPath('M2 2v10h4M2 5h4M7 3h3l1 1h3v3H7ZM7 10h3l1 1h3v3H7Z');
   } else if (kind === 'sync') {
     addPath('M12.6 6.2A4.8 4.8 0 0 0 4 5.2');
     addPath('M4 3v2.5h2.5');
@@ -2370,7 +2376,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       const busyRemove = state.isBusy('workspace.remove', projectScopeKey(proj.projectId, proj.rootBindingId));
       const removable = !isDemo && proj.source !== 'orca';
       const rowClass = `${active ? 'side-ws-row active' : 'side-ws-row'}${removable ? '' : ' no-remove'}`;
-      return el(doc, 'div', { className: rowClass, 'data-workspace-item': proj.projectId }, [
+      const branchRow = el(doc, 'div', { className: rowClass, 'data-workspace-item': proj.projectId }, [
         el(doc, 'button', {
           type: 'button',
           className: 'side-ws-btn',
@@ -2380,8 +2386,9 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
           title: proj.location || proj.label,
           onClick: () => handlers.selectProject(proj),
         }, [
-          uiIconSvg(doc, 'folder', 'side-ws-ic'),
-          el(doc, 'span', { className: 'side-ws-label', text: proj.label }),
+          uiIconSvg(doc, 'branch', 'side-ws-ic'),
+          el(doc, 'span', { className: 'side-ws-label', text: proj.branch || proj.label }),
+          proj.repoKey === proj.rootBindingId ? uiIconSvg(doc, 'home', 'side-ws-ic') : null,
         ]),
         removable
           ? el(doc, 'button', {
@@ -2397,37 +2404,27 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
             }, [uiIconSvg(doc, 'close')])
           : null,
       ]);
+      if (active && !isDemo) {
+        for (const task of snap.board ?? []) {
+          if (task.ref.projectId !== proj.projectId) continue;
+          branchRow.appendChild(el(doc, 'button', {
+            type: 'button', className: 'ws-task', text: `${task.ref.taskId} · ${task.phase}`,
+            title: '定位任务来源', onClick: () => handlers.focusOrigin(task),
+            disabled: !task.jumpRef || ['unknown', 'present'].includes(task.state)
+              || state.isActionUnavailable('board.focus') || state.isBusy('board.focus', task.ref.attemptId),
+          }));
+        }
+      }
+      return branchRow;
     };
     const workspaceListNode = isDemo
       ? el(doc, 'div', { className: 'side-ws-list', 'data-sidebar-workspaces': 'true' }, projects.map(renderRow))
-      : organizer.list(doc, projects, renderRow);
+      : organizer.list(doc, projects, renderRow, uiIconSvg);
 
     const workspaceGroup = el(doc, 'div', { className: 'nav-group', 'data-nav-group': 'workspaces' }, [
-      el(doc, 'div', { className: 'nav-group-head' }, [
-        el(doc, 'span', { className: 'nav-gl', text: '工作区' }),
-        el(doc, 'div', { className: 'nav-group-acts' }, [
-          !isDemo ? organizer.toggle(doc) : null,
-          el(doc, 'button', {
-            type: 'button',
-            className: 'icon',
-            'data-action': 'workspace.add',
-            'data-workspace-entry': 'sidebar',
-            'aria-label': '添加工作区',
-            title: isDemo ? '演练模式不可添加工作区' : '添加工作区',
-            disabled: wsToolbarDisabled,
-            onClick: () => handlers.addWorkspace(),
-          }, [uiIconSvg(doc, 'plus')]),
-          el(doc, 'button', {
-            type: 'button',
-            className: 'icon',
-            'data-action': 'workspace.orca.preview',
-            'data-workspace-entry': 'sidebar',
-            'aria-label': '从 Orca 同步',
-            title: isDemo ? '演练模式不可同步 Orca' : '从 Orca 同步',
-            disabled: wsToolbarDisabled,
-            onClick: () => handlers.previewOrcaWorkspaces(),
-          }, [uiIconSvg(doc, 'sync')]),
-        ]),
+      el(doc, 'div', { className: 'nav-group-head', ...(!isDemo ? organizer.rootDrop : {}) }, [
+        el(doc, 'span', { className: 'nav-gl', text: '项目' }),
+        !isDemo ? organizer.actions(doc, uiIconSvg, handlers, wsToolbarDisabled) : null,
       ]),
       workspaceListNode,
     ]);
@@ -2664,7 +2661,7 @@ export async function mount(root, bridge = callWailsBridge, ...rest) {
       viewArea,
     ]);
 
-    const appShell = el(doc, 'div', { className: 'app-shell' }, [
+    const appShell = el(doc, 'div', { className: 'app-shell', onClick: organizer.outsideClick }, [
       sidebar,
       mainCol,
       featureRail,

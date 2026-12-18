@@ -839,7 +839,7 @@ function isSafeUiText(text) {
  */
 function isValidWorkspaceSummary(item) {
   if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
-  if (!hasOnlyKeys(item, ['projectId', 'rootBindingId', 'label'], ['location', 'source', 'repoName', 'branch'])) {
+  if (!hasOnlyKeys(item, ['projectId', 'rootBindingId', 'label'], ['location', 'source', 'repoName', 'branch', 'repoKey'])) {
     return false;
   }
   if (!validId(item.projectId) || !validId(item.rootBindingId) || !isSafeUiText(item.label)) {
@@ -847,6 +847,7 @@ function isValidWorkspaceSummary(item) {
   }
   if (item.location !== undefined && !isSafeUiText(item.location)) return false;
   if (item.source !== undefined && !ALLOWED_WORKSPACE_SOURCES.has(item.source)) return false;
+  if (item.repoKey !== undefined && !validId(item.repoKey)) return false;
   if (item.repoName !== undefined && !isSafeUiText(item.repoName)) return false;
   if (item.branch !== undefined && !isSafeUiText(item.branch)) return false;
   return true;

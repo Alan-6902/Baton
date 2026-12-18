@@ -896,7 +896,7 @@ func verifyWorkspaceSummaryMap(item map[string]json.RawMessage) bool {
 	if !hasOnlyAllowedKeys(
 		item,
 		[]string{"projectId", "rootBindingId", "label"},
-		[]string{"location", "source", "repoName", "branch"},
+		[]string{"location", "source", "repoName", "branch", "repoKey"},
 	) {
 		return false
 	}
@@ -912,6 +912,9 @@ func verifyWorkspaceSummaryMap(item map[string]json.RawMessage) bool {
 		return false
 	}
 	if rawSrc, ok := item["source"]; ok && !allowedWorkspaceSources[jsonString(rawSrc)] {
+		return false
+	}
+	if key, ok := item["repoKey"]; ok && !idPattern.MatchString(jsonString(key)) {
 		return false
 	}
 	if rawRepo, ok := item["repoName"]; ok && !isSafeDisplayString(rawRepo) {
